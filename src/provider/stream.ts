@@ -1,0 +1,116 @@
+import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
+import type { AssistantMessage, Context, Model, Api, SimpleStreamOptions } from '@earendil-works/pi-ai';
+import type { WarpRuntime } from '../runtime/types.js';
+import type { ApplicationProfile } from '../profiles/types.js';
+import type { GenerationMetrics } from '../telemetry/metrics.js';
+import { MetricsState } from '../telemetry/state.js';
+import { createContextFingerprint } from '../profiles/fingerprint.js';
+import { resolveApplicationProfile } from '../profiles/resolver.js';
+import { convertContext } from './messages.js';
+import { ContentStream } from './content-stream.js';
+
+export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState(), profiles: readonly ApplicationProfile[] = [], unavailableReason?: string) {
+  let busy = false;
+  let disposed = false;
+  let active: AbortController | undefined;
+
+  function stream(model: Model<Api>, context: Context, options: SimpleStreamOptions = {}) {
+    const events = createAssistantMessageEventStream();
+    const output: AssistantMessage = {
+      role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id,
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      stopReason: 'pending', timestamp: Date.now(),
+    };
+    void (async () => {
+      let metrics: GenerationMetrics | undefined;
+      let controller: AbortController | undefined;
+      let terminal = false;
+      let nativeStarted = false;
+      let ownsLease = false;
+      let rejectFailure: (error: unknown) => void = () => {};
+      const fail = new Promise<never>((_, reject) => { rejectFailure = reject; });
+      const externalAbort = () => controller?.abort();
+      const aborted = () => rejectFailure(new Error('Warp generation aborted'));
+      const started = performance.now();
+      try {
+        if (options.signal?.aborted) throw new Error('Warp generation aborted');
+        if (disposed) throw new Error('Warp session is disposed');
+        if (busy) throw new Error('Warp generation is already running; concurrent requests are unsupported');
+        if (unavailableReason) throw new Error(unavailableReason);
+        if (options.deferred || options.thinkingBudgets) throw new Error('Unsupported capability: deferred generation or thinking budgets');
+        busy = true;
+        ownsLease = true;
+        controller = new AbortController();
+        active = controller;
+        controller.signal.addEventListener('abort', aborted, { once: true });
+        options.signal?.addEventListener('abort', externalAbort, { once: true });
+        const request = convertContext(context, model.id, model.maxTokens, runtime.capabilities, options);
+        const match = resolveApplicationProfile(profiles, model.id, createContextFingerprint(request.systemPrompt, request.tools), runtime.identity.version);
+        metrics = { model: model.id, engine: runtime.identity.engine, backend: runtime.identity.backend,
+          profile: match.profile?.name, profileMatched: match.matched, mode: 'generic', startedAt: Date.now(), status: 'running' };
+        state.start(metrics);
+        events.push({ type: 'start', partial: output });
+        const content = new ContentStream(output, events, runtime.capabilities);
+        const signal = controller.signal;
+        const native = Promise.resolve().then(() => {
+          signal.throwIfAborted();
+          return runtime.generate(request, { signal, onEvent(event) {
+            if (terminal || signal.aborted) return;
+            try {
+              content.accept(event);
+              if (metrics && event.type === 'text' && event.delta && metrics.firstTextMs === undefined) metrics.firstTextMs = performance.now() - started;
+              if (metrics && (event.type === 'tool-start' || event.type === 'tool-call') && metrics.firstToolCallMs === undefined) metrics.firstToolCallMs = performance.now() - started;
+            } catch (error) { rejectFailure(error); }
+          } });
+        });
+        nativeStarted = true;
+        // An aborted non-cooperative runtime keeps its lease until it settles.
+        void native.then(() => { busy = false; }, () => { busy = false; });
+        const result = await Promise.race([native, fail]);
+        signal.throwIfAborted();
+        if (!result || !['stop', 'length', 'toolUse'].includes(result.stopReason)) throw new Error('Runtime ended without a valid stop reason');
+        content.finish();
+        const calls = output.content.filter(block => block.type === 'toolCall');
+        if ((result.stopReason === 'toolUse') !== (calls.length > 0)) throw new Error('Runtime tool calls and stop reason disagree');
+        for (const count of Object.values(result.usage ?? {})) {
+          if (count !== undefined && (!Number.isSafeInteger(count) || count < 0)) throw new Error('Invalid runtime token usage');
+        }
+        output.usage.input = result.usage?.inputTokens ?? 0;
+        output.usage.output = result.usage?.outputTokens ?? 0;
+        output.usage.totalTokens = result.usage?.totalTokens ?? output.usage.input + output.usage.output;
+        output.stopReason = result.stopReason;
+        metrics.usage = result.usage;
+        metrics.status = result.stopReason;
+        terminal = true;
+        events.push({ type: 'done', reason: result.stopReason, message: output });
+      } catch (error) {
+        terminal = true;
+        const wasAborted = options.signal?.aborted || controller?.signal.aborted;
+        output.stopReason = wasAborted ? 'aborted' : 'error';
+        output.errorMessage = error instanceof Error ? error.message : String(error);
+        if (metrics) metrics.status = output.stopReason;
+        controller?.abort();
+        events.push({ type: 'error', reason: output.stopReason, error: output });
+      } finally {
+        terminal = true;
+        // Handle a setup-time failure before fail was included in Promise.race.
+        void fail.catch(() => {});
+        options.signal?.removeEventListener('abort', externalAbort);
+        controller?.signal.removeEventListener('abort', aborted);
+        if (ownsLease && !nativeStarted) busy = false;
+        if (active === controller) active = undefined;
+        if (metrics) { metrics.durationMs = performance.now() - started; state.finish(metrics); }
+        events.end();
+      }
+    })();
+    return events;
+  }
+
+  return { stream, streamSimple: stream, state, async dispose() {
+    if (disposed) return;
+    disposed = true;
+    active?.abort();
+    await runtime.dispose();
+  } };
+}

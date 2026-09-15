@@ -1,0 +1,61 @@
+import { describe, expect, it } from 'vitest';
+import { createWarpProvider } from '../src/provider/provider.js';
+import { FakeRuntime } from './fake-runtime.js';
+import { context, model } from './fixtures.js';
+import { collect } from './collect.js';
+function setup(runtime: FakeRuntime) {
+  const integration = createWarpProvider(runtime, model);
+  return { ...integration, run: () => integration.provider.streamSimple(integration.provider.getModels()[0]!, context) };
+}
+
+describe('Pi stream contract', () => {
+  it('emits start, text and thinking lifecycles, final usage and zero cost', async () => {
+    const runtime = new FakeRuntime([{ type: 'thinking', delta: 'Plan' }, { type: 'text', delta: 'Hel' }, { type: 'text', delta: 'lo' }], { stopReason: 'stop', usage: { inputTokens: 12, outputTokens: 3 } });
+    const { run, state } = setup(runtime);
+    const { events, result } = await collect(run());
+    expect(events.map(event => event.type)).toEqual(['start', 'thinking_start', 'thinking_delta', 'thinking_end', 'text_start', 'text_delta', 'text_delta', 'text_end', 'done']);
+    expect(result.content).toEqual([{ type: 'thinking', thinking: 'Plan' }, { type: 'text', text: 'Hello' }]);
+    expect(result.usage).toMatchObject({ input: 12, output: 3, totalTokens: 15, cost: { total: 0 } });
+    expect(state.current).toBeUndefined();
+    expect(state.last).toMatchObject({ mode: 'generic', status: 'stop', usage: { inputTokens: 12, outputTokens: 3 } });
+  });
+  it('preserves streamed JSON, completed calls and tool-result round trip', async () => {
+    const runtime = new FakeRuntime([{ type: 'tool-start', id: 'c1', name: 'read' }, { type: 'tool-delta', id: 'c1', delta: '{"path":' }, { type: 'tool-delta', id: 'c1', delta: '"hello.txt"}' }, { type: 'tool-end', id: 'c1' }], { stopReason: 'toolUse' });
+    const { provider } = setup(runtime);
+    const piModel = provider.getModels()[0]!;
+    const { events, result } = await collect(provider.streamSimple(piModel, context));
+    expect(events.map(event => event.type)).toEqual(['start', 'toolcall_start', 'toolcall_delta', 'toolcall_delta', 'toolcall_end', 'done']);
+    expect(result.content[0]).toEqual({ type: 'toolCall', id: 'c1', name: 'read', arguments: { path: 'hello.txt' } });
+    runtime.steps = [{ type: 'text', delta: 'The fixture says hello.' }];
+    runtime.result = { stopReason: 'stop' };
+    await collect(provider.streamSimple(piModel, { ...context, messages: [...context.messages, result, { role: 'toolResult', toolCallId: 'c1', toolName: 'read', content: [{ type: 'text', text: 'hello' }], isError: false, timestamp: 2 }] }));
+    expect(runtime.requests[1]?.messages[2]).toMatchObject({ role: 'toolResult', toolCallId: 'c1', content: [{ type: 'text', text: 'hello' }] });
+  });
+  it('adapts final-only calls to Pi lifecycle', async () => {
+    const { run } = setup(new FakeRuntime([{ type: 'tool-call', id: 'c1', name: 'read', arguments: { path: 'hello.txt' } }], { stopReason: 'toolUse' }));
+    expect((await collect(run())).events.map(event => event.type)).toEqual(['start', 'toolcall_start', 'toolcall_delta', 'toolcall_end', 'done']);
+  });
+  it.each(['model load failed', 'context_length_exceeded: capacity', 'native generation failed'])('terminates runtime errors: %s', async message => {
+    const { run } = setup(new FakeRuntime([{ type: 'error', message }]));
+    const { events, result } = await collect(run());
+    expect(events.at(-1)?.type).toBe('error');
+    expect(result.errorMessage).toBe(message);
+  });
+  it('rejects malformed final arguments, incomplete calls and missing stop reasons', async () => {
+    const runtimes = [
+      new FakeRuntime([{ type: 'tool-start', id: 'c', name: 'read' }, { type: 'tool-delta', id: 'c', delta: '{broken' }, { type: 'tool-end', id: 'c' }]),
+      new FakeRuntime([{ type: 'tool-start', id: 'c', name: 'read' }]),
+      new FakeRuntime([], {} as never),
+    ];
+    for (const runtime of runtimes) {
+      const { events, result } = await collect(setup(runtime).run());
+      expect(result.stopReason).toBe('error');
+      expect(events.filter(event => event.type === 'done' || event.type === 'error')).toHaveLength(1);
+    }
+  });
+  it('leaves unknown token measurements unset internally', async () => {
+    const { run, state } = setup(new FakeRuntime());
+    expect((await collect(run())).result.usage.totalTokens).toBe(0);
+    expect(state.last?.usage).toBeUndefined();
+  });
+});

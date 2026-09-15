@@ -1,0 +1,59 @@
+export interface WarpCapabilities {
+  tools: boolean;
+  thinking: boolean;
+}
+
+export interface WarpModel {
+  id: string;
+  contextWindow: number;
+  maxTokens: number;
+  capabilities: WarpCapabilities;
+}
+
+export type WarpContent =
+  | { type: 'text'; text: string }
+  | { type: 'thinking'; thinking: string }
+  | { type: 'toolCall'; id: string; name: string; arguments: Record<string, unknown> };
+
+export type WarpMessage =
+  | { role: 'user'; content: { type: 'text'; text: string }[] }
+  | { role: 'assistant'; content: WarpContent[] }
+  | { role: 'toolResult'; toolCallId: string; toolName: string; content: { type: 'text'; text: string }[]; isError: boolean };
+
+export interface WarpTool {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface WarpRequest {
+  model: string;
+  systemPrompt?: string;
+  messages: WarpMessage[];
+  tools: WarpTool[];
+  maxTokens: number;
+  temperature?: number;
+  thinking?: string;
+  toolChoice?: 'auto' | 'none' | 'required' | { name: string };
+}
+
+export interface WarpUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+}
+
+export interface WarpResult {
+  stopReason: 'stop' | 'length' | 'toolUse';
+  usage?: WarpUsage;
+}
+
+export interface WarpRuntime {
+  readonly identity: { engine: string; backend: string; version?: string };
+  readonly capabilities: WarpCapabilities;
+  generate(request: WarpRequest, options: {
+    signal: AbortSignal;
+    onEvent(event: import('./events.js').WarpRuntimeEvent): void;
+  }): Promise<WarpResult>;
+  dispose(): Promise<void>;
+}
