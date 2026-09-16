@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { createModels } from '@earendil-works/pi-ai';
 import { createWarpProvider } from '../src/provider/provider.js';
-import { SippWarpRuntime, SIPP_BLOCKER } from '../src/runtime/sipp-warp.js';
+import { SippWarpRuntime } from '../src/runtime/sipp-warp.js';
 import { FakeRuntime } from './fake-runtime.js';
 import { context, model } from './fixtures.js';
 
@@ -17,9 +17,8 @@ it('registers a complete keyless provider in the actual Pi model registry', asyn
 
 it('exposes the exact native prerequisite without attempting substitute inference', async () => {
   const runtime = new SippWarpRuntime();
-  const { provider } = createWarpProvider(runtime, model, { unavailableReason: runtime.unavailableReason });
-  expect((await provider.streamSimple(provider.getModels()[0]!, context).result()).errorMessage).toBe(SIPP_BLOCKER);
-  await expect(runtime.generate()).rejects.toThrow(SIPP_BLOCKER);
+  const { provider } = createWarpProvider(runtime, { ...model, capabilities: runtime.capabilities });
+  expect((await provider.streamSimple(provider.getModels()[0]!, { ...context, tools: [] }).result()).errorMessage).toContain('Configure a local UMA');
 });
 
 it('does not invent a model when configuration is missing', async () => {

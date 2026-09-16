@@ -1,76 +1,80 @@
 # Architecture
 
 ```text
-                    Stock Pi
-               agent loop / tools / TUI
-                        |
-                 @sipphq/pi-warp
-                        |
-              +---------+----------+
-              |                    |
-         Pi Provider        Profile Resolver
-              |                    |
-              +---------+----------+
-                        |
-                   WarpRuntime
-                        |
-                  SippWarpRuntime
-              (currently fails closed)
-                        |
-           @sipphq/sipp-server [prerequisite]
-                        |
-                  Warp → local model
+Stock Pi (TUI, agent loop, prompts, conversation, tools)
+  -> pi-warp provider (conversion, streaming, profiles, metrics)
+  -> WarpRuntime boundary
+  -> SippWarpRuntime (lazy UMA loading, text chat, cancellation, cleanup)
+  -> repository-vendored Sipp Node / Windows CUDA binding
+  -> Warp engine / local UMA
 ```
 
-## Ownership
+## Ownership and capabilities
 
-Pi owns the agent loop, system prompt assembly, conversation, tools and TUI.
-pi-warp owns model registration, representation conversion, streaming protocol,
-profile compatibility checks and local metrics. Sipp/Warp owns loading,
-tokenization/chat templating, tool parsing, inference, kernels, graphs and devices.
+Pi owns system-prompt assembly, conversation storage and terminal behavior.
+Sipp/Warp owns tokenization, chat templates, loading and inference. pi-warp neither
+assembles model templates nor parses text as tool calls. The production adapter
+supports role/content text chat; native launch explicitly disables tools. The
+internal interface and deterministic demo additionally exercise structured tools
+and thinking, without claiming the native contract supports them.
 
-`extensions/warp.ts` registers a complete Pi provider and lifecycle handlers.
-`createWarpProvider` also accepts an explicit internal runtime, allowing tests
-to exercise real Pi types without importing native bindings. There is no
-production configuration switch for fake inference.
+The extension registers a complete provider with ambient empty auth and zero
+inference costs. Pi types remain in provider code; Sipp types remain in the runtime
+adapter. One request runs at a time. Partial messages follow Pi's event protocol
+and finish with exactly one terminal event. Abort closes Pi's stream immediately,
+forwards cancellation, suppresses late deltas and retains the native concurrency
+lease until cleanup settles. A following prompt can wait up to five seconds for
+that cleanup; overlapping active requests still fail. Session shutdown cancels
+and removes the native endpoint. Loaded resources are reused between requests.
 
-## Request and response contract
+## Repository-vendored runtime
 
-Conversion preserves ordered messages and structured tools. The internal runtime
-uses JSON-schema objects but imports no Pi types. `generate` receives the entire
-request, an AbortSignal and an event callback. Its resolved result is authoritative
-for stop reason and usage; rejection is authoritative for runtime failure.
+`vendor:sipp` invokes the upstream staging script, never a compiler. It copies
+complete packages into temporary repository-local staging, rewrites the platform
+dependency to a relative file path, hashes every file, validates, and replaces the
+old vendor directory with rollback on swap failure. The manifest records source
+revision/dirty status, versions, platform/backend and SHA-256 hashes. LFS handles
+native binaries; model weights are never included.
 
-Events contain text/thinking deltas, incremental tool lifecycles, or complete
-tool calls. Stream state assigns Pi content indices, assembles JSON, strictly
-parses final arguments and emits one terminal event. Incomplete calls or missing
-finish reasons fail. This is an internal contract, not a claimed Sipp API.
+npm installs copies using relative file dependencies. Setup/dev additionally
+compare each installed file with the manifest and atomically replace the two owned
+packages when stale, including unchanged-version updates. Doctor verifies the same
+checksums without mutation and detects unmaterialized LFS pointers. npm archives
+include vendor files plus bundled Sipp dependencies; Pi peers remain unbundled.
+Test-only code is excluded from package contents.
 
-The provider permits one active generation per instance. Abort closes the Pi
-stream promptly and signals native work. Late callbacks are ignored. A native
-operation that ignores cancellation keeps its concurrency lease until it settles;
-new work cannot overlap it. Shutdown aborts active generation and disposes once.
+## UMA and configuration
 
-The future Sipp adapter must load lazily and reuse session resources; it must
-forward cancellation through the actual native handle, verify Warp/CUDA identity,
-and dispose resources using the verified upstream API. Today it allocates no
-native resources and always returns the documented blocker.
+Setup persists only artifactPath and optional explicit contextWindow/maxTokens.
+The metadata reader validates the UMA header/schema, bounded table and metadata
+ranges, non-overlap, required fields and BLAKE3 section digests. It reads manifest,
+target and model_interface, never the weight arena. The artifact model revision is
+Pi's model ID and the family is its display name. CUDA is required. Effective
+context defaults to min(maximum, 8192); output defaults to min(2048, max(1,
+floor(context / 4))). Validated overrides cannot exceed artifact limits.
 
-## Model configuration and availability
+Registration/readiness do not initialize the native library or model. The first
+Pi prompt verifies installed provenance, pins the CUDA loader, registers the UMA
+and supplies the same context to Sipp as Pi. Loading and device errors propagate
+as stream errors. No fallback runtime or model download is used.
 
-The extension reads one user-owned descriptor before registration. No configured
-limits means no model registration. Limits in the descriptor are explicit user
-inputs, not confirmed runtime metadata. Registration is not proof of native
-readiness; `/warp` states the unavailable status.
+## Developer environment
 
-Pi requires an auth strategy even for local runtimes. Empty resolved auth is
-sufficient on Pi 0.85.1, as tested through its model registry. No dummy key or
-HTTP endpoint is needed. Inference cost remains zero independent of model overrides.
+Small Node scripts bootstrap missing locked dependencies before TypeScript is
+needed. `.pi-warp/` stores the descriptor, dedicated Pi configuration, sessions,
+and persistent playground. Setup creates starter files exclusively when absent.
+Package registration uses Pi settings, and discovery is checked using an isolated
+copy of those settings. Dev inherits terminal I/O, sets offline startup and disables
+telemetry, selects Warp/model explicitly, and supports project selection/resume.
 
-## Profiles and observability
+The private demo package has separate settings/sessions and deterministic fixture
+inference. It executes stock Pi read/edit tools and is never selected automatically.
+Doctor's RPC probe does not send an inference prompt or mutate persistent state.
 
-Profile resolution is pure and accepts explicitly supplied manifests. There is
-no automatic directory scan. Matching reports compatibility only; every request
-uses generic execution. Metrics retain only the current and last generation and
-never include prompts, outputs, or network transmission. `firstTextMs` measures
-the first visible text delta, not an inferred tokenizer event.
+## Profiles and metrics
+
+Profile matching is pure and compatibility-only: every request executes generic
+Warp. Metrics retain only current/last request timing, identity, profile match and
+available counts, with no prompt/output telemetry. Unknown counts remain absent
+internally and use Pi-required numeric zero defaults at the boundary. Native chat
+readiness and future structured tool readiness are distinct.

@@ -1,57 +1,54 @@
-# Upstream baseline
+# Upstream baseline and vendored contract
 
-Inspected 2026-09-15 before implementation. npm reports both Pi packages at
-0.85.1, matching the adjacent source checkout.
+Inspected 2026-09-15. Pi 0.85.1 is the installed development baseline; adjacent Pi
+revision: `ceea48f5d5d12fd7915dfefba2835ccd55f23bb9`.
 
-- Pi revision: `ceea48f5d5d12fd7915dfefba2835ccd55f23bb9`.
-- Sipp-Internal revision: `8fba10b4d6b5e721fb145bf97534c0dcbd5b8d59`.
-- Pi sources: `packages/coding-agent/docs/{custom-provider,packages,extensions}.md`,
-  `packages/ai/src/{models,types}.ts`, auth types and event-stream utilities;
-  `api/mistral-conversations.ts` and the custom-provider-anthropic example.
-- Native registration: `pi.registerProvider(createProvider(...))`; complete
-  provider owns `getModels`, `stream`, `streamSimple`, and ambient auth.
-- `createAssistantMessageEventStream` uses shared mutable partial messages,
-  indexed text/thinking/tool blocks, and exactly one `done` or `error` terminal.
-  Assistant messages begin with `stopReason: pending`.
-- Pi core dependencies are unbundled peers. TypeScript extension manifests are
-  supported. Node minimum is 22.19.0. Session resources must be released through
-  `session_shutdown`.
+Sipp build snapshot: see `vendor/sipp/manifest.json` for the authoritative source
+revision, dirty status, package versions, platform and every copied file hash.
+The initial snapshot is revision `8fba10b4d6b5e721fb145bf97534c0dcbd5b8d59`,
+dirty checkout, wrapper/platform version 0.1.0. Staging-time source state does not
+prove the pre-existing native binary was compiled from precisely those bytes.
 
-## Sipp inspection and blocking prerequisite
+## Native API verified from copied declarations and source
 
-`lib/node/index.d.ts`, `router.d.ts`, `router.js`, the staging script, and native
-bindings were inspected. No compatible linked package exists in pi-warp.
+- `new SippClient()`; `client.models.add([localUmaPath])`.
+- `Endpoint.local(model, { runtime: { context: { n_ctx } } })`.
+- `client.add(id, endpoint)`, followed by `client.chat({ endpoint, messages,
+  options: { maxTokens, temperature }, emitTokens: true })`.
+- `run.tokens` yields text batches; `run.response` supplies final text,
+  `finishReason` and optional usage. Stop/length map directly; other outcomes fail.
+- `run.cancel('caller_cancelled')` and `client.remove(id)` provide cancellation
+  and endpoint cleanup. There is no invented `client.close()` call.
+- `getActiveBackend()` verifies CUDA after pinning `SIPP_NODE_BACKEND=cuda`.
+  Inherited native-path overrides are cleared before loading the verified package.
 
-The source manifest currently names `@noumena-labs/sipp-server` 0.1.0, while its
-README names the public package `@sipphq/sipp-server`. The staging script supports
-`SIPP_NODE_PACKAGE_NAME` and stages platform packages separately.
+Sipp `crates/sipp/src/client/client.rs` routes `SourceFormat::Uma` to `WarpEngine`.
+The Node CUDA feature includes Warp. This source routing, UMA-only metadata
+validation, backend selection and hardware execution support the Warp/CUDA claim;
+CUDA alone would not distinguish Warp from another Sipp engine.
 
-Existing APIs are `new SippClient`, `client.models.add`, `Endpoint.local`,
-`client.add`, `client.chat/query`, `SippTextRun.tokens`/async iteration,
-`run.response`, and `run.cancel('caller_cancelled')`. Responses expose optional
-input/output/total token counts. `ChatMessage` only has `role` and `content`;
-there is no structured tool-call request/response contract. Native backend
-selection is CPU/CUDA/Metal/Vulkan; that is not proof of Warp execution.
+`ChatMessage` exposes only role/content. There is no structured tool-call request
+or response contract, so native Pi launches with `--no-tools`. Thinking and vision
+are also unsupported. No template reconstruction or text-based tool parser is added.
 
-The inspected Node API has no explicit Warp artifact loading or Warp identity
-contract. It must not be relabeled as Warp. The production runtime therefore
-fails closed with an actionable prerequisite error. It does not call invented
-methods, use a fake runtime, or run the existing GGUF path instead.
+## UMA contract
 
-The separately supplied package must expose verified Warp/CUDA identity, local
-artifact loading, model limits/capabilities, structured chat/tools/results,
-streaming and final status, cancellation, and disposal. Its exact exported API
-must be inspected before replacing the blocked adapter. Raw text parsing or
-custom Qwen prompt templating in pi-warp is not a substitute.
+The inspected `vendor/Sipp-WarpEngine/runtime/contract/uma/src/lib.rs` defines
+magic `UMA!`, schema 1, a 64-byte header, little-endian u64 table offset/length,
+and JSON section rows with kind, codec, offset, len and BLAKE3 digest.
 
-Vendored workspace `qwen38-ud` identifies `qwen38-27b-ud`, architecture `qwen35`,
-and CUDA/WebGPU targets. No context/output limit or ready CUDA artifact was
-verified. These limits must be supplied explicitly; no defaults are invented.
+pi-warp bounds the table/metadata reads to 32 MiB each, validates ranges and
+non-overlap, and checks digests for manifest, target and model_interface. It reads
+model_revision_id, model_family_id, artifact_build_id, target.backend and
+generation.max_context. It never reads or hashes the weight arena during setup.
+The runtime remains responsible for full executable artifact validation.
 
-## Verified implementation checks
+## Pi integration
 
-The installed Pi 0.85.1 model registry accepts `{ auth: {} }` for this provider;
-no placeholder API key is necessary. Offline CLI loading lists the configured
-fixture model. A test also uses Pi's own Agent and createReadTool to read a real
-temporary file, feed its tool result into the next runtime request, and finish
-the turn. Only inference in that test is deterministic/fake.
+A complete provider owns getModels/stream/streamSimple. Pi 0.85.1 accepts empty
+ambient auth; no placeholder API key is necessary. Stock Pi owns prompts, history,
+TUI and tools. Shared mutable partial messages receive one terminal result.
+Shutdown calls runtime disposal. Pi dependencies remain unbundled peers.
+
+The old manual-link and permanent-blocker workflow is superseded by the vendored
+chat adapter. Structured native tools remain an explicit upstream prerequisite.

@@ -32,17 +32,24 @@
     "docs",
     "profiles",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "vendor/sipp",
+    "scripts"
   ],
   "scripts": {
+    "setup": "node scripts/development.mjs setup",
+    "dev": "node scripts/development.mjs dev",
+    "doctor": "node scripts/development.mjs doctor",
+    "demo": "node scripts/development.mjs demo",
+    "test:e2e": "vitest run tests/development.test.mjs tests/development-e2e.test.mjs tests/development-rpc.test.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build": "tsc -p tsconfig.build.json"
+    "build": "tsc -p tsconfig.build.json",
+    "vendor:sipp": "node scripts/vendor-sipp.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@sipphq/sipp-server": "*"
+    "@earendil-works/pi-coding-agent": "*"
   },
   "devDependencies": {
     "@earendil-works/pi-agent-core": "0.85.1",
@@ -51,5 +58,14 @@
     "@types/node": "^22.19.0",
     "typescript": "^5.9.3",
     "vitest": "^4.1.0"
-  }
+  },
+  "dependencies": {
+    "@sipphq/sipp-server": "file:vendor/sipp/sipp-server",
+    "@sipphq/sipp-server-win32-x64-msvc": "file:vendor/sipp/sipp-server-win32-x64-msvc",
+    "@noble/hashes": "2.0.1"
+  },
+  "bundleDependencies": [
+    "@sipphq/sipp-server",
+    "@sipphq/sipp-server-win32-x64-msvc"
+  ]
 }

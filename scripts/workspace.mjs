@@ -1,0 +1,50 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { exists, readJson, writeJson, root } from './environment.mjs';
+
+export const walkthrough = `# Pi + Warp playground
+
+This persistent project is yours to edit. Setup never overwrites its files.
+
+Native dev is chat-only: ask a question, follow up, interrupt a long response with
+Esc, then ask another question. Resume with npm run dev -- --continue.
+
+For the read/edit walkthrough, use npm run demo (deterministic inference):
+
+1. Say hello.
+2. Read message.txt and report its contents.
+3. Edit greeting.js: change Hello to Hi.
+4. Read greeting.js to inspect the edit.
+5. Write a long response. Press Esc to interrupt, then say hello again.
+6. Exit Pi and run npm run dev -- --continue from pi-warp to resume.
+
+Use /warp for runtime diagnostics. In the explicit demo use npm run demo -- --continue.
+Demo responses are scripted; supported operations are hello, read message.txt,
+read greeting.js, change Hello to Hi (or Hi to Hello), and a long response.
+The demo executes Pi's real read/edit tools but runs no model inference.
+`;
+
+export async function prepareWorkspace(location, { demo = false, packageRoot = root } = {}) {
+  await mkdir(location.project, { recursive: true });
+  for (const [name, text] of Object.entries({ 'README.md': walkthrough,
+    'message.txt': 'The Warp playground marker is violet-comet-42.\n',
+    'greeting.js': 'export function greet(name) {\n  return `Hello, ${name}!`;\n}\n' })) {
+    try { await writeFile(path.join(location.project, name), text, { flag: 'wx' }); }
+    catch (error) { if (error.code !== 'EEXIST') throw error; }
+  }
+  const settingsPath = path.join(demo ? location.demoAgent : location.agent, 'settings.json');
+  const settings = await exists(settingsPath) ? await readJson(settingsPath) : {};
+  const packagePath = demo ? path.join(packageRoot, 'tests/demo') : packageRoot;
+  const packages = settings.packages ?? [];
+  if (!Array.isArray(packages)) throw new Error(`${settingsPath}: packages must be an array`);
+  if (!packages.some(entry => (typeof entry === 'string' ? entry : entry.source) === packagePath)) packages.push(packagePath);
+  await writeJson(settingsPath, { ...settings, packages });
+}
+
+export async function saveDevelopment(location, descriptor) {
+  const previous = await exists(location.development) ? await readJson(location.development) : {};
+  const development = { ...previous, descriptor: descriptor ?? previous.descriptor ?? location.descriptor,
+    project: previous.project ?? location.project };
+  await writeJson(location.development, development);
+  return development;
+}

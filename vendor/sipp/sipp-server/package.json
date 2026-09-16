@@ -1,0 +1,35 @@
+{
+  "name": "@sipphq/sipp-server",
+  "version": "0.1.0",
+  "description": "Native Node.js server bindings for Sipp",
+  "main": "router.js",
+  "types": "router.d.ts",
+  "exports": {
+    ".": {
+      "types": "./router.d.ts",
+      "require": "./router.js",
+      "default": "./router.js"
+    }
+  },
+  "license": "Apache-2.0",
+  "files": [
+    "index.d.ts",
+    "gateway-profile.js",
+    "LICENSE",
+    "README.md",
+    "router.d.ts",
+    "router.js"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/noumena-labs/Sipp.git",
+    "directory": "lib/node"
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "restricted"
+  },
+  "dependencies": {
+    "@sipphq/sipp-server-win32-x64-msvc": "file:../sipp-server-win32-x64-msvc"
+  }
+}

@@ -2,7 +2,7 @@
   "compilerOptions": {
     "target": "ES2022", "module": "NodeNext", "moduleResolution": "NodeNext",
     "strict": true, "noUncheckedIndexedAccess": true, "verbatimModuleSyntax": true,
-    "skipLibCheck": true, "declaration": true, "outDir": "dist", "rootDir": "."
+    "skipLibCheck": true, "allowJs": true, "declaration": true, "outDir": "dist", "rootDir": "."
   },
-  "include": ["src/**/*.ts", "extensions/**/*.ts", "tests/**/*.ts"]
+  "include": ["src/**/*.ts", "src/**/*.js", "extensions/**/*.ts", "tests/**/*.ts"]
 }

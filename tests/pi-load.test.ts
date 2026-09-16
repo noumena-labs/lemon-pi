@@ -4,11 +4,13 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
+import { writeUmaFixture } from './uma-fixture.js';
 
 it('loads the source extension in stock Pi and lists the configured model offline', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-load-'));
   try {
     const config = path.join(dir, 'config.json');
+    await writeUmaFixture(path.join(dir, 'fixture.uma'));
     // Fixture limits verify registration, not Qwen model metadata or inference.
     await writeFile(config, JSON.stringify({ model: 'registration-fixture', artifactPath: 'fixture.uma', backend: 'cuda', contextWindow: 4096, maxTokens: 256 }));
     const { stdout, stderr } = await promisify(execFile)(process.execPath, [

@@ -13,6 +13,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
   let busy = false;
   let disposed = false;
   let active: AbortController | undefined;
+  let settled: Promise<void> = Promise.resolve();
 
   function stream(model: Model<Api>, context: Context, options: SimpleStreamOptions = {}) {
     const events = createAssistantMessageEventStream();
@@ -36,6 +37,21 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
       try {
         if (options.signal?.aborted) throw new Error('Warp generation aborted');
         if (disposed) throw new Error('Warp session is disposed');
+        if (busy && !active) {
+          // Pi has already closed an aborted turn. Let native cleanup settle before
+          // accepting its next prompt, without ever running two native requests.
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          let stop: () => void = () => {};
+          try {
+            await Promise.race([settled, new Promise<never>((_, reject) => {
+              stop = () => reject(new Error('Warp generation aborted'));
+              options.signal?.addEventListener('abort', stop, { once: true });
+              timer = setTimeout(() => reject(new Error('Warp generation is already running: native cancellation has not settled; retry after cleanup')), 5000);
+            })]);
+          } finally { clearTimeout(timer); options.signal?.removeEventListener('abort', stop); }
+          if (disposed) throw new Error('Warp session is disposed');
+          options.signal?.throwIfAborted();
+        }
         if (busy) throw new Error('Warp generation is already running; concurrent requests are unsupported');
         if (unavailableReason) throw new Error(unavailableReason);
         if (options.deferred || options.thinkingBudgets) throw new Error('Unsupported capability: deferred generation or thinking budgets');
@@ -66,7 +82,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         });
         nativeStarted = true;
         // An aborted non-cooperative runtime keeps its lease until it settles.
-        void native.then(() => { busy = false; }, () => { busy = false; });
+        settled = native.then(() => { busy = false; }, () => { busy = false; });
         const result = await Promise.race([native, fail]);
         signal.throwIfAborted();
         if (!result || !['stop', 'length', 'toolUse'].includes(result.stopReason)) throw new Error('Runtime ended without a valid stop reason');

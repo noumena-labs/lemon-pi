@@ -1,0 +1,33 @@
+{
+  "cpu": [
+    "x64"
+  ],
+  "description": "Native Windows x64 MSVC binaries for Sipp Node.js server bindings",
+  "files": [
+    "native",
+    "LICENSE",
+    "README.md"
+  ],
+  "keywords": [
+    "ai",
+    "gguf",
+    "llm",
+    "native",
+    "sipp"
+  ],
+  "license": "Apache-2.0",
+  "name": "@sipphq/sipp-server-win32-x64-msvc",
+  "os": [
+    "win32"
+  ],
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "restricted"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/noumena-labs/Sipp.git",
+    "directory": "lib/node"
+  },
+  "version": "0.1.0"
+}

@@ -33,6 +33,7 @@ it('propagates cancellation during loading/streaming, then permits another reque
 });
 
 it('closes on abort even if native code does not settle, suppresses late events and retains the lease', async () => {
+  vi.useFakeTimers();
   let finish!: (result: WarpResult) => void;
   let onEvent!: Parameters<WarpRuntime['generate']>[1]['onEvent'];
   const runtime: WarpRuntime = {
@@ -50,7 +51,9 @@ it('closes on abort even if native code does not settle, suppresses late events 
   onEvent({ type: 'text', delta: 'late' });
   expect(result.content).toEqual([]);
   expect(events.filter(event => event.type === 'error')).toHaveLength(1);
-  expect((await provider.streamSimple(piModel, context).result()).errorMessage).toContain('already running');
+  const waiting = provider.streamSimple(piModel, context).result();
+  await vi.advanceTimersByTimeAsync(5001);
+  expect((await waiting).errorMessage).toContain('already running');
   finish({ stopReason: 'stop' });
   await Promise.resolve();
 });

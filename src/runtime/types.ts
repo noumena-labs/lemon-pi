@@ -5,6 +5,7 @@ export interface WarpCapabilities {
 
 export interface WarpModel {
   id: string;
+  name?: string;
   contextWindow: number;
   maxTokens: number;
   capabilities: WarpCapabilities;
