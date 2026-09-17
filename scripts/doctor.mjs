@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { exists, readJson, writeJson, root, dependenciesPresent, launchArguments, piEnvironment } from './environment.mjs';
 import { PiRpc } from './pi-rpc.mjs';
+import { resolveDevelopmentProject } from './workspace.mjs';
 
 export async function library() {
   const models = await import(pathToFileURL(path.join(root, 'dist/src/provider/models.js')).href);
@@ -17,7 +18,7 @@ export async function probeRegistration(agent, descriptor, model, project) {
   try {
     // Pi may write caches at startup. Probe a copy, leaving persistent settings and sessions untouched.
     await writeJson(path.join(tempRoot, 'settings.json'), await readJson(path.join(agent, 'settings.json')));
-    rpc = new PiRpc(launchArguments(model, { rpc: true, noTools: true }), { cwd: project, env: piEnvironment(tempRoot, descriptor) });
+    rpc = new PiRpc([...launchArguments(model, { rpc: true, noTools: true, offline: true }), '--no-approve'], { cwd: project, env: piEnvironment(tempRoot, descriptor, { offline: true }) });
     const state = await rpc.command('get_state');
     if (state.model?.provider !== 'warp' || state.model?.id !== model) throw new Error('Pi did not select the requested Warp model');
     const commands = await rpc.command('get_commands');
@@ -41,6 +42,7 @@ export async function inspectDevelopment(location, { project } = {}) {
   let configuration;
   try {
     development = await readJson(location.development);
+    development.project = resolveDevelopmentProject(location, development.project);
     if (typeof development.descriptor !== 'string' || !path.isAbsolute(development.descriptor) || typeof development.project !== 'string' || !path.isAbsolute(development.project)) throw new Error('Development paths must be absolute.');
     configuration = await api.readConfiguration(development.descriptor);
     checks.push({ name: 'Configuration', ok: true, detail: development.descriptor });

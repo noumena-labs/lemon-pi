@@ -28,7 +28,7 @@ export async function inspectNativeReadiness(configuration?: WarpConfiguration):
   });
   await check('Platform', async () => { if (process.platform !== 'win32' || process.arch !== 'x64') throw new Error('Vendored build requires Windows x64 and CUDA'); return 'Windows x64 / CUDA target'; });
   await check('Artifact file', async () => { if (!configuration || !(await stat(configuration.artifactPath)).isFile()) throw new Error('Run npm run setup -- --artifact <local.uma>'); return configuration.artifactPath; });
-  checks.push({ name: 'Native adapter', ok: true, detail: 'Chat implemented. Structured tools unavailable; launch uses --no-tools.' });
+  checks.push({ name: 'Native adapter', ok: true, detail: `Tools: ${configuration?.model.capabilities.tools ? 'supported' : 'unavailable'}. Thinking: ${!configuration?.model.capabilities.thinking ? 'unavailable' : configuration.model.capabilities.thinkingSwitchable ? 'off/model-default (Pi high)' : 'model-default only (Pi high); cannot disable or grade effort'}.` });
   checks.push({ name: 'Model loading', ok: true, detail: 'Deferred to first Pi request; static checks do not prove GPU usability or artifact execution.' });
   return { ready: checks.every(check => check.ok), checks };
 }

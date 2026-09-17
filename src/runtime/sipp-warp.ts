@@ -1,7 +1,8 @@
 import type { SippClient, EndpointRef, SippTextRun, ChatMessage } from '@sipphq/sipp-server';
 import type { WarpConfiguration } from '../provider/models.js';
-import type { WarpRuntime, WarpRequest, WarpResult } from './types.js';
+import type { WarpCapabilities, WarpRuntime, WarpRequest, WarpResult } from './types.js';
 import { inspectNativeReadiness } from './readiness.js';
+import { diagnosticTrace } from '../telemetry/trace.js';
 export type SippModule = Pick<typeof import('@sipphq/sipp-server'), 'SippClient' | 'Endpoint' | 'getActiveBackend'>;
 async function loadNative(): Promise<SippModule> {
   process.env.SIPP_NODE_BACKEND = 'cuda';
@@ -9,9 +10,21 @@ async function loadNative(): Promise<SippModule> {
   const module = await import('@sipphq/sipp-server');
   return ('default' in module ? module.default : module) as SippModule;
 }
+/** Pi's history, in the shape Sipp renders through the artifact's own chat template. */
+function toSippMessages(request: WarpRequest): ChatMessage[] {
+  const messages: ChatMessage[] = request.systemPrompt === undefined ? [] : [{ role: 'system', content: request.systemPrompt }];
+  for (const message of request.messages) {
+    const text = (parts: readonly { type: string; text?: string }[]) => parts.map(part => part.type === 'text' ? part.text ?? '' : '').join('');
+    if (message.role === 'toolResult') { messages.push({ role: 'tool', content: (message.isError ? '[Tool execution failed]\n' : '') + text(message.content), toolCallId: message.toolCallId, toolName: message.toolName }); continue; }
+    if (message.role === 'user') { messages.push({ role: 'user', content: text(message.content) }); continue; }
+    const thinking = message.content.map(part => part.type === 'thinking' ? part.thinking : '').join('');
+    const toolCalls = message.content.flatMap(part => part.type === 'toolCall' ? [{ id: part.id, name: part.name, arguments: part.arguments }] : []);
+    messages.push({ role: 'assistant', content: text(message.content), ...(thinking ? { thinking } : {}), ...(toolCalls.length ? { toolCalls } : {}) });
+  }
+  return messages;
+}
 export class SippWarpRuntime implements WarpRuntime {
   readonly identity = { engine: 'Warp', backend: 'cuda' };
-  readonly capabilities = { tools: false, thinking: false };
   private client?: SippClient;
   private endpoint?: EndpointRef;
   private run?: SippTextRun;
@@ -19,6 +32,10 @@ export class SippWarpRuntime implements WarpRuntime {
   private disposed = false;
   private readonly endpointId = 'pi-warp';
   constructor(private readonly configuration?: WarpConfiguration, private readonly load = loadNative) {}
+  /** What the configured artifact sealed; nothing without one. */
+  get capabilities(): WarpCapabilities {
+    return this.configuration?.model.capabilities ?? { tools: false, thinking: false };
+  }
   generate(request: WarpRequest, options: Parameters<WarpRuntime['generate']>[1]): Promise<WarpResult> {
     if (this.disposed) return Promise.reject(new Error('Warp runtime is disposed'));
     if (this.pending) return Promise.reject(new Error('Overlapping Warp generation is not supported'));
@@ -27,14 +44,16 @@ export class SippWarpRuntime implements WarpRuntime {
     void pending.finally(() => { if (this.pending === pending) this.pending = undefined; }).catch(() => {});
     return pending;
   }
-  private async generateOnce(request: WarpRequest, { signal, onEvent }: Parameters<WarpRuntime['generate']>[1]): Promise<WarpResult> {
+  private async generateOnce(request: WarpRequest, { signal, onEvent, traceId }: Parameters<WarpRuntime['generate']>[1]): Promise<WarpResult> {
     const guard = () => { signal.throwIfAborted(); if (this.disposed) throw new Error('Warp runtime is disposed'); };
     guard();
     const configuration = this.configuration;
     if (!configuration) throw new Error('Configure a local UMA with npm run setup -- --artifact <path>');
     if (request.model !== configuration.model.id) throw new Error('Requested model does not match UMA identity');
-    if (request.tools.length || request.messages.some(message => message.role === 'toolResult' || message.content.some(part => part.type !== 'text'))) throw new Error('This Sipp build supports text chat only; tools and thinking are unavailable');
+    if (request.toolChoice !== undefined && request.toolChoice !== 'auto' && request.toolChoice !== 'none') throw new Error('Unsupported tool choice: Sipp supports auto and none only');
+    if (request.tools.length && !this.capabilities.tools) throw new Error('This UMA artifact declares no tool-call family; structured tools are unavailable');
     if (!Number.isSafeInteger(request.maxTokens) || request.maxTokens < 1 || request.maxTokens > configuration.model.maxTokens) throw new Error('Invalid Warp output limit');
+    const messages = toSippMessages(request);
     const cancel = () => this.run?.cancel('caller_cancelled');
     signal.addEventListener('abort', cancel, { once: true });
     try {
@@ -51,17 +70,41 @@ export class SippWarpRuntime implements WarpRuntime {
         this.endpoint = await this.client.add(this.endpointId, native.Endpoint.local(model, { runtime: { context: { n_ctx: configuration.model.contextWindow } } }));
         guard();
       }
-      const messages: ChatMessage[] = request.systemPrompt === undefined ? [] : [{ role: 'system', content: request.systemPrompt }];
-      for (const message of request.messages) messages.push({ role: message.role, content: message.content.map(part => part.type === 'text' ? part.text : '').join('') });
-      const run = this.client!.chat({ endpoint: this.endpoint, messages, emitTokens: true, options: { maxTokens: request.maxTokens, temperature: request.temperature } });
+      const sippRequest = {
+        messages, emitTokens: true,
+        ...(request.tools.length && request.toolChoice !== 'none' ? { tools: request.tools } : {}),
+        // Pi sends a reasoning level only when thinking is on; without one, the model answers directly.
+        ...(this.capabilities.thinking && this.capabilities.thinkingSwitchable ? { reasoning: request.thinking !== undefined } : {}),
+        options: { maxTokens: request.maxTokens, temperature: request.temperature },
+      };
+      diagnosticTrace('sipp-request', { configuration, request: sippRequest }, traceId);
+      const run = this.client!.chat({ ...sippRequest, endpoint: this.endpoint });
       this.run = run;
       const response = run.response;
       void response.catch(() => {});
-      let streamed = '';
-      for await (const batch of run.tokens) { guard(); if (batch.text) { streamed += batch.text; onEvent({ type: 'text', delta: batch.text }); } }
+      let text = '', thinking = '';
+      for await (const batch of run.tokens) {
+        guard();
+        if (batch.kind !== 'text' && batch.kind !== 'thinking') throw new Error(`Unknown Sipp stream kind: ${batch.kind}`);
+        if (!batch.text) continue;
+        if (batch.kind === 'thinking') { thinking += batch.text; onEvent({ type: 'thinking', delta: batch.text }); }
+        else { text += batch.text; onEvent({ type: 'text', delta: batch.text }); }
+      }
       const final = await response; guard();
-      if (!final.text.startsWith(streamed)) throw new Error('Sipp final text differs from streamed text');
-      if (final.text.length > streamed.length) onEvent({ type: 'text', delta: final.text.slice(streamed.length) });
+      diagnosticTrace('sipp-response', { ...final, endpoint: undefined }, traceId);
+      const calls = final.toolCalls ?? [];
+      if (!Array.isArray(calls) || (final.finishReason === 'tool_use') !== (calls.length > 0)) throw new Error('Sipp calls and finish reason disagree');
+      const ids = new Set<string>();
+      for (const call of calls) {
+        if (!call || typeof call.id !== 'string' || !call.id || ids.has(call.id) || typeof call.name !== 'string' || !call.name || !call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments)) throw new Error('Malformed Sipp tool call or duplicate ID');
+        ids.add(call.id);
+      }
+      if (!final.text.startsWith(text)) throw new Error('Sipp final text differs from streamed text');
+      if (!(final.thinking ?? '').startsWith(thinking)) throw new Error('Sipp final reasoning differs from streamed reasoning');
+      if ((final.thinking ?? '').length > thinking.length) onEvent({ type: 'thinking', delta: final.thinking.slice(thinking.length) });
+      if (final.text.length > text.length) onEvent({ type: 'text', delta: final.text.slice(text.length) });
+      for (const call of calls) onEvent({ type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments });
+      if (final.finishReason === 'tool_use') return { stopReason: 'toolUse', usage: final.usage };
       if (final.finishReason !== 'stop' && final.finishReason !== 'length') throw new Error(`Unexpected Sipp finish reason: ${final.finishReason}`);
       return { stopReason: final.finishReason, usage: final.usage };
     } catch (error) {

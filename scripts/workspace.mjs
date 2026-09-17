@@ -6,8 +6,9 @@ export const walkthrough = `# Pi + Warp playground
 
 This persistent project is yours to edit. Setup never overwrites its files.
 
-Native dev is chat-only: ask a question, follow up, interrupt a long response with
-Esc, then ask another question. Resume with npm run dev -- --continue.
+Native dev opens the pi-warp repository with normal tools and skills. To test this
+playground with your configured native model, use npm run dev -- --project .pi-warp/playground.
+Tool support depends on the selected artifact. Safe mode disables tools for diagnostics.
 
 For the read/edit walkthrough, use npm run demo (deterministic inference):
 
@@ -44,7 +45,16 @@ export async function prepareWorkspace(location, { demo = false, packageRoot = r
 export async function saveDevelopment(location, descriptor) {
   const previous = await exists(location.development) ? await readJson(location.development) : {};
   const development = { ...previous, descriptor: descriptor ?? previous.descriptor ?? location.descriptor,
-    project: previous.project ?? location.project };
+    project: resolveDevelopmentProject(location, previous.project) };
   await writeJson(location.development, development);
   return development;
+}
+
+export function resolveDevelopmentProject(location, project) {
+  if (!project) return path.resolve(location.root);
+  if (path.resolve(project).toLowerCase() === path.resolve(location.project).toLowerCase()) {
+    console.log(`Migrating legacy playground default to repository: ${location.root}. Playground sessions remain accessible with --project "${location.project}".`);
+    return path.resolve(location.root);
+  }
+  return project;
 }

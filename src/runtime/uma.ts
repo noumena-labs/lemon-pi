@@ -1,7 +1,7 @@
 import { open } from 'node:fs/promises';
 import { blake3 } from '@noble/hashes/blake3.js';
 
-export interface UmaMetadata { modelRevision: string; family: string; artifactIdentity: string; backend: string; maximumContext: number }
+export interface UmaMetadata { modelRevision: string; family: string; artifactIdentity: string; backend: string; maximumContext: number; tools: boolean; thinking: boolean; thinkingSwitchable?: boolean }
 const limit = 32 * 1024 * 1024;
 /** Read only bounded metadata sections; weight bytes are never read or hashed here. */
 export async function readUmaMetadata(filename: string): Promise<UmaMetadata> {
@@ -39,6 +39,10 @@ export async function readUmaMetadata(filename: string): Promise<UmaMetadata> {
     const text = (value: unknown, field: string): string => { if (typeof value !== 'string' || !value.trim()) throw new Error(`Missing UMA ${field}`); return value; };
     const maximumContext: unknown = model?.generation?.max_context;
     if (!Number.isSafeInteger(maximumContext) || (maximumContext as number) < 1) throw new Error('Invalid UMA maximum context');
-    return { modelRevision: text(manifest?.identity?.model_revision_id, 'model revision'), family: text(manifest?.identity?.model_family_id, 'family'), artifactIdentity: text(manifest?.identity?.artifact_build_id, 'artifact identity'), backend: text(target?.backend, 'backend target'), maximumContext: maximumContext as number };
+    // The artifact states how its model writes tool calls and marks reasoning, sealed when it was
+    // baked; Warp reads its output by the same record, so what Pi is told here is what it serves.
+    const serving = model?.serving;
+    return { modelRevision: text(manifest?.identity?.model_revision_id, 'model revision'), family: text(manifest?.identity?.model_family_id, 'family'), artifactIdentity: text(manifest?.identity?.artifact_build_id, 'artifact identity'), backend: text(target?.backend, 'backend target'), maximumContext: maximumContext as number,
+      tools: serving?.tools != null, thinking: serving?.thinking != null, thinkingSwitchable: serving?.thinking?.switchable === true };
   } finally { await file.close(); }
 }

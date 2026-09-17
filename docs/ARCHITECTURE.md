@@ -13,10 +13,21 @@ Stock Pi (TUI, agent loop, prompts, conversation, tools)
 
 Pi owns system-prompt assembly, conversation storage and terminal behavior.
 Sipp/Warp owns tokenization, chat templates, loading and inference. pi-warp neither
-assembles model templates nor parses text as tool calls. The production adapter
-supports role/content text chat; native launch explicitly disables tools. The
-internal interface and deterministic demo additionally exercise structured tools
-and thinking, without claiming the native contract supports them.
+assembles model templates nor parses text as tool calls. Sipp renders tools and
+call history through the artifact's own chat template — Warp's renderer, never
+llama.cpp — and returns completed calls with ids, reasoning and answer text
+separately; results go back naming the call they answer. Tool and thinking
+capabilities are read from the formats sealed in the artifact's
+`model_interface.serving` record — the family its package declared — so an
+artifact without a tool-call family reports none and Pi's tool definitions are
+refused. Thinking output support and switchability are distinct. Pi high means
+model-default thinking, without graded effort. Only switchable artifacts offer
+off; non-switchable artifacts omit the Sipp reasoning override entirely.
+Successful tool results preserve text exactly; failures prepend
+`[Tool execution failed]` and a newline because the Node contract lacks an error flag.
+Completed calls are validated as a group before being emitted. Unknown stream
+kinds and unsupported required/named tool policies fail explicitly.
+Optional `--safe-mode` disables tools.
 
 The extension registers a complete provider with ambient empty auth and zero
 inference costs. Pi types remain in provider code; Sipp types remain in the runtime
@@ -64,8 +75,10 @@ Small Node scripts bootstrap missing locked dependencies before TypeScript is
 needed. `.pi-warp/` stores the descriptor, dedicated Pi configuration, sessions,
 and persistent playground. Setup creates starter files exclusively when absent.
 Package registration uses Pi settings, and discovery is checked using an isolated
-copy of those settings. Dev inherits terminal I/O, sets offline startup and disables
-telemetry, selects Warp/model explicitly, and supports project selection/resume.
+copy of those settings. Dev inherits terminal I/O, uses normal online startup and
+resource discovery, selects Warp/model explicitly, and supports project selection/resume.
+Safe mode disables tools, discovery and startup networking, loads only the provider,
+and disables telemetry. Diagnostic probes remain offline independently of dev mode.
 
 The private demo package has separate settings/sessions and deterministic fixture
 inference. It executes stock Pi read/edit tools and is never selected automatically.

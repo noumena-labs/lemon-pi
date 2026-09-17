@@ -57,8 +57,10 @@ export async function build() {
   if (await runNode([compiler, '-p', 'tsconfig.build.json']) !== 0) throw new Error('Build failed.');
 }
 
-export function piEnvironment(agent, descriptor) {
-  const env = { ...process.env, PI_CODING_AGENT_DIR: agent, PI_OFFLINE: '1', PI_TELEMETRY: '0' };
+export function piEnvironment(agent, descriptor, { safeMode = false, offline = false } = {}) {
+  const env = { ...process.env, PI_CODING_AGENT_DIR: agent };
+  delete env.PI_OFFLINE;
+  if (safeMode || offline) { env.PI_OFFLINE = '1'; env.PI_TELEMETRY = '0'; }
   delete env.PI_CODING_AGENT_SESSION_DIR;
   delete env.PI_PACKAGE_DIR;
   delete env.WARP_CONFIG_PATH;
@@ -66,8 +68,10 @@ export function piEnvironment(agent, descriptor) {
   return env;
 }
 
-export function launchArguments(model, { continuing = false, rpc = false, noTools = false } = {}) {
-  return [piCli, '--offline', '--no-approve', '--no-skills', '--no-prompt-templates', '--no-themes',
-    '--provider', 'warp', '--model', model, '--thinking', 'off',
-    ...(noTools ? ['--no-tools'] : []), ...(continuing ? ['--continue'] : []), ...(rpc ? ['--mode', 'rpc', '--no-session'] : [])];
+export function launchArguments(model, { continuing = false, rpc = false, noTools = false, safeMode = false, offline = false, extension = path.join(root, 'extensions/warp.ts') } = {}) {
+  return [piCli,
+    ...(safeMode || offline ? ['--offline'] : []),
+    ...(safeMode ? ['--no-approve', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files', '--no-extensions', '-e', extension] : []),
+    '--provider', 'warp', '--model', model,
+    ...(noTools || safeMode ? ['--no-tools'] : []), ...(continuing ? ['--continue'] : []), ...(rpc ? ['--mode', 'rpc', '--no-session'] : [])];
 }

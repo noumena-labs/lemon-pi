@@ -27,9 +27,13 @@ The Node CUDA feature includes Warp. This source routing, UMA-only metadata
 validation, backend selection and hardware execution support the Warp/CUDA claim;
 CUDA alone would not distinguish Warp from another Sipp engine.
 
-`ChatMessage` exposes only role/content. There is no structured tool-call request
-or response contract, so native Pi launches with `--no-tools`. Thinking and vision
-are also unsupported. No template reconstruction or text-based tool parser is added.
+`SippChatRequest` carries `tools` and `reasoning`; `ChatMessage` carries `thinking`,
+`toolCalls` with ids, and a `tool` role with `toolCallId`/`toolName` for results;
+`SippTextResponse` returns `toolCalls`, `thinking` and `finishReason: 'tool_use'`;
+token batches carry `kind`. Each engine owns its chat: Warp renders a UMA
+conversation and reads its output by the formats Forge sealed from the checkpoint's
+template at bake; llama.cpp does the same for a GGUF. Optional `--safe-mode` uses
+`--no-tools` for native chat. Vision remains unsupported.
 
 ## UMA contract
 
@@ -51,4 +55,8 @@ TUI and tools. Shared mutable partial messages receive one terminal result.
 Shutdown calls runtime disposal. Pi dependencies remain unbundled peers.
 
 The old manual-link and permanent-blocker workflow is superseded by the vendored
-chat adapter. Structured native tools remain an explicit upstream prerequisite.
+tool-capable adapter. On 2026-09-17 the current build at source revision
+`0c2a9282e535ec86f5d0d428b16cdda6b0a61fd8` (dirty, version 0.1.0) completed real
+Pi read/edit/skill tool loops with the rebuilt LFM F16 CUDA artifact.
+Native separated thinking remains unobserved. The artifact has thinking markers
+but `switchable: false`; do not interpret Pi high as a graded effort setting.

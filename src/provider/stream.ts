@@ -8,6 +8,8 @@ import { createContextFingerprint } from '../profiles/fingerprint.js';
 import { resolveApplicationProfile } from '../profiles/resolver.js';
 import { convertContext } from './messages.js';
 import { ContentStream } from './content-stream.js';
+import { randomUUID } from 'node:crypto';
+import { diagnosticTrace } from '../telemetry/trace.js';
 
 export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState(), profiles: readonly ApplicationProfile[] = [], unavailableReason?: string) {
   let busy = false;
@@ -34,7 +36,9 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
       const externalAbort = () => controller?.abort();
       const aborted = () => rejectFailure(new Error('Warp generation aborted'));
       const started = performance.now();
+      const traceId = randomUUID();
       try {
+        diagnosticTrace('pi-request', { model, context, options: { ...options, signal: undefined } }, traceId);
         if (options.signal?.aborted) throw new Error('Warp generation aborted');
         if (disposed) throw new Error('Warp session is disposed');
         if (busy && !active) {
@@ -62,6 +66,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         controller.signal.addEventListener('abort', aborted, { once: true });
         options.signal?.addEventListener('abort', externalAbort, { once: true });
         const request = convertContext(context, model.id, model.maxTokens, runtime.capabilities, options);
+        diagnosticTrace('warp-request', request, traceId);
         const match = resolveApplicationProfile(profiles, model.id, createContextFingerprint(request.systemPrompt, request.tools), runtime.identity.version);
         metrics = { model: model.id, engine: runtime.identity.engine, backend: runtime.identity.backend,
           profile: match.profile?.name, profileMatched: match.matched, mode: 'generic', startedAt: Date.now(), status: 'running' };
@@ -71,7 +76,8 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         const signal = controller.signal;
         const native = Promise.resolve().then(() => {
           signal.throwIfAborted();
-          return runtime.generate(request, { signal, onEvent(event) {
+          return runtime.generate(request, { signal, traceId, onEvent(event) {
+            diagnosticTrace('runtime-event', event, traceId);
             if (terminal || signal.aborted) return;
             try {
               content.accept(event);
@@ -84,6 +90,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         // An aborted non-cooperative runtime keeps its lease until it settles.
         settled = native.then(() => { busy = false; }, () => { busy = false; });
         const result = await Promise.race([native, fail]);
+        diagnosticTrace('runtime-result', result, traceId);
         signal.throwIfAborted();
         if (!result || !['stop', 'length', 'toolUse'].includes(result.stopReason)) throw new Error('Runtime ended without a valid stop reason');
         content.finish();
@@ -101,6 +108,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         terminal = true;
         events.push({ type: 'done', reason: result.stopReason, message: output });
       } catch (error) {
+        diagnosticTrace('provider-error', String(error), traceId);
         terminal = true;
         const wasAborted = options.signal?.aborted || controller?.signal.aborted;
         output.stopReason = wasAborted ? 'aborted' : 'error';

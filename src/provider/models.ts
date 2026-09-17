@@ -11,7 +11,10 @@ export function toPiModel(model: WarpModel): Model<'warp-local'> {
     throw new Error('Warp model requires an ID and explicit positive contextWindow/maxTokens limits (maxTokens <= contextWindow)');
   }
   return { id: model.id, name: `Warp · ${model.name ?? model.id}`, api: 'warp-local', provider: 'warp', baseUrl: '',
-    reasoning: model.capabilities.thinking, input: ['text'], contextWindow: model.contextWindow, maxTokens: model.maxTokens,
+    reasoning: model.capabilities.thinking,
+    // Pi's high label represents model-default thinking, never graded effort.
+    ...(model.capabilities.thinking ? { thinkingLevelMap: { off: model.capabilities.thinkingSwitchable ? 'off' : null, minimal: null, low: null, medium: null } } : {}),
+    input: ['text'], contextWindow: model.contextWindow, maxTokens: model.maxTokens,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 }
 
@@ -33,7 +36,7 @@ export async function parseConfiguration(value: unknown, filename: string): Prom
   const contextWindow = (config.contextWindow ?? Math.min(metadata.maximumContext, 8192)) as number;
   const model: WarpModel = { id: metadata.modelRevision, name: metadata.family,
     contextWindow, maxTokens: (config.maxTokens ?? Math.min(2048, Math.max(1, Math.floor(contextWindow / 4)))) as number,
-    capabilities: { tools: false, thinking: false } };
+    capabilities: { tools: metadata.tools, thinking: metadata.thinking, thinkingSwitchable: metadata.thinkingSwitchable } };
   toPiModel(model);
   if (contextWindow > metadata.maximumContext) throw new Error('contextWindow exceeds UMA maximum context');
   return { artifactPath, backend: 'cuda', model, metadata };

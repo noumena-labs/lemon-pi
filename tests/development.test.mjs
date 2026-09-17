@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile, readFile, readdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { beforeAll, expect, it, vi } from 'vitest';
@@ -7,6 +7,7 @@ import { prepareWorkspace } from '../scripts/workspace.mjs';
 import { setup, launch, parseArgs } from '../scripts/development.mjs';
 import { inspectDevelopment, probeRegistration } from '../scripts/doctor.mjs';
 import { writeUmaFixture } from './uma-fixture.ts';
+import { PiRpc } from '../scripts/pi-rpc.mjs';
 
 beforeAll(async () => { await build(); }, 20000);
 
@@ -78,7 +79,7 @@ it('keeps demo registration separate and uses stable absolute launch paths', asy
   expect(args).not.toContain('-e');
   const env = piEnvironment(location.agent, location.descriptor);
   expect(env.PI_CODING_AGENT_DIR).toBe(location.agent);
-  expect(env.PI_TELEMETRY).toBe('0');
+  expect(env.PI_OFFLINE).toBeUndefined();
   expect(env.PI_CODING_AGENT_SESSION_DIR).toBeUndefined();
 }));
 
@@ -90,3 +91,40 @@ it('validates bootstrap version and command arguments', () => {
   expect(() => parseArgs(['setup', '--config'])).toThrow('requires a path');
   expect(parseArgs(['dev', '--project', 'directory with spaces', '--continue'])).toMatchObject({ project: path.resolve('directory with spaces'), continuing: true });
 });
+
+it('defaults to full Pi discovery and reserves restrictions for explicit safe mode', () => {
+  vi.stubEnv('PI_OFFLINE', '1');
+  vi.stubEnv('PI_TELEMETRY', '1');
+  try {
+    const normal = launchArguments('fixture');
+    for (const flag of ['--offline', '--no-tools', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-extensions', '--no-context-files', '--no-approve']) expect(normal).not.toContain(flag);
+    const env = piEnvironment('agent', 'descriptor');
+    expect(env.PI_OFFLINE).toBeUndefined();
+    expect(env.PI_TELEMETRY).toBe('1');
+    const options = parseArgs(['dev', '--safe-mode', '--continue', '--project', 'space directory']);
+    const safe = launchArguments('fixture', options);
+    for (const flag of ['--offline', '--no-tools', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-extensions', '--no-context-files', '--no-approve', '--continue']) expect(safe).toContain(flag);
+    expect(safe[safe.indexOf('-e') + 1]).toBe(path.join(root, 'extensions/warp.ts'));
+    expect(piEnvironment('agent', 'descriptor', options)).toMatchObject({ PI_OFFLINE: '1', PI_TELEMETRY: '0' });
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it('stock Pi discovers skills normally and isolates safe mode while keeping Warp loaded', async () => temporary(async location => {
+  await prepareWorkspace(location);
+  await writeUmaFixture(path.join(location.state, 'model.uma'));
+  await writeJson(location.descriptor, { artifactPath: 'model.uma' });
+  const skill = path.join(location.agent, 'skills/fixture-skill');
+  await mkdir(skill, { recursive: true });
+  await writeFile(path.join(skill, 'SKILL.md'), '---\nname: fixture-skill\ndescription: Fixture skill for discovery verification\n---\nRead message.txt.\n');
+  for (const safeMode of [false, true]) {
+    // Offline only in this test; normal discovery remains enabled in the first run.
+    const mode = { safeMode, offline: true, rpc: true };
+    const rpc = new PiRpc(launchArguments('registration-fixture', mode), { cwd: location.project, env: piEnvironment(location.agent, location.descriptor, mode) });
+    try {
+      expect((await rpc.command('get_state')).model.id).toBe('registration-fixture');
+      const { commands } = await rpc.command('get_commands');
+      expect(commands.some(command => command.name === 'warp')).toBe(true);
+      expect(commands.some(command => command.name === 'skill:fixture-skill')).toBe(!safeMode);
+    } finally { await rpc.close(); }
+  }
+}), 30000);

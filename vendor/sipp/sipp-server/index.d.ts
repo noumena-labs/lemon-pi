@@ -83,10 +83,34 @@ export interface CacheRuntimeConfig {
   max_snapshot_bytes?: number
 }
 
-/** Chat message accepted by chat requests. */
+/** Chat message accepted by chat requests: `system`, `user`, `assistant`, or `tool` for a call's result. */
 export interface ChatMessage {
   role: string
   content: string
+  /** Reasoning an `assistant` turn produced, replayed for templates that render it. */
+  thinking?: string
+  /** Calls an `assistant` turn made, replayed so the model sees what it asked for. */
+  toolCalls?: Array<ToolCall>
+  /** The call a `tool` turn answers. */
+  toolCallId?: string
+  /** The tool that produced a `tool` turn. */
+  toolName?: string
+}
+
+/** A tool a chat request offers the model. Sipp carries it and never runs it. */
+export interface ToolDefinition {
+  name: string
+  description?: string
+  /** JSON Schema for the arguments object, carried verbatim. */
+  parameters: Record<string, unknown>
+}
+
+/** A call the model made, or a call an assistant turn replays. */
+export interface ToolCall {
+  /** Names the call so the `tool` turn answering it can say which call it answers. */
+  id: string
+  name: string
+  arguments: Record<string, unknown>
 }
 
 declare const endpointRefBrand: unique symbol
@@ -133,6 +157,10 @@ export interface SippChatRequest {
   requestId?: string
   endpoint?: EndpointRef
   messages: Array<ChatMessage>
+  /** Tools offered to the model. Served by local endpoints whose model can call tools: a GGUF whose chat template renders tool calls, or a UMA whose package declared a tool-call family. A call to a tool that was not offered comes back as a call, for the caller to refuse. Gateway and provider endpoints do not forward them. */
+  tools?: Array<ToolDefinition>
+  /** `false` has a local model answer without reasoning first, where its chat template supports that; omit for the model's own default. */
+  reasoning?: boolean
   options?: SippTextOptions
   local?: LocalTextOptions
   extra?: Record<string, unknown>
@@ -180,6 +208,11 @@ export interface TokenUsage {
 export interface SippTextResponse {
   endpoint: EndpointRef
   text: string
+  /** Reasoning the model produced apart from its answer; empty when the endpoint does not separate it. */
+  thinking: string
+  /** Calls for the caller to run; non-empty exactly when `finishReason` is `tool_use`. */
+  toolCalls: Array<ToolCall>
+  /** `stop`, `length`, `tool_use`, `cancelled` or `error`. */
   finishReason: string
   usage?: TokenUsage
   localStats?: RequestStats
@@ -474,6 +507,8 @@ export interface TokenBatch {
   requestId: string
   streamId: number
   sequenceStart: number
+  /** `text` for answer text, `thinking` for reasoning. */
+  kind: string
   text: string
   frameCount: number
   byteCount: number

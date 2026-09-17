@@ -31,8 +31,10 @@ export function convertMessages(context: Context, capabilities: WarpCapabilities
 }
 
 export function convertContext(context: Context, model: string, maxTokens: number, capabilities: WarpCapabilities, options: SimpleStreamOptions = {}): WarpRequest {
-  const tools = convertTools(context.tools);
-  if (tools.length && !capabilities.tools) throw new Error('Unsupported capability: runtime does not expose structured tools');
+  if (options.toolChoice !== undefined && options.toolChoice !== 'auto' && options.toolChoice !== 'none') throw new Error('Unsupported tool choice: Sipp supports auto and none only');
+  // Pi chooses between auto and none; none means the model is offered nothing to call.
+  const tools = options.toolChoice === 'none' ? [] : convertTools(context.tools);
+  if (tools.length && !capabilities.tools) throw new Error('Unsupported capability: runtime does not expose structured tools. This UMA artifact declares no tool-call family ([model] chat in its forge.toml); rebake it with one, or use npm run dev -- --safe-mode for text chat.');
   if (options.reasoning && !capabilities.thinking) throw new Error('Unsupported capability: reasoning');
   const limit = options.maxTokens ?? maxTokens;
   if (!Number.isSafeInteger(limit) || limit <= 0 || limit > maxTokens) throw new Error(`maxTokens must be an integer between 1 and ${maxTokens}`);

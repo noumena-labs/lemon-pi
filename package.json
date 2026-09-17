@@ -45,7 +45,9 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "build": "tsc -p tsconfig.build.json",
-    "vendor:sipp": "node scripts/vendor-sipp.mjs"
+    "vendor:sipp": "node scripts/vendor-sipp.mjs",
+    "test:native": "node scripts/native-acceptance.mjs",
+    "test:native:repo": "node scripts/repository-acceptance.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

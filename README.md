@@ -11,7 +11,26 @@ npm run setup -- --artifact "D:\models\model.uma"
 npm run dev
 ```
 
-Interactive `npm run setup` asks only for the artifact path. Model identity, display
+Interactive `npm run setup` first asks whether to import the latest staged Sipp
+packages from `../Sipp-Internal/.build/artifacts/npm/`. It then displays the current
+UMA path and asks `Replace the configured UMA? [y/N]`. Yes requests a new local
+path; No preserves the descriptor and its advanced overrides. Model files are not
+overwritten. A replacement is validated before saving; new artifacts use metadata
+defaults rather than inheriting the old model's overrides.
+
+Both confirmations default to No. Without a terminal setup preserves existing
+choices; use explicit flags for automation:
+
+```sh
+npm run setup -- --update-sipp --artifact "D:\models\new-model.uma"
+```
+
+`--artifact` or `--config` selects a replacement without a second UMA confirmation.
+`--update-sipp` imports complete staged wrapper/CUDA packages, validates them before
+replacement, updates the relative lockfile, and refreshes installed copies. Missing
+or incomplete staged packages stop setup without replacing the current vendored
+build. Setup does not compile Sipp or rerun its packaging script; a checkout without
+the sibling build can simply answer No. Model identity, display
 family, backend and maximum context come from bounded, digest-checked UMA metadata.
 No Sipp checkout, global Pi install, model download, login or API key is needed.
 Pi preserves its own system-prompt assembly and conversation handling.
@@ -21,18 +40,33 @@ checkout as a Pi Package, and creates a persistent playground. State, configurat
 and sessions live under ignored `.pi-warp/`. Repeated setup preserves developer
 edits and sessions. Your normal Pi configuration is unchanged.
 
-**Native mode currently supports text chat only. Tools are disabled explicitly.**
-The supplied Sipp Node contract has no structured tool-call support. Use the
-separate deterministic demo to exercise Pi's actual read/edit tools.
+`dev` defaults to normal online Pi startup with tools, skills, extensions, project
+context, themes and prompt templates enabled, subject to Pi's normal trust/settings.
+It still uses the dedicated `.pi-warp/agent` environment; it does not copy your
+personal Pi packages or settings. Telemetry follows Pi and inherited preferences.
+
+**Tools and reasoning come from the artifact.** When a UMA is baked, Forge reads
+the chat-template family its package declares (`[model] chat` in `forge.toml`,
+verified against the template) and seals the tool-call and reasoning formats in
+the artifact; Warp renders the conversation and reads the model's output by them.
+Pi then offers tools, runs the calls, and shows reasoning separately when emitted.
+Thinking uses Pi's `high` label for model-default behavior, not graded effort.
+Only artifacts declaring `thinking.switchable: true` also offer off. The rebuilt
+LFM F16 artifact cannot disable thinking and has not emitted separate thinking in
+our hardware acceptance task. An artifact that declares no tool-call family — including
+any baked before families were declared — refuses Pi's tool definitions
+explicitly, even for a greeting; rebake it, or use safe mode for text chat.
 
 | Command | Purpose |
 | --- | --- |
 | `npm run dev` | Open stock Pi with the artifact-selected Warp model |
+| `npm run dev -- --safe-mode` | Offline text chat; disable tools and resource discovery except the provider |
 | `npm run dev -- --project "D:\path\to\project"` | Use another working directory |
 | `npm run dev -- --continue` | Resume the latest session for that project |
 | `npm run doctor` | Read-only package, metadata, checksums and discovery checks |
 | `npm run demo` | Explicit scripted runtime with real Pi tools; separate sessions |
 | `npm run test:e2e` | Deterministic stock-Pi loading and tool-flow tests |
+| `npm run test:native` | Opt-in real CUDA read/edit/skill/thinking/cancellation acceptance |
 | `npm run vendor:sipp` | Maintainer operation: replace vendored runtime from local build |
 
 `dev` checks installed contents against the vendored manifest and refreshes stale
@@ -43,21 +77,27 @@ artifact: Pi loads it once on its first prompt and surfaces native failures.
 
 ## Manual walkthrough
 
-Native `dev`: ask a short question, ask a follow-up, request a long response,
+Native `dev -- --safe-mode`: ask a short question, ask a follow-up, request a long response,
 press Esc to interrupt, then ask another question. Exit and resume with
-`npm run dev -- --continue`. An immediately submitted prompt waits up to five
+`npm run dev -- --safe-mode --continue`. An immediately submitted prompt waits up to five
 seconds for cancellation cleanup; no native requests overlap.
 
-For the tool walkthrough, run `npm run demo`:
+For the tool walkthrough, run `npm run dev` with a tool-capable artifact, or
+`npm run demo` for deterministic inference:
 
 1. Say hello.
 2. Read message.txt and report its contents.
 3. Edit greeting.js: change Hello to Hi.
 4. Read greeting.js to inspect the edit.
 5. Write a long response; interrupt with Esc, then say hello again.
-6. Exit and resume using `npm run demo -- --continue`.
+6. Exit and resume using the same command with `-- --continue`.
 
 The demo is scripted, runs no model, and is never selected by `dev`.
+
+Safe mode also suppresses project context, other extensions, skills, themes and
+prompt templates, and disables startup telemetry. It is a diagnostic startup
+mode, not a security sandbox or an OS-level network firewall. It preserves sessions
+and configuration; use a fresh session if prior history contains tool results.
 
 ## Configuration
 
@@ -106,15 +146,24 @@ consumer-directory paths. Pi packages remain unbundled peers.
 - [x] Deterministic read/edit tool loops and cancellation coverage
 - [x] Real Windows CUDA text streaming and a second conversational turn
 - [x] Real mid-stream interruption, immediate next prompt, clean process exit
-- [ ] Native structured tools (upstream contract unavailable)
+- [x] Structured tools and reasoning through the vendored Sipp build (fake native module)
+- [x] Native read, edit, readback and skill tool loops through Pi on LFM F16 CUDA
+- [ ] Native separated thinking output (declared, but not observed)
 - [ ] Qwen3.8-27B hardware acceptance
 
-Native checks used LFM2.5-230M Q4KM on an RTX 3090. Responses were generated but
-instruction following was weak; these checks establish transport and lifecycle,
+Native checks used LFM2.5-230M F16 on an RTX 3090. Multi-step instruction following
+remains imperfect; explicit edit-readback follow-up passed. These checks establish transport and lifecycle,
 not model quality. See [native acceptance](docs/NATIVE_ACCEPTANCE.md).
 Unknown internal usage stays unknown; Pi's required numeric fields use zero when
 unavailable. Matching profiles still execute generic Warp; no specialization or
 benchmark result is claimed.
+
+`test:native` uses the configured artifact and production package, normal online Pi
+startup, disposable fixtures, and isolated persistent sessions. Reports and fixture
+sessions are retained under ignored `.pi-warp/native-acceptance/`. Scenarios have
+60-second RPC/event timeouts and a six-turn bound; failures are never automatically
+retried. Missing thinking output is recorded as unverified and exits nonzero.
+The acceptance project is disposable but this runner is not an OS sandbox.
 
 ```sh
 npm run typecheck

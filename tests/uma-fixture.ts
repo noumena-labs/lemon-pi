@@ -1,10 +1,14 @@
 import { blake3 } from '@noble/hashes/blake3.js';
 import { writeFile } from 'node:fs/promises';
-export function umaFixture(overrides: { maximumContext?: number; backend?: string; revision?: string } = {}): Buffer {
+export function umaFixture(overrides: { maximumContext?: number; backend?: string; revision?: string; tools?: boolean; thinking?: boolean } = {}): Buffer {
   const sections = {
     manifest: { identity: { model_family_id: 'fixture-family', model_revision_id: overrides.revision ?? 'registration-fixture', artifact_build_id: 'fixture-build' } },
     target: { backend: overrides.backend ?? 'cuda' },
-    model_interface: { generation: { max_context: overrides.maximumContext ?? 32768 } },
+    model_interface: { generation: { max_context: overrides.maximumContext ?? 32768 }, serving: {
+      template_kwargs: {}, system_prompt: null, sampling: null,
+      ...(overrides.tools ? { tools: { family: 'hermes' } } : {}),
+      ...(overrides.thinking ? { thinking: { open: '<think>', close: '</think>', switchable: true } } : {}),
+    } },
   };
   let offset = 64;
   const buffers = Object.values(sections).map(value => Buffer.from(JSON.stringify(value)));

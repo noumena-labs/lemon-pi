@@ -29,6 +29,10 @@ describe('context conversion', () => {
     message.content = [{ type: 'thinking', thinking: '', thinkingSignature: 'opaque' }];
     expect(() => convertContext({ messages: [message] }, model.id, 128, model.capabilities)).toThrow('signature');
   });
+  it('offers tools for tool choice auto and none for none', () => {
+    expect(convertContext(context, model.id, 128, model.capabilities, { toolChoice: 'auto' }).tools).toHaveLength(1);
+    expect(convertContext(context, model.id, 128, { tools: false, thinking: false }, { toolChoice: 'none' }).tools).toEqual([]);
+  });
   it('rejects missing tools capability and invalid token limits', () => {
     expect(() => convertContext(context, model.id, 128, { tools: false, thinking: false })).toThrow('structured tools');
     expect(() => convertContext(context, model.id, 128, model.capabilities, { maxTokens: 129 })).toThrow('maxTokens');

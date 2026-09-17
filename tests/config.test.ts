@@ -50,3 +50,26 @@ it('derives identity/defaults from UMA and validates overrides, metadata hashes 
     await expect(readConfiguration(config)).rejects.toThrow('backend');
   } finally { if (!path.basename(dir).startsWith('pi-warp-uma-')) throw new Error('Unsafe cleanup'); await rm(dir, { recursive: true, force: true }); }
 });
+
+it('offers tools and reasoning exactly when the artifact sealed their formats', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-uma-'));
+  const config = path.join(dir, 'warp.json'), artifact = path.join(dir, 'model.uma');
+  try {
+    await writeFile(config, JSON.stringify({ artifactPath: artifact }));
+    await writeUmaFixture(artifact);
+    expect((await readConfiguration(config)).model.capabilities).toEqual({ tools: false, thinking: false, thinkingSwitchable: false });
+    expect(toPiModel((await readConfiguration(config)).model)).toMatchObject({ reasoning: false });
+    await writeUmaFixture(artifact, { tools: true, thinking: true });
+    const declared = (await readConfiguration(config)).model;
+    expect(declared.capabilities).toEqual({ tools: true, thinking: true, thinkingSwitchable: true });
+    // Reasoning is on or off; there is no graded effort to select.
+    expect(toPiModel(declared)).toMatchObject({ reasoning: true, thinkingLevelMap: { minimal: null, low: null, medium: null } });
+  } finally { if (!path.basename(dir).startsWith('pi-warp-uma-')) throw new Error('Unsafe cleanup'); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('offers only truthful thinking controls in the actual Pi registry', async () => {
+  const { getSupportedThinkingLevels } = await import('@earendil-works/pi-ai');
+  expect(getSupportedThinkingLevels(toPiModel({ ...model, capabilities: { tools: true, thinking: true, thinkingSwitchable: false } }))).toEqual(['high']);
+  expect(getSupportedThinkingLevels(toPiModel({ ...model, capabilities: { tools: true, thinking: true, thinkingSwitchable: true } }))).toEqual(['off', 'high']);
+  expect(getSupportedThinkingLevels(toPiModel({ ...model, capabilities: { tools: true, thinking: false } }))).toEqual(['off']);
+});

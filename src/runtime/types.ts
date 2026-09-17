@@ -1,6 +1,7 @@
 export interface WarpCapabilities {
   tools: boolean;
   thinking: boolean;
+  thinkingSwitchable?: boolean;
 }
 
 export interface WarpModel {
@@ -54,6 +55,7 @@ export interface WarpRuntime {
   readonly capabilities: WarpCapabilities;
   generate(request: WarpRequest, options: {
     signal: AbortSignal;
+    traceId?: string;
     onEvent(event: import('./events.js').WarpRuntimeEvent): void;
   }): Promise<WarpResult>;
   dispose(): Promise<void>;
