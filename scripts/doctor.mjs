@@ -12,13 +12,13 @@ export async function library() {
   return { ...models, ...readiness };
 }
 
-export async function probeRegistration(agent, descriptor, model, project) {
+export async function probeRegistration(agent, model, project) {
   const tempRoot = await mkdtemp(path.join(tmpdir(), 'pi-warp-probe-'));
   let rpc;
   try {
     // Pi may write caches at startup. Probe a copy, leaving persistent settings and sessions untouched.
-    await writeJson(path.join(tempRoot, 'settings.json'), await readJson(path.join(agent, 'settings.json')));
-    rpc = new PiRpc([...launchArguments(model, { rpc: true, noTools: true, offline: true }), '--no-approve'], { cwd: project, env: piEnvironment(tempRoot, descriptor, { offline: true }) });
+    for (const file of ['settings.json', 'extensions/warp.json']) await writeJson(path.join(tempRoot, file), await readJson(path.join(agent, file)));
+    rpc = new PiRpc([...launchArguments(model, { rpc: true, noTools: true, offline: true }), '--no-approve'], { cwd: project, env: piEnvironment(tempRoot, { offline: true }) });
     const state = await rpc.command('get_state');
     if (state.model?.provider !== 'warp' || state.model?.id !== model) throw new Error('Pi did not select the requested Warp model');
     const commands = await rpc.command('get_commands');
@@ -43,13 +43,13 @@ export async function inspectDevelopment(location, { project } = {}) {
   try {
     development = await readJson(location.development);
     development.project = resolveDevelopmentProject(location, development.project);
-    if (typeof development.descriptor !== 'string' || !path.isAbsolute(development.descriptor) || typeof development.project !== 'string' || !path.isAbsolute(development.project)) throw new Error('Development paths must be absolute.');
-    configuration = await api.readConfiguration(development.descriptor);
-    checks.push({ name: 'Configuration', ok: true, detail: development.descriptor });
+    if (typeof development.project !== 'string' || !path.isAbsolute(development.project)) throw new Error('The development project path must be absolute.');
+    configuration = await api.readConfiguration(location.descriptor);
+    checks.push({ name: 'Configuration', ok: true, detail: `${location.descriptor}: ${configuration.model.contextWindow} tokens${configuration.vramFraction === undefined ? '' : `, fitted to ${Math.round(configuration.vramFraction * 100)}% of GPU memory`}` });
   } catch (error) { checks.push({ name: 'Configuration', ok: false, detail: `${error.message} Run npm run setup -- --artifact <local.uma>.` }); }
   try {
     if (!configuration) throw new Error('Configure a model before checking discovery.');
-    const detail = await probeRegistration(location.agent, development.descriptor, configuration.model.id, project ?? development.project);
+    const detail = await probeRegistration(location.agent, configuration.model.id, project ?? development.project);
     checks.push({ name: 'Pi Package', ok: true, detail });
   } catch (error) { checks.push({ name: 'Pi Package', ok: false, detail: error.message }); }
   checks.push(...(await api.inspectNativeReadiness(configuration)).checks);

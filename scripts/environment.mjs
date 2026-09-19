@@ -7,7 +7,7 @@ export const root = fileURLToPath(new URL('../', import.meta.url));
 export const paths = (base = root) => ({
   root: base, state: path.join(base, '.pi-warp'), agent: path.join(base, '.pi-warp/agent'),
   demoAgent: path.join(base, '.pi-warp/demo-agent'), project: path.join(base, '.pi-warp/playground'),
-  development: path.join(base, '.pi-warp/development.json'), descriptor: path.join(base, '.pi-warp/warp.json'),
+  development: path.join(base, '.pi-warp/development.json'), descriptor: path.join(base, '.pi-warp/agent/extensions/warp.json'),
 });
 export const piCli = path.join(root, 'node_modules/@earendil-works/pi-coding-agent/dist/cli.js');
 const compiler = path.join(root, 'node_modules/typescript/bin/tsc');
@@ -57,14 +57,13 @@ export async function build() {
   if (await runNode([compiler, '-p', 'tsconfig.build.json']) !== 0) throw new Error('Build failed.');
 }
 
-export function piEnvironment(agent, descriptor, { safeMode = false, offline = false } = {}) {
+/** The Warp extension reads its configuration from `<agent>/extensions/warp.json`. */
+export function piEnvironment(agent, { safeMode = false, offline = false } = {}) {
   const env = { ...process.env, PI_CODING_AGENT_DIR: agent };
   delete env.PI_OFFLINE;
   if (safeMode || offline) { env.PI_OFFLINE = '1'; env.PI_TELEMETRY = '0'; }
   delete env.PI_CODING_AGENT_SESSION_DIR;
   delete env.PI_PACKAGE_DIR;
-  delete env.WARP_CONFIG_PATH;
-  if (descriptor) env.WARP_CONFIG_PATH = descriptor;
   return env;
 }
 

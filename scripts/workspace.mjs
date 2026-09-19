@@ -52,10 +52,9 @@ export async function prepareWorkspace(location, { demo = false, packageRoot = r
   await writeJson(settingsPath, { ...settings, packages });
 }
 
-export async function saveDevelopment(location, descriptor) {
+export async function saveDevelopment(location) {
   const previous = await exists(location.development) ? await readJson(location.development) : {};
-  const development = { ...previous, descriptor: descriptor ?? previous.descriptor ?? location.descriptor,
-    project: resolveDevelopmentProject(location, previous.project) };
+  const development = { project: resolveDevelopmentProject(location, previous.project) };
   await writeJson(location.development, development);
   return development;
 }

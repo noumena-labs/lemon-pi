@@ -19,7 +19,7 @@ export function assessRepositoryAnswer(events, traces, fact, commands) {
 
 export async function runRepositoryAcceptance() {
   await ensureSippInstalled(); await build();
-  const api = await library(), dev = await readJson(paths().development), config = await api.readConfiguration(dev.descriptor);
+  const api = await library(), descriptor = paths().descriptor, config = await api.readConfiguration(descriptor);
   const readiness = await api.inspectNativeReadiness(config);
   if (!readiness.ready) throw new Error(readiness.checks.filter(c => !c.ok).map(c => c.detail).join('\n'));
   const output = path.join(root, '.pi-warp/repository-acceptance'); await mkdir(output, { recursive: true });
@@ -37,7 +37,8 @@ export async function runRepositoryAcceptance() {
   for (const test of cases) {
     const id = randomUUID(), traceFile = path.join(root, '.pi-warp/traces', id + '.jsonl');
     const agent = path.join(workspace, id); await writeJson(path.join(agent, 'settings.json'), { packages: [root] });
-    const env = { ...piEnvironment(agent, dev.descriptor), WARP_TRACE_ID: id };
+    await writeJson(path.join(agent, 'extensions/warp.json'), await readJson(descriptor));
+    const env = { ...piEnvironment(agent), WARP_TRACE_ID: id };
     const rpc = new PiRpc([...launchArguments(config.model.id), '--mode', 'rpc', '--no-session'], { cwd: test.project, env }, 60000);
     const result = { ...test, traceFile, startedAt: new Date().toISOString() };
     let turns = 0, limited = false;

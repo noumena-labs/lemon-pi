@@ -4,12 +4,12 @@ import path from 'node:path';
 import { beforeAll, expect, it, vi } from 'vitest';
 import { paths, root, build, readJson, writeJson, checkNode, launchArguments, piEnvironment, dependenciesPresent } from '../scripts/environment.mjs';
 import { prepareWorkspace, legacyWalkthrough, walkthrough, saveDevelopment } from '../scripts/workspace.mjs';
-import { setup, launch, parseArgs } from '../scripts/development.mjs';
+import { setup, launch, parseArgs, resolveWindow } from '../scripts/development.mjs';
 import { inspectDevelopment, probeRegistration } from '../scripts/doctor.mjs';
 import { writeUmaFixture } from './uma-fixture.ts';
 import { PiRpc } from '../scripts/pi-rpc.mjs';
 
-beforeAll(async () => { await build(); }, 20000);
+beforeAll(async () => { await build(); });
 
 async function temporary(action) {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-dev space-'));
@@ -22,11 +22,11 @@ async function temporary(action) {
 
 it('migrates saved playground defaults and generated walkthroughs while preserving custom edits', async () => temporary(async location => {
   await prepareWorkspace(location);
-  await writeJson(location.development, { project: location.project, descriptor: 'keep.json' });
+  await writeJson(location.development, { project: location.project });
   await writeFile(path.join(location.project, 'README.md'), legacyWalkthrough);
   await prepareWorkspace(location);
   expect(await readFile(path.join(location.project, 'README.md'), 'utf8')).toBe(walkthrough);
-  expect(await saveDevelopment(location)).toMatchObject({ project: location.root, descriptor: 'keep.json' });
+  expect(await saveDevelopment(location)).toEqual({ project: location.root });
   await writeFile(path.join(location.project, 'README.md'), 'developer walkthrough');
   await writeJson(location.development, { project: 'custom project' });
   await prepareWorkspace(location);
@@ -37,18 +37,21 @@ it('migrates saved playground defaults and generated walkthroughs while preservi
 it('sets up a fresh environment and preserves edits, sessions and descriptor on repeat setup', async () => temporary(async location => {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
-    const source = path.join(location.root, 'supplied.json');
     const artifact = path.join(location.root, 'fixture.uma');
     await writeUmaFixture(artifact);
-    await writeJson(source, { artifactPath: 'fixture.uma', backend: 'cuda', model: 'registration-fixture', contextWindow: 4096, maxTokens: 128 });
-    expect(await setup(location, { artifact })).toBe(0);
+    // The fit plans against a real GPU and artifact; here it states what a 16 GiB card would admit.
+    const fit = vi.fn(async (_artifact, vramFraction) => ({ gpu: 'Test GPU', totalBytes: 16 * 2 ** 30, deviceBytes: 16 * 2 ** 30 * vramFraction, contextWindow: vramFraction < 0.75 ? 8192 : 16384 }));
+    expect(await setup(location, { artifact }, fit)).toBe(0);
+    expect(fit).toHaveBeenLastCalledWith(artifact, 0.75);
     const config = await readJson(location.descriptor);
-    expect(config.artifactPath).toBe(artifact);
+    expect(config).toMatchObject({ artifactPath: artifact, vramFraction: 0.75, contextWindow: 16384 });
+    expect(config.artifactIdentity).toBeTruthy();
     const settings = await readJson(path.join(location.agent, 'settings.json'));
     expect(settings.packages).toContain(root);
+    expect(settings.compaction).toEqual({ enabled: true, reserveTokens: 8192, keepRecentTokens: 4096 });
     await writeFile(path.join(location.project, 'message.txt'), 'developer changes');
     await writeFile(path.join(location.agent, 'session-sentinel'), 'keep');
-    await setup(location, {});
+    await setup(location, {}, fit);
     expect(await readFile(path.join(location.project, 'message.txt'), 'utf8')).toBe('developer changes');
     expect(await readFile(path.join(location.agent, 'session-sentinel'), 'utf8')).toBe('keep');
     expect(await readJson(location.descriptor)).toEqual(config);
@@ -65,6 +68,27 @@ it('sets up a fresh environment and preserves edits, sessions and descriptor on 
   } finally { log.mockRestore(); }
 }), 40000);
 
+it('fits the window to a share of the GPU, refits a fitted window and keeps a stated one', async () => {
+  const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  try {
+    const fit = vi.fn(async (_artifact, vramFraction) => ({ gpu: 'Test GPU', totalBytes: 16 * 2 ** 30, deviceBytes: 16 * 2 ** 30 * vramFraction, contextWindow: vramFraction < 0.75 ? 8192 : 16384 }));
+    const artifactPath = path.resolve('model.uma');
+    expect(await resolveWindow({}, {}, fit)).toBeUndefined();
+    const fitted = await resolveWindow({}, { artifact: 'model.uma' }, fit);
+    expect(fitted).toEqual({ artifactPath, vramFraction: 0.75, contextWindow: 16384 });
+    expect(log.mock.calls.at(-1)[0]).toContain('75% = 12.00 GiB');
+    expect(await resolveWindow({ ...fitted, maxTokens: 512 }, { vram: 0.5 }, fit)).toEqual({ artifactPath, vramFraction: 0.5, contextWindow: 8192, maxTokens: 512 });
+    expect(await resolveWindow(fitted, {}, fit)).toEqual(fitted);
+    expect(fit).toHaveBeenCalledTimes(3);
+    const stated = await resolveWindow(fitted, { context: 2048 }, fit);
+    expect(stated).toEqual({ artifactPath, contextWindow: 2048 });
+    expect(await resolveWindow(stated, {}, fit)).toEqual(stated);
+    expect(await resolveWindow(stated, { vram: 0.75 }, fit)).toEqual(fitted);
+    expect(fit).toHaveBeenCalledTimes(4);
+    await expect(resolveWindow(fitted, { vram: 0.5, context: 2048 }, fit)).rejects.toThrow('either');
+  } finally { log.mockRestore(); }
+});
+
 it('reports missing setup/configuration and blocks production without opening a demo', async () => temporary(async location => {
   expect(await dependenciesPresent(location.root)).toBe(false);
   const report = await inspectDevelopment(location);
@@ -76,8 +100,8 @@ it('reports missing setup/configuration and blocks production without opening a 
 it('loads the production Pi Package from an unrelated working directory containing spaces', async () => temporary(async location => {
   await prepareWorkspace(location);
   await writeUmaFixture(path.join(location.state, 'missing.uma'), { revision: 'package-fixture' });
-  await writeJson(location.descriptor, { model: 'package-fixture', artifactPath: 'missing.uma', backend: 'cuda', contextWindow: 4096, maxTokens: 128 });
-  expect(await probeRegistration(location.agent, location.descriptor, 'package-fixture', location.project)).toContain('registered /warp');
+  await writeJson(location.descriptor, { model: 'package-fixture', artifactPath: path.join(location.state, 'missing.uma'), backend: 'cuda', contextWindow: 4096, maxTokens: 128 });
+  expect(await probeRegistration(location.agent, 'package-fixture', location.project)).toContain('registered /warp');
   const settings = await readJson(path.join(location.agent, 'settings.json'));
   expect(settings.packages).not.toContain(path.join(root, 'tests/demo'));
 }), 20000);
@@ -91,7 +115,7 @@ it('keeps demo registration separate and uses stable absolute launch paths', asy
   expect(path.isAbsolute(args[0])).toBe(true);
   expect(args).toContain('--continue');
   expect(args).not.toContain('-e');
-  const env = piEnvironment(location.agent, location.descriptor);
+  const env = piEnvironment(location.agent);
   expect(env.PI_CODING_AGENT_DIR).toBe(location.agent);
   expect(env.PI_OFFLINE).toBeUndefined();
   expect(env.PI_CODING_AGENT_SESSION_DIR).toBeUndefined();
@@ -102,7 +126,10 @@ it('validates bootstrap version and command arguments', () => {
   expect(() => checkNode('20.0.0')).toThrow('22.19');
   expect(() => checkNode('22.19.0')).not.toThrow();
   expect(() => parseArgs(['dev', '--runtime', 'fake'])).toThrow('Unknown option');
-  expect(() => parseArgs(['setup', '--config'])).toThrow('requires a path');
+  expect(() => parseArgs(['setup', '--artifact'])).toThrow('requires a path');
+  expect(() => parseArgs(['setup', '--vram', '1.5'])).toThrow('fraction');
+  expect(() => parseArgs(['setup', '--context', 'many'])).toThrow('token count');
+  expect(parseArgs(['setup', '--vram', '0.5'])).toMatchObject({ vram: 0.5 });
   expect(parseArgs(['dev', '--project', 'directory with spaces', '--continue'])).toMatchObject({ project: path.resolve('directory with spaces'), continuing: true });
 });
 
@@ -112,28 +139,28 @@ it('defaults to full Pi discovery and reserves restrictions for explicit safe mo
   try {
     const normal = launchArguments('fixture');
     for (const flag of ['--offline', '--no-tools', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-extensions', '--no-context-files', '--no-approve']) expect(normal).not.toContain(flag);
-    const env = piEnvironment('agent', 'descriptor');
+    const env = piEnvironment('agent');
     expect(env.PI_OFFLINE).toBeUndefined();
     expect(env.PI_TELEMETRY).toBe('1');
     const options = parseArgs(['dev', '--safe-mode', '--continue', '--project', 'space directory']);
     const safe = launchArguments('fixture', options);
     for (const flag of ['--offline', '--no-tools', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-extensions', '--no-context-files', '--no-approve', '--continue']) expect(safe).toContain(flag);
     expect(safe[safe.indexOf('-e') + 1]).toBe(path.join(root, 'extensions/warp.ts'));
-    expect(piEnvironment('agent', 'descriptor', options)).toMatchObject({ PI_OFFLINE: '1', PI_TELEMETRY: '0' });
+    expect(piEnvironment('agent', options)).toMatchObject({ PI_OFFLINE: '1', PI_TELEMETRY: '0' });
   } finally { vi.unstubAllEnvs(); }
 });
 
 it('stock Pi discovers skills normally and isolates safe mode while keeping Warp loaded', async () => temporary(async location => {
   await prepareWorkspace(location);
   await writeUmaFixture(path.join(location.state, 'model.uma'));
-  await writeJson(location.descriptor, { artifactPath: 'model.uma' });
+  await writeJson(location.descriptor, { artifactPath: path.join(location.state, 'model.uma'), contextWindow: 4096 });
   const skill = path.join(location.agent, 'skills/fixture-skill');
   await mkdir(skill, { recursive: true });
   await writeFile(path.join(skill, 'SKILL.md'), '---\nname: fixture-skill\ndescription: Fixture skill for discovery verification\n---\nRead message.txt.\n');
   for (const safeMode of [false, true]) {
     // Offline only in this test; normal discovery remains enabled in the first run.
     const mode = { safeMode, offline: true, rpc: true };
-    const rpc = new PiRpc(launchArguments('registration-fixture', mode), { cwd: location.project, env: piEnvironment(location.agent, location.descriptor, mode) });
+    const rpc = new PiRpc(launchArguments('registration-fixture', mode), { cwd: location.project, env: piEnvironment(location.agent, mode) });
     try {
       expect((await rpc.command('get_state')).model.id).toBe('registration-fixture');
       const { commands } = await rpc.command('get_commands');

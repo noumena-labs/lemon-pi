@@ -2,18 +2,22 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { WarpModel, WarpRuntime } from '../runtime/types.js';
 import type { RuntimeReadiness } from '../runtime/readiness.js';
 import { createWarpProvider } from './provider.js';
+import { continueTruncatedResponses } from './continuation.js';
 
 export function registerWarpExtension(pi: ExtensionAPI, options: {
   runtime: WarpRuntime;
   model?: WarpModel;
+  vramFraction?: number;
+  configurationPath?: string;
   readiness: RuntimeReadiness;
   configurationError?: string;
   demo?: boolean;
 }): void {
-  const { runtime, model, readiness, configurationError, demo } = options;
+  const { runtime, model, vramFraction, configurationPath, readiness, configurationError, demo } = options;
   const unavailableReason = readiness.ready ? undefined : readiness.checks.filter(check => !check.ok).map(check => check.detail).join('\n');
   const integration = createWarpProvider(runtime, model, { unavailableReason });
   pi.registerProvider(integration.provider);
+  if (model) continueTruncatedResponses(pi, model);
   pi.registerCommand('warp', { description: 'Show local Warp diagnostics', handler: async (_args, ctx) => {
     const metrics = integration.state.current ?? integration.state.last;
     const usage = ctx.getContextUsage();
@@ -23,7 +27,8 @@ export function registerWarpExtension(pi: ExtensionAPI, options: {
       'Profile: generic', 'Specialize: no', `Ready: ${readiness.ready ? 'yes' : 'no'}`, configurationError,
       ...readiness.checks.map(check => `${check.ok ? 'OK' : 'BLOCKED'} ${check.name}: ${check.detail}`),
       metrics ? `Last generation: ${metrics.status}, ${Math.round(metrics.durationMs ?? 0)} ms` : '',
-      `Context: ${usage?.tokens ?? 'unknown'} of ${model?.contextWindow ?? 'unconfigured'} tokens`,
+      `Context: ${usage?.tokens ?? 'unknown'} of ${model?.contextWindow ?? 'unconfigured'} tokens${vramFraction === undefined ? '' : ` (fitted to ${Math.round(vramFraction * 100)}% of GPU memory)`}`,
+      configurationPath ? `Configuration: ${configurationPath}` : '',
       metrics?.usage ? `Last usage: ${JSON.stringify(metrics.usage)}` : '',
       `Compactions: ${ctx.sessionManager.getBranch().filter(entry => entry.type === 'compaction').length}`,
     ].filter(Boolean).join('\n'), 'info');

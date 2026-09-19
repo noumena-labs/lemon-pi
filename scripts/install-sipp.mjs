@@ -1,14 +1,18 @@
-import { cp, mkdir, mkdtemp, rename, rm } from 'node:fs/promises';
+import { cp, copyFile, mkdir, mkdtemp, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { root, exists } from './environment.mjs';
 import { packageDirectories, verifyVendor } from '../src/runtime/vendor.js';
 
-/** npm may retain a local dependency when its version is unchanged. Compare all bytes. */
+/**
+ * npm may retain a local dependency when its version is unchanged, so the installed copy records the
+ * manifest of the vendored build it came from. Every import writes a new manifest.
+ */
 export async function ensureSippInstalled(base = root) {
   const vendor = path.join(base, 'vendor/sipp');
   await verifyVendor(vendor);
   const scope = path.join(base, 'node_modules/@sipphq');
-  try { await verifyVendor(vendor, scope); return false; } catch { /* Refresh only the two owned packages. */ }
+  const manifest = path.join(vendor, 'manifest.json'), installedManifest = path.join(scope, 'pi-warp-sipp-manifest.json');
+  if (await exists(installedManifest) && await readFile(installedManifest, 'utf8') === await readFile(manifest, 'utf8')) { await verifyVendor(vendor, scope); return false; }
   await mkdir(scope, { recursive: true });
   const staging = await mkdtemp(path.join(scope, '.pi-warp-install-'));
   const moved = [], installed = [];
@@ -22,7 +26,8 @@ export async function ensureSippInstalled(base = root) {
       await rename(path.join(staging, name), target); installed.push(name);
     }
     await verifyVendor(vendor, scope);
-    console.log('Installed verified copies of the repository-vendored Sipp build.');
+    await copyFile(manifest, installedManifest);
+    console.log('Installed copies of the repository-vendored Sipp build.');
     return true;
   } catch (error) {
     try {

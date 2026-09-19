@@ -16,8 +16,8 @@ let rpc, workspace;
 const assert = (value, message) => { if (!value) throw new Error(message); };
 try {
   await ensureSippInstalled(); await build();
-  const api = await library(), development = await readJson(paths().development);
-  const configuration = await api.readConfiguration(development.descriptor);
+  const api = await library(), descriptor = paths().descriptor;
+  const configuration = await api.readConfiguration(descriptor);
   const readiness = await api.inspectNativeReadiness(configuration);
   assert(readiness.ready, readiness.checks.filter(c => !c.ok).map(c => c.detail).join('\n'));
   report.configuration = configuration;
@@ -26,11 +26,12 @@ try {
   workspace = await mkdtemp(path.join(output, 'workspace-'));
   const agent = path.join(workspace, 'agent'), project = path.join(workspace, 'project');
   await mkdir(project); await writeJson(path.join(agent, 'settings.json'), { packages: [root] });
+  await writeJson(path.join(agent, 'extensions/warp.json'), await readJson(descriptor));
   const marker = randomUUID(); await writeFile(path.join(project, 'marker.txt'), marker);
   await writeFile(path.join(project, 'sample.js'), 'export const answer = 7;\n');
   const skill = path.join(agent, 'skills/native-fixture'); await mkdir(skill, { recursive: true });
   await writeFile(path.join(skill, 'SKILL.md'), '---\nname: native-fixture\ndescription: Read the native acceptance fixture\n---\nUse the read tool to read marker.txt, then report its exact contents.\n');
-  const start = (session) => new PiRpc([...launchArguments(configuration.model.id), '--mode', 'rpc', ...(session ? ['--session', session] : [])], { cwd: project, env: piEnvironment(agent, development.descriptor) }, 60000);
+  const start = (session) => new PiRpc([...launchArguments(configuration.model.id), '--mode', 'rpc', ...(session ? ['--session', session] : [])], { cwd: project, env: piEnvironment(agent) }, 60000);
   rpc = start();
   report.initialState = await rpc.command('get_state');
   await rpc.command('set_auto_retry', { enabled: false });

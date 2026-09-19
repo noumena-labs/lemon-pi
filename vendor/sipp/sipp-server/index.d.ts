@@ -2,8 +2,6 @@
 /* eslint-disable */
 /** Client facade for registered inference endpoints. */
 export declare class SippClient {
-  /** Count the fully rendered request without generating tokens. */
-  prepareChat(request: SippChatRequest): Promise<RequestBudget>
   constructor(options?: SippClientOptions)
   readonly models: ModelStore
   /** Register or replace a local, gateway, or direct provider endpoint. */
@@ -14,6 +12,8 @@ export declare class SippClient {
   query(request: SippQueryRequest): SippTextRun
   /** Start chat generation from ordered role/content messages. */
   chat(request: SippChatRequest): SippTextRun
+  /** Measure the exact rendered chat without starting generation. */
+  prepareChat(request: SippChatRequest): Promise<RequestBudget>
   /** Start a single-input embedding request. */
   embed(request: SippEmbedRequest): SippEmbeddingRun
   /** Start speech recognition from encoded WAV, MP3, or FLAC audio. */
@@ -23,15 +23,20 @@ export declare class SippClient {
 }
 
 /** Client storage configuration. */
-export interface RequestBudget {
-  readonly inputTokens: number
-  readonly outputTokens: number
-  readonly contextWindow: number
-  readonly fits: boolean
-}
-
 export interface SippClientOptions {
   readonly storageRoot?: string
+}
+
+/** Exact token budget returned before generation. */
+export interface RequestBudget {
+  /** Complete input tokens, including the resident prefix once. */
+  readonly inputTokens: number
+  /** Requested output allowance. */
+  readonly outputTokens: number
+  /** Allocated session capacity. */
+  readonly contextWindow: number
+  /** Whether input and output fit together. */
+  readonly fits: boolean
 }
 
 /** Model managed by a client model store. */
@@ -304,7 +309,6 @@ export interface ModelPlacementConfig {
   tensor_split?: Array<number>
   use_mmap?: boolean
   use_mlock?: boolean
-  fit_params?: boolean
   fit_params_min_ctx?: number
   fit_params_target_bytes?: Array<number>
   check_tensors?: boolean

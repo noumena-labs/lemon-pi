@@ -144,8 +144,7 @@ async function runCase(directory, name) {
 
 async function main() {
   const api = await library();
-  const development = await readJson(paths().development);
-  const configuration = await api.readConfiguration(development.descriptor);
+  const configuration = await api.readConfiguration(paths().descriptor);
   const readiness = await api.inspectNativeReadiness(configuration);
   if (!readiness.ready) throw new Error(readiness.checks.filter(check => !check.ok).map(check => check.detail).join('\n'));
   const output = path.join(root, '.pi-warp/sipp-tool-probe');
@@ -153,7 +152,8 @@ async function main() {
   const directory = await mkdtemp(path.join(output, 'run-'));
   const installed = path.join(root, 'node_modules/@sipphq');
   const manifest = await readJson(path.join(root, 'vendor/sipp/manifest.json'));
-  const installedHashes = Object.fromEntries(await Promise.all(Object.keys(manifest.files).map(async file => [file, await checksum(path.join(installed, file))])));
+  const nativeFile = 'sipp-server-win32-x64-msvc/native/sipp_node_cuda.win32-x64-msvc.node';
+  const installedHashes = { [nativeFile]: await checksum(path.join(installed, nativeFile)) };
   const fact = 'relay-' + randomUUID();
   const command = 'npm run check-' + randomUUID().slice(0, 8);
   const fixtures = { fact, command, files: {

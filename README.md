@@ -25,7 +25,7 @@ choices; use explicit flags for automation:
 npm run setup -- --update-sipp --artifact "D:\models\new-model.uma"
 ```
 
-`--artifact` or `--config` selects a replacement without a second UMA confirmation.
+`--artifact` selects a replacement without a second UMA confirmation.
 `--update-sipp` imports complete staged wrapper/CUDA packages, validates them before
 replacement, updates the relative lockfile, and refreshes installed copies. Missing
 or incomplete staged packages stop setup without replacing the current vendored
@@ -70,7 +70,7 @@ explicitly, even for a greeting; rebake it, or use safe mode for text chat.
 | `npm run dev -- --safe-mode` | Offline text chat; disable tools and resource discovery except the provider |
 | `npm run dev -- --project "D:\path\to\project"` | Use another working directory |
 | `npm run dev -- --continue` | Resume the latest session for that project |
-| `npm run doctor` | Read-only package, metadata, checksums and discovery checks |
+| `npm run doctor` | Read-only package, metadata, completeness and discovery checks |
 | `npm run demo` | Explicit scripted runtime with real Pi tools; separate sessions |
 | `npm run test:e2e` | Deterministic stock-Pi loading and tool-flow tests |
 | `npm run test:native` | Opt-in real CUDA read/edit/skill/thinking/cancellation acceptance |
@@ -121,29 +121,53 @@ retrying. The loaded model stays resident through that error and through Esc.
 Pi's compaction defaults (`reserveTokens: 16384`, `keepRecentTokens: 20000`) assume a very
 large window. For a local window set them in Pi's `settings.json`; `npm run setup` prints
 the values for the configured artifact and applies them to the development agent.
-For a 128,000-token window:
+For a 131,072-token window with the default 16,384-token output limit:
 
 ```json
-{ "compaction": { "enabled": true, "reserveTokens": 16000, "keepRecentTokens": 32000 } }
+{ "compaction": { "enabled": true, "reserveTokens": 20480, "keepRecentTokens": 32768 } }
 ```
 
-The rule is `reserveTokens = max(4096, context / 8)` and `keepRecentTokens = context / 4`.
+The rule is `reserveTokens = max(context / 8, maxTokens + 4096)` and `keepRecentTokens = context / 4`.
 See [context management](docs/CONTEXT_RECOVERY.md).
 
-`.pi-warp/warp.json` needs only:
+### Context window and GPU memory
 
-```json
-{ "artifactPath": "D:/models/model.uma" }
+Warp allocates a session in full for its context window, so the window is fitted to the
+GPU rather than assumed. `npm run setup` gives Warp a share of the GPU's memory as its
+budget, loads the artifact without stating a window, and saves the window Warp serves:
+the largest whose session fits that budget beside the weights.
+
+```sh
+npm run setup -- --artifact "D:\models\model.uma"   # fits to 75% of GPU memory
+npm run setup -- --vram 0.5                          # use half the GPU instead
+npm run setup -- --context 32768                     # or state the window outright
 ```
 
-Optional advanced `contextWindow` and `maxTokens` overrides must be positive
-integers, with output <= effective context <= artifact maximum. Defaults are the
-artifact maximum and `min(2048, max(1, floor(context / 4)))`. Pi and Sipp receive the
-same effective context; it is allocated on the GPU at the first prompt, so lower
-`contextWindow` when the artifact maximum does not fit in device memory. Relative artifact paths resolve
-against the descriptor directory. Existing descriptors remain readable, but
-manual model IDs are replaced by artifact metadata. URL/UNC sources are rejected.
-Use `npm run setup -- --config path/to/descriptor.json` to import overrides.
+```text
+NVIDIA GeForce RTX 3090: 24.00 GiB; Warp may use 75% = 18.00 GiB
+Largest context window that fits: 131072 tokens
+```
+
+Pi has no per-extension settings, so the configuration follows Pi's convention for
+extensions: `extensions/warp.json` under the agent directory (`~/.pi/agent`, or
+`.pi-warp/agent` under `npm run dev`). `/warp` prints its path.
+
+```json
+{ "artifactPath": "D:/models/model.uma", "vramFraction": 0.75, "contextWindow": 131072 }
+```
+
+`contextWindow` is required and may be edited by hand, up to the artifact maximum;
+`vramFraction` marks a fitted window, which every later `npm run setup` refits.
+Run setup again after changing the artifact or the GPU: the file records the artifact
+build the window was fitted for, and Pi reports a configuration error when it differs.
+`maxTokens` is the most one response may generate, reasoning and tool calls included, and
+defaults to `min(16384, max(1, floor(context / 4)))`. Pi reports "Response was truncated
+before completion" when a response reaches it, and pi-warp then tells the model it was cut
+off and gives it another turn, up to three times in a row. Raise the limit in this file, up
+to the window, if responses are routinely cut off.
+Warp allocates nothing for output, so a higher limit costs no GPU memory, only room the
+input may not use. Relative artifact paths
+resolve against the file's directory. URL/UNC sources are rejected.
 
 ## Updating Sipp
 
@@ -158,7 +182,7 @@ This invokes Sipp's existing Node packaging script, copies the complete staged
 wrapper and Windows CUDA package, rewrites its platform dependency to a relative
 local path, checks completeness, and swaps in the validated replacement. It does
 not compile Sipp, alter its source, commit, or push. The manifest records the source
-revision, dirty status, versions and SHA-256 hashes. Dirty status describes the
+revision, dirty status, import time and versions. Dirty status describes the
 source checkout at staging time, not independently proven binary build provenance.
 
 Native binaries under `vendor/sipp/` use Git LFS; wrapper and metadata use normal

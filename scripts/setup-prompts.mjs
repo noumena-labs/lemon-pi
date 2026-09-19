@@ -18,9 +18,8 @@ export async function setupChoices(location, options, ask, importSipp = vendorSi
   const update = options.updateSipp || (ask && await confirm(`Pull the latest staged Sipp build from ${source} into this repository?`, ask));
   if (update) await importSipp({ stage: false });
   else if (!ask) console.log('Keeping vendored Sipp. Use --update-sipp to import the latest staged local build.');
-  if (!ask || options.artifact || options.config) return selected;
-  const previous = await exists(location.development) ? await readJson(location.development) : {};
-  const descriptor = previous.descriptor ?? location.descriptor;
+  if (!ask || options.artifact) return selected;
+  const descriptor = location.descriptor;
   let current;
   if (await exists(descriptor)) {
     try {
@@ -31,7 +30,7 @@ export async function setupChoices(location, options, ask, importSipp = vendorSi
   if (current) {
     console.log(`Current UMA: ${current}`);
     if (!await confirm('Replace the configured UMA?', ask)) return selected;
-  } else if (!previous.descriptor && process.env.WARP_CONFIG_PATH) return selected;
+  }
   const answer = (await ask('Local CUDA UMA path (blank keeps current configuration): ')).trim();
   const artifact = answer.replace(/^"(.*)"$/, '$1');
   if (artifact) selected.artifact = path.resolve(artifact);

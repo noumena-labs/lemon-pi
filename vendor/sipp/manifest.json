@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "sourceRevision": "4293d3f7ff0c90fef6b0d6fa8335bb5f0617ce5a",
+  "sourceRevision": "a007fbaa38393def65967c2017c3d017981ca823",
   "sourceDirty": true,
-  "sourceStateRecordedAt": "2026-09-18T20:43:02.500Z",
+  "sourceStateRecordedAt": "2026-09-19T14:48:24.873Z",
   "importMode": "existing-staged-packages",
   "provenanceNote": "Source checkout state recorded at import; not proof of binary build revision.",
   "platform": "win32-x64-msvc",
@@ -10,18 +10,5 @@
   "versions": {
     "sipp-server": "0.1.0",
     "sipp-server-win32-x64-msvc": "0.1.0"
-  },
-  "files": {
-    "sipp-server/gateway-profile.js": "0737fb51650f20be065a67e6c97e01dce68e9fedf54d635b88713c95c7225a3d",
-    "sipp-server/index.d.ts": "bcc5678973d3d16fca45e47277c080d04b098b81a19415518c01ffa95c644746",
-    "sipp-server/LICENSE": "2410c178aba5db04286a5b7419a3490f8a1fa2d5af03798aa9d0165ff3c349ea",
-    "sipp-server/package.json": "180a6e7565006678650c31c8577683e0384c01985a378cbd2efef5fa77d4dc92",
-    "sipp-server/README.md": "2502dd2856968897ffc15644a76f808580d5bacfbae2ccadfb4932593a1b961e",
-    "sipp-server/router.d.ts": "7c4d5484d1d45c903a792615720859f372495e9e3fa381396f354c6962b3ede0",
-    "sipp-server/router.js": "ff07638f7d6f91fbc75e13286b559864f2429986c9aaa28031db7da4bf1b8b90",
-    "sipp-server-win32-x64-msvc/LICENSE": "2410c178aba5db04286a5b7419a3490f8a1fa2d5af03798aa9d0165ff3c349ea",
-    "sipp-server-win32-x64-msvc/native/sipp_node_cuda.win32-x64-msvc.node": "a07eaa658a795f5b56fb64a94058fe360609d0a6e9bd8d3bc6a4bb7aa49e5e5d",
-    "sipp-server-win32-x64-msvc/package.json": "9a945ac5e3c0c1bff6e8d8ff67cce480545e96d9d8c14258e9cf087842a83a49",
-    "sipp-server-win32-x64-msvc/README.md": "2502dd2856968897ffc15644a76f808580d5bacfbae2ccadfb4932593a1b961e"
   }
 }

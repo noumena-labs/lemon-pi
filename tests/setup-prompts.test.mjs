@@ -9,7 +9,6 @@ import { parseArgs } from '../scripts/development.mjs';
 async function fixture(action) {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-prompts-'));
   const location = paths(dir);
-  await writeJson(location.development, { descriptor: location.descriptor });
   await writeJson(location.descriptor, { artifactPath: 'old model.uma', contextWindow: 4096 });
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try { await action(location, log); }
@@ -26,7 +25,7 @@ it('asks about Sipp and shows current UMA while preserving both on No', async ()
   expect(await setupChoices(location, {}, ask, importer)).toEqual({});
   expect(ask.mock.calls[0][0]).toContain('.build');
   expect(ask.mock.calls[1][0]).toContain('Replace');
-  expect(log).toHaveBeenCalledWith(`Current UMA: ${path.join(location.state, 'old model.uma')}`);
+  expect(log).toHaveBeenCalledWith(`Current UMA: ${path.join(path.dirname(location.descriptor), 'old model.uma')}`);
   expect(importer).not.toHaveBeenCalled();
   expect(await readJson(location.descriptor)).toEqual({ artifactPath: 'old model.uma', contextWindow: 4096 });
 }));

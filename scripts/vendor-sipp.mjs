@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { root, runNode, exists } from './environment.mjs';
-import { inventory, packageDirectories, verifyVendor } from '../src/runtime/vendor.js';
+import { packageDirectories, verifyVendor } from '../src/runtime/vendor.js';
 
 export const sippSource = path.resolve(root, '../Sipp-Internal');
 export async function vendorSipp({ stage = true, source = sippSource } = {}) {
@@ -13,7 +13,7 @@ const destination = path.join(root, 'vendor/sipp');
 if (!staging.startsWith(source + path.sep)) throw new Error('Invalid upstream staging path');
 if (stage && await runNode([path.join(source, 'lib/node/scripts/stage-package.mjs')], { cwd: source, env: { ...process.env, SIPP_NODE_PACKAGE_NAME: '@sipphq/sipp-server' } })) throw new Error('Sipp packaging failed; existing vendor preserved');
 for (const required of ['sipp-server/package.json', 'sipp-server-win32-x64-msvc/package.json', 'sipp-server-win32-x64-msvc/native/sipp_node_cuda.win32-x64-msvc.node']) {
-  if (!await exists(path.join(staging, required))) throw new Error(`Staged Sipp CUDA build is incomplete: missing ${path.join(staging, required)}. Stage a complete Windows CUDA package in Sipp-Internal, or rerun setup and answer No to keep the vendored build.`);
+  if (!await exists(path.join(staging, required))) throw new Error(`Staged Sipp CUDA build is incomplete: missing ${path.join(staging, required)}. Sipp's Node build clears earlier backends, so build CUDA last: run "cargo xtask build node --backend cuda" in ${source}, then "npm run vendor:sipp" here. Or rerun setup and answer No to keep the vendored build.`);
 }
 await mkdir(path.join(root, 'vendor'), { recursive: true });
 const temporary = await mkdtemp(path.join(root, 'vendor/.sipp-staging-'));
@@ -29,7 +29,7 @@ try {
   const git = (...args) => execFileSync('git', ['-c', `safe.directory=${source.replaceAll('\\', '/')}`, '-C', source, ...args], { encoding: 'utf8' }).trim();
   const versions = {};
   for (const directory of packageDirectories) versions[directory] = JSON.parse(await readFile(path.join(temporary, directory, 'package.json'), 'utf8')).version;
-  await writeFile(path.join(temporary, 'manifest.json'), JSON.stringify({ schema: 1, sourceRevision: git('rev-parse', 'HEAD'), sourceDirty: Boolean(git('status', '--porcelain')), sourceStateRecordedAt: new Date().toISOString(), importMode: stage ? 'restaged' : 'existing-staged-packages', provenanceNote: 'Source checkout state recorded at import; not proof of binary build revision.', platform: 'win32-x64-msvc', backend: 'cuda', versions, files: await inventory(temporary) }, null, 2) + '\n');
+  await writeFile(path.join(temporary, 'manifest.json'), JSON.stringify({ schema: 1, sourceRevision: git('rev-parse', 'HEAD'), sourceDirty: Boolean(git('status', '--porcelain')), sourceStateRecordedAt: new Date().toISOString(), importMode: stage ? 'restaged' : 'existing-staged-packages', provenanceNote: 'Source checkout state recorded at import; not proof of binary build revision.', platform: 'win32-x64-msvc', backend: 'cuda', versions }, null, 2) + '\n');
   await verifyVendor(temporary);
   const previous = await exists(destination);
   if (previous) await rename(destination, backup);

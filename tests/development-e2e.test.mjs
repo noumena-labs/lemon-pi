@@ -13,7 +13,7 @@ it('runs text, real read/edit tools, cancellation and recovery in a stock Pi sub
   try {
     await prepareWorkspace(location, { demo: true });
     rpc = new PiRpc([...launchArguments('pi-warp-demo', { rpc: true, offline: true }), '--tools', 'read,edit'], {
-      cwd: location.project, env: piEnvironment(location.demoAgent, undefined, { offline: true }),
+      cwd: location.project, env: piEnvironment(location.demoAgent, { offline: true }),
     });
     expect((await rpc.command('get_state')).model).toMatchObject({ provider: 'warp', id: 'pi-warp-demo' });
     expect((await rpc.command('get_commands')).commands.some(command => command.name === 'warp')).toBe(true);

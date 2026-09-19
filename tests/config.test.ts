@@ -2,7 +2,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { readConfiguration, compactionSettings, toPiModel } from '../src/provider/models.js';
+import { readConfiguration, compactionSettings, defaultMaxTokens, toPiModel } from '../src/provider/models.js';
 import { model } from './fixtures.js';
 import { writeUmaFixture, umaFixture } from './uma-fixture.js';
 
@@ -28,23 +28,29 @@ it('loads local descriptor paths and rejects network sources or incorrect backen
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-it('derives identity/defaults from UMA and validates overrides, metadata hashes and version', async () => {
+it('derives identity from UMA, requires a fitted window, and validates limits, metadata hashes and version', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-uma-'));
   const config = path.join(dir, 'warp.json'), artifact = path.join(dir, 'model.uma');
   try {
     await writeUmaFixture(artifact);
+    // A session is allocated in full for its window, so no window is ever assumed from the artifact maximum.
     await writeFile(config, JSON.stringify({ artifactPath: artifact, model: 'ignored' }));
-    expect((await readConfiguration(config)).model).toMatchObject({ id: 'registration-fixture', name: 'fixture-family', contextWindow: 32768, maxTokens: 2048 });
-    await writeUmaFixture(artifact, { maximumContext: 128000 });
-    expect((await readConfiguration(config)).model).toMatchObject({ contextWindow: 128000, maxTokens: 2048 });
-    await writeFile(config, JSON.stringify({ artifactPath: artifact, contextWindow: 16384 }));
-    expect((await readConfiguration(config)).model).toMatchObject({ contextWindow: 16384, maxTokens: 2048 });
-    await writeFile(config, JSON.stringify({ artifactPath: artifact }));
+    await expect(readConfiguration(config)).rejects.toThrow('npm run setup');
+    await writeFile(config, JSON.stringify({ artifactPath: artifact, model: 'ignored', contextWindow: 16384 }));
+    expect((await readConfiguration(config)).model).toMatchObject({ id: 'registration-fixture', name: 'fixture-family', contextWindow: 16384, maxTokens: 4096 });
+    const fitted = { artifactPath: artifact, vramFraction: 0.75, contextWindow: 32768, artifactIdentity: (await readConfiguration(config)).metadata.artifactIdentity };
+    await writeFile(config, JSON.stringify(fitted));
+    expect(await readConfiguration(config)).toMatchObject({ vramFraction: 0.75, model: { contextWindow: 32768 } });
+    await writeFile(config, JSON.stringify({ ...fitted, artifactIdentity: 'another-build' }));
+    await expect(readConfiguration(config)).rejects.toThrow('different build');
+    await writeFile(config, JSON.stringify({ ...fitted, vramFraction: 1.5 }));
+    await expect(readConfiguration(config)).rejects.toThrow('vramFraction');
     await writeUmaFixture(artifact, { maximumContext: 7 });
+    await writeFile(config, JSON.stringify({ artifactPath: artifact, contextWindow: 7 }));
     expect((await readConfiguration(config)).model).toMatchObject({ contextWindow: 7, maxTokens: 1 });
     await writeFile(config, JSON.stringify({ artifactPath: artifact, contextWindow: 8 }));
     await expect(readConfiguration(config)).rejects.toThrow('exceeds');
-    await writeFile(config, JSON.stringify({ artifactPath: artifact }));
+    await writeFile(config, JSON.stringify({ artifactPath: artifact, contextWindow: 7 }));
     const corrupt = umaFixture(); corrupt[80] = corrupt[80]! ^ 1; await writeFile(artifact, corrupt);
     await expect(readConfiguration(config)).rejects.toThrow('digest');
     const version = umaFixture(); version.writeUInt16LE(9, 4); await writeFile(artifact, version);
@@ -60,7 +66,7 @@ it('offers tools and reasoning exactly when the artifact sealed their formats', 
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-uma-'));
   const config = path.join(dir, 'warp.json'), artifact = path.join(dir, 'model.uma');
   try {
-    await writeFile(config, JSON.stringify({ artifactPath: artifact }));
+    await writeFile(config, JSON.stringify({ artifactPath: artifact, contextWindow: 4096 }));
     await writeUmaFixture(artifact);
     expect((await readConfiguration(config)).model.capabilities).toEqual({ tools: false, thinking: false, thinkingSwitchable: false });
     expect(toPiModel((await readConfiguration(config)).model)).toMatchObject({ reasoning: false });
@@ -79,8 +85,15 @@ it('offers only truthful thinking controls in the actual Pi registry', async () 
   expect(getSupportedThinkingLevels(toPiModel({ ...model, capabilities: { tools: true, thinking: false } }))).toEqual(['off']);
 });
 
-it('scales Pi compaction settings to the local window', () => {
-  expect(compactionSettings(128000)).toEqual({ reserveTokens: 16000, keepRecentTokens: 32000 });
-  expect(compactionSettings(32768)).toEqual({ reserveTokens: 4096, keepRecentTokens: 8192 });
-  expect(compactionSettings(8192)).toEqual({ reserveTokens: 4096, keepRecentTokens: 2048 });
+it('allows a response long enough to reason and write a file, within a quarter of a small window', () => {
+  expect(defaultMaxTokens(131072)).toBe(16384);
+  expect(defaultMaxTokens(32768)).toBe(8192);
+  expect(defaultMaxTokens(8192)).toBe(2048);
+  expect(defaultMaxTokens(7)).toBe(1);
+});
+
+it('scales Pi compaction settings to the local window and reserves the output limit with room to spare', () => {
+  expect(compactionSettings(131072, 16384)).toEqual({ reserveTokens: 20480, keepRecentTokens: 32768 });
+  expect(compactionSettings(131072, 2048)).toEqual({ reserveTokens: 16384, keepRecentTokens: 32768 });
+  expect(compactionSettings(8192, 1024)).toEqual({ reserveTokens: 5120, keepRecentTokens: 2048 });
 });

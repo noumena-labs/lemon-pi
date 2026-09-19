@@ -42,27 +42,39 @@ and removes the native endpoint. Loaded resources are reused between requests.
 
 `vendor:sipp` invokes the upstream staging script, never a compiler. It copies
 complete packages into temporary repository-local staging, rewrites the platform
-dependency to a relative file path, hashes every file, validates, and replaces the
-old vendor directory with rollback on swap failure. The manifest records source
-revision/dirty status, versions, platform/backend and SHA-256 hashes. LFS handles
+dependency to a relative file path, validates, and replaces the old vendor directory
+with rollback on swap failure. The manifest records source revision/dirty status,
+import time, versions and platform/backend. LFS handles
 native binaries; model weights are never included.
 
-npm installs copies using relative file dependencies. Setup/dev additionally
-compare each installed file with the manifest and atomically replace the two owned
-packages when stale, including unchanged-version updates. Doctor verifies the same
-checksums without mutation and detects unmaterialized LFS pointers. npm archives
+npm installs copies using relative file dependencies. The installed copy keeps the
+manifest of the import it came from; setup/dev compare it with the vendored manifest
+and atomically replace the two owned packages when it differs, which covers
+unchanged-version updates. Validation is completeness, matching versions and an
+unmaterialized-LFS-pointer check. Nothing is hashed: it runs on every Pi start, and
+the native library alone is over 150 MB. npm archives
 include vendor files plus bundled Sipp dependencies; Pi peers remain unbundled.
 Test-only code is excluded from package contents.
 
 ## UMA and configuration
 
-Setup persists only artifactPath and optional explicit contextWindow/maxTokens.
-The metadata reader validates the UMA header/schema, bounded table and metadata
-ranges, non-overlap, required fields and BLAKE3 section digests. It reads manifest,
-target and model_interface, never the weight arena. The artifact model revision is
-Pi's model ID and the family is its display name. CUDA is required. Effective
-context defaults to the artifact maximum; output defaults to min(2048, max(1,
-floor(context / 4))). Validated overrides cannot exceed artifact limits.
+Configuration is `extensions/warp.json` under Pi's agent directory, the convention Pi's own
+extensions follow; Pi has no per-extension settings. Setup persists artifactPath, a
+contextWindow, the artifact build it was fitted for, and either vramFraction (fitted) or
+nothing more (stated). The metadata reader validates the UMA header/schema, bounded table
+and metadata ranges, non-overlap, required fields and BLAKE3 section digests. It reads
+manifest, target and model_interface, never the weight arena. The artifact model revision
+is Pi's model ID and the family is its display name. CUDA is required.
+
+A Warp session is allocated in full for its window, so no window is derived at startup.
+Setup takes vramFraction (0.75 by default) of the GPU's total memory, which Sipp reports in
+`backendObservabilityJson`, as `warp.device_memory_bytes`, registers the artifact with no
+`n_ctx`, and reads the window Warp chose from `prepareChat`. Warp sizes a session without
+allocating it, so only the weights are loaded to ask. At run time the saved window is stated
+as `n_ctx`, which Warp serves or refuses at load; it is never shrunk. A missing window or a different artifact build is a configuration
+error. Output defaults to min(16384, max(1, floor(context / 4))): a
+response that reasons and then writes a file in one tool call needs thousands of tokens, and
+Warp allocates nothing for them.
 
 Registration/readiness do not initialize the native library or model. The first
 Pi prompt verifies installed provenance, pins the CUDA loader, registers the UMA

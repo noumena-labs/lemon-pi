@@ -2,11 +2,12 @@
 import assert from 'node:assert/strict';
 import { readFile, mkdir, writeFile } from 'node:fs/promises';
 import { ensureSippInstalled } from './install-sipp.mjs';
+import { paths } from './environment.mjs';
 await ensureSippInstalled();
 process.env.SIPP_NODE_BACKEND = 'cuda';
 const imported = await import('@sipphq/sipp-server');
 const { SippClient, Endpoint } = imported.default ?? imported;
-const descriptor = JSON.parse(await readFile(new URL('../.pi-warp/warp.json', import.meta.url), 'utf8'));
+const descriptor = JSON.parse(await readFile(paths().descriptor, 'utf8'));
 const context = 8192;
 const client = new SippClient();
 const model = await client.models.add([descriptor.artifactPath]);

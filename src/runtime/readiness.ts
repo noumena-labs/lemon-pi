@@ -20,7 +20,7 @@ export async function inspectNativeReadiness(configuration?: WarpConfiguration):
     catch (error) { checks.push({ name, ok: false, detail: error instanceof Error ? error.message : String(error) }); }
   };
   const root = await packageRoot();
-  await check('Vendored Sipp', async () => { await verifyVendor(path.join(root, 'vendor/sipp')); return 'Complete build; checksums and LFS materialization verified'; });
+  await check('Vendored Sipp', async () => { await verifyVendor(path.join(root, 'vendor/sipp')); return 'Complete build'; });
   await check('Installed Sipp', async () => {
     const entry = fileURLToPath(import.meta.resolve('@sipphq/sipp-server'));
     await verifyVendor(path.join(root, 'vendor/sipp'), path.dirname(path.dirname(entry)));
