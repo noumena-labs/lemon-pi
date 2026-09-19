@@ -20,8 +20,16 @@
 
 `npm run test:native` uses the actual production Pi Package, online startup, tools
 and skills enabled, isolated sessions and disposable files. The latest observed
-report is `.pi-warp/native-acceptance/2026-09-17T22-14-05.344Z.json` (ignored).
+report is `.pi-warp/native-acceptance/2026-09-17T23-33-07.709Z.json` (ignored).
 The original run is retained as `2026-09-17T22-11-48.640Z.json`.
+
+The expanded repository gate failed all nine fresh natural-language fixture runs
+and the real-checkout quickstart prompt. Report:
+`.pi-warp/repository-acceptance/run-7Ftkj4/report.json`. Single-file read, edit,
+skill and cancellation controls passed again; thinking remained unobserved.
+Direct Sipp replay reproduced the refusal and the separate two-file control's
+malformed repeated calls.
+The overall native acceptance command correctly exits nonzero.
 
 | Gate | Result |
 | --- | --- |

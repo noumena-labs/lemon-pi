@@ -1,6 +1,6 @@
 # Warp for Pi
 
-Run stock Pi's normal terminal UI with a repository-vendored Windows CUDA runtime.
+Run Pi's normal terminal UI with versioned context-recovery changes and a repository-vendored Windows CUDA runtime.
 Node >=22.19.0, Windows x64, and a CUDA-capable NVIDIA GPU are required for native inference.
 
 ## Start here
@@ -40,6 +40,13 @@ checkout as a Pi Package, and creates a persistent playground. State, configurat
 and sessions live under ignored `.pi-warp/`. Repeated setup preserves developer
 edits and sessions. Your normal Pi configuration is unchanged.
 
+Native `dev` opens this repository by default; `demo` opens the playground.
+Setup migrates the exact old generated playground default to the repository root;
+launch also resolves that legacy setting. Saved custom projects and explicit
+`--project` overrides are preserved. `--continue` resumes sessions for the selected
+project. Resume older playground conversations with
+`npm run dev -- --project .pi-warp/playground --continue`.
+
 `dev` defaults to normal online Pi startup with tools, skills, extensions, project
 context, themes and prompt templates enabled, subject to Pi's normal trust/settings.
 It still uses the dedicated `.pi-warp/agent` environment; it does not copy your
@@ -67,6 +74,7 @@ explicitly, even for a greeting; rebake it, or use safe mode for text chat.
 | `npm run demo` | Explicit scripted runtime with real Pi tools; separate sessions |
 | `npm run test:e2e` | Deterministic stock-Pi loading and tool-flow tests |
 | `npm run test:native` | Opt-in real CUDA read/edit/skill/thinking/cancellation acceptance |
+| `npm run test:native:repo` | Opt-in unchanged repository prompts, three fresh trials each, with request traces |
 | `npm run vendor:sipp` | Maintainer operation: replace vendored runtime from local build |
 
 `dev` checks installed contents against the vendored manifest and refreshes stale
@@ -82,7 +90,7 @@ press Esc to interrupt, then ask another question. Exit and resume with
 `npm run dev -- --safe-mode --continue`. An immediately submitted prompt waits up to five
 seconds for cancellation cleanup; no native requests overlap.
 
-For the tool walkthrough, run `npm run dev` with a tool-capable artifact, or
+For the tool walkthrough, run `npm run dev -- --project .pi-warp/playground` with a tool-capable artifact, or
 `npm run demo` for deterministic inference:
 
 1. Say hello.
@@ -94,12 +102,33 @@ For the tool walkthrough, run `npm run dev` with a tool-capable artifact, or
 
 The demo is scripted, runs no model, and is never selected by `dev`.
 
+In normal repository-root `npm run dev`, try: “Summarize this repository and tell me
+how to run its checks.” This is a native acceptance gate. The current LFM artifact
+fails it despite receiving the tools and system instructions.
+
 Safe mode also suppresses project context, other extensions, skills, themes and
 prompt templates, and disables startup telemetry. It is a diagnostic startup
 mode, not a security sandbox or an OS-level network firewall. It preserves sessions
 and configuration; use a fresh session if prior history contains tool results.
 
 ## Configuration
+
+Context is managed by stock Pi; pi-warp gives it what it needs. The model advertises the
+context Sipp allocates, every response reports exact token usage, and a request that does
+not fit fails with a `context_length_exceeded` error that Pi answers by compacting and
+retrying. The loaded model stays resident through that error and through Esc.
+
+Pi's compaction defaults (`reserveTokens: 16384`, `keepRecentTokens: 20000`) assume a very
+large window. For a local window set them in Pi's `settings.json`; `npm run setup` prints
+the values for the configured artifact and applies them to the development agent.
+For a 128,000-token window:
+
+```json
+{ "compaction": { "enabled": true, "reserveTokens": 16000, "keepRecentTokens": 32000 } }
+```
+
+The rule is `reserveTokens = max(4096, context / 8)` and `keepRecentTokens = context / 4`.
+See [context management](docs/CONTEXT_RECOVERY.md).
 
 `.pi-warp/warp.json` needs only:
 
@@ -108,9 +137,10 @@ and configuration; use a fresh session if prior history contains tool results.
 ```
 
 Optional advanced `contextWindow` and `maxTokens` overrides must be positive
-integers, with output <= effective context <= artifact maximum. Defaults are
-`min(artifact maximum, 8192)` and `min(2048, max(1, floor(context / 4)))`.
-Pi and Sipp receive the same effective context. Relative artifact paths resolve
+integers, with output <= effective context <= artifact maximum. Defaults are the
+artifact maximum and `min(2048, max(1, floor(context / 4)))`. Pi and Sipp receive the
+same effective context; it is allocated on the GPU at the first prompt, so lower
+`contextWindow` when the artifact maximum does not fit in device memory. Relative artifact paths resolve
 against the descriptor directory. Existing descriptors remain readable, but
 manual model IDs are replaced by artifact metadata. URL/UNC sources are rejected.
 Use `npm run setup -- --config path/to/descriptor.json` to import overrides.
@@ -148,6 +178,7 @@ consumer-directory paths. Pi packages remain unbundled peers.
 - [x] Real mid-stream interruption, immediate next prompt, clean process exit
 - [x] Structured tools and reasoning through the vendored Sipp build (fake native module)
 - [x] Native read, edit, readback and skill tool loops through Pi on LFM F16 CUDA
+- [ ] Unchanged repository questions autonomously inspect files and answer correctly
 - [ ] Native separated thinking output (declared, but not observed)
 - [ ] Qwen3.8-27B hardware acceptance
 
@@ -164,6 +195,12 @@ sessions are retained under ignored `.pi-warp/native-acceptance/`. Scenarios hav
 60-second RPC/event timeouts and a six-turn bound; failures are never automatically
 retried. Missing thinking output is recorded as unverified and exits nonzero.
 The acceptance project is disposable but this runner is not an OS sandbox.
+
+`test:native` also runs the repository-question gate. Its reports and disposable
+projects live under `.pi-warp/repository-acceptance/`; opt-in request traces live
+under `.pi-warp/traces/`. These contain conversation and source-file content.
+Normal launches do not log prompt content. Failed attempts remain available;
+explicit-read controls do not count as passing the repository-question gate.
 
 ```sh
 npm run typecheck

@@ -16,12 +16,16 @@ export function registerWarpExtension(pi: ExtensionAPI, options: {
   pi.registerProvider(integration.provider);
   pi.registerCommand('warp', { description: 'Show local Warp diagnostics', handler: async (_args, ctx) => {
     const metrics = integration.state.current ?? integration.state.last;
+    const usage = ctx.getContextUsage();
     ctx.ui.notify([
       demo ? 'Warp DEMO — deterministic test runtime, no model inference' : 'Warp',
       `Model: ${model?.id ?? 'not configured'}`, `Backend: ${runtime.identity.engine} / ${runtime.identity.backend}`,
       'Profile: generic', 'Specialize: no', `Ready: ${readiness.ready ? 'yes' : 'no'}`, configurationError,
       ...readiness.checks.map(check => `${check.ok ? 'OK' : 'BLOCKED'} ${check.name}: ${check.detail}`),
       metrics ? `Last generation: ${metrics.status}, ${Math.round(metrics.durationMs ?? 0)} ms` : '',
+      `Context: ${usage?.tokens ?? 'unknown'} of ${model?.contextWindow ?? 'unconfigured'} tokens`,
+      metrics?.usage ? `Last usage: ${JSON.stringify(metrics.usage)}` : '',
+      `Compactions: ${ctx.sessionManager.getBranch().filter(entry => entry.type === 'compaction').length}`,
     ].filter(Boolean).join('\n'), 'info');
   } });
   pi.on('session_shutdown', async () => { await integration.dispose(); });

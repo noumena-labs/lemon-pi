@@ -61,7 +61,7 @@ The metadata reader validates the UMA header/schema, bounded table and metadata
 ranges, non-overlap, required fields and BLAKE3 section digests. It reads manifest,
 target and model_interface, never the weight arena. The artifact model revision is
 Pi's model ID and the family is its display name. CUDA is required. Effective
-context defaults to min(maximum, 8192); output defaults to min(2048, max(1,
+context defaults to the artifact maximum; output defaults to min(2048, max(1,
 floor(context / 4))). Validated overrides cannot exceed artifact limits.
 
 Registration/readiness do not initialize the native library or model. The first

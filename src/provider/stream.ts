@@ -108,11 +108,19 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         terminal = true;
         events.push({ type: 'done', reason: result.stopReason, message: output });
       } catch (error) {
-        diagnosticTrace('provider-error', String(error), traceId);
+        // A trace write failure must still produce Pi's terminal error event.
+        try { diagnosticTrace('provider-error', String(error), traceId); } catch { /* Report the original failure through Pi. */ }
         terminal = true;
         const wasAborted = options.signal?.aborted || controller?.signal.aborted;
         output.stopReason = wasAborted ? 'aborted' : 'error';
+        // Pi compacts and retries when this message reads as a context overflow; Sipp names it so.
         output.errorMessage = error instanceof Error ? error.message : String(error);
+        if (error && typeof error === 'object' && 'code' in error && error.code === 'context_length_exceeded') {
+          const counts = error as { inputTokens?: number; outputTokens?: number; contextWindow?: number };
+          output.diagnostics = [{ type: 'context_length_exceeded', timestamp: Date.now(), details: {
+            inputTokens: counts.inputTokens, outputTokens: counts.outputTokens, contextWindow: counts.contextWindow,
+          } }];
+        }
         if (metrics) metrics.status = output.stopReason;
         controller?.abort();
         events.push({ type: 'error', reason: output.stopReason, error: output });

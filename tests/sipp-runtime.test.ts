@@ -36,7 +36,8 @@ it('rejects unsupported tools/backend, missing finish status and load failures',
   h.native.getActiveBackend = () => 'cuda';
   h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () {})(), response: Promise.resolve({ text: '', finishReason: '', usage: { outputTokens: 0 } }) }));
   await expect(h.runtime.generate(request, options)).rejects.toThrow('finish reason');
-  expect(h.remove).toHaveBeenCalledTimes(1);
+  expect(h.remove).not.toHaveBeenCalled();
+  await h.runtime.dispose(); expect(h.remove).toHaveBeenCalledTimes(1);
 });
 it('handles abort before loading, while loading and during generation without late deltas', async () => {
   const h = harness(), onEvent = vi.fn(), controller = new AbortController();
@@ -52,7 +53,29 @@ it('handles abort before loading, while loading and during generation without la
   await expect(h.runtime.generate(request, { signal: duringRun.signal, onEvent })).rejects.toThrow();
   expect(h.cancel).toHaveBeenCalledWith('caller_cancelled'); expect(onEvent).not.toHaveBeenCalled();
   await h.runtime.generate(request, { signal: new AbortController().signal, onEvent });
+  expect(h.add).toHaveBeenCalledTimes(2); expect(h.remove).toHaveBeenCalledTimes(1);
+  await h.runtime.dispose(); expect(h.remove).toHaveBeenCalledTimes(2);
+});
+it('keeps the loaded endpoint across a context overflow so Pi can compact and retry', async () => {
+  const h = harness(), options = { signal: new AbortController().signal, onEvent: vi.fn() };
+  const overflow = Object.assign(new Error('context_length_exceeded: 9000 input + 32 output tokens exceeds 8192 context tokens'), { code: 'context_length_exceeded' });
+  h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () {})(), response: Promise.reject(overflow) }));
+  await expect(h.runtime.generate(request, options)).rejects.toBe(overflow);
+  await h.runtime.generate(request, options);
+  expect(h.add).toHaveBeenCalledTimes(1); expect(h.remove).not.toHaveBeenCalled();
   await h.runtime.dispose();
+});
+it('removes an endpoint that finishes loading after dispose', async () => {
+  const h = harness();
+  let loaded = () => {};
+  h.add.mockImplementationOnce(() => new Promise(resolve => { loaded = () => resolve({}); }));
+  const generation = h.runtime.generate(request, { signal: new AbortController().signal, onEvent: vi.fn() });
+  await vi.waitFor(() => expect(h.add).toHaveBeenCalled());
+  const disposal = h.runtime.dispose();
+  loaded();
+  await expect(generation).rejects.toThrow('disposed');
+  await disposal;
+  expect(h.remove).toHaveBeenCalledTimes(1); expect(h.chat).not.toHaveBeenCalled();
 });
 
 it('carries tools, calls and results to Sipp and hands calls and reasoning back as Pi events', async () => {

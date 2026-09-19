@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { exists, readJson, writeJson, root } from './environment.mjs';
 
@@ -17,7 +17,7 @@ For the read/edit walkthrough, use npm run demo (deterministic inference):
 3. Edit greeting.js: change Hello to Hi.
 4. Read greeting.js to inspect the edit.
 5. Write a long response. Press Esc to interrupt, then say hello again.
-6. Exit Pi and run npm run dev -- --continue from pi-warp to resume.
+6. Exit Pi and resume with the same project: npm run dev -- --project .pi-warp/playground --continue.
 
 Use /warp for runtime diagnostics. In the explicit demo use npm run demo -- --continue.
 Demo responses are scripted; supported operations are hello, read message.txt,
@@ -25,13 +25,23 @@ read greeting.js, change Hello to Hi (or Hi to Hello), and a long response.
 The demo executes Pi's real read/edit tools but runs no model inference.
 `;
 
+// Upgrade only byte-for-byte generated content; customized walkthroughs stay intact.
+export const legacyWalkthrough = walkthrough
+  .replace(/Native dev opens[\s\S]*?1\. Say hello\./, 'Try these prompts in Pi:\n\n1. Say hello.')
+  .replace('6. Exit Pi and resume with the same project: npm run dev -- --project .pi-warp/playground --continue.', '6. Exit Pi and run npm run dev -- --continue from pi-warp to resume.');
+
 export async function prepareWorkspace(location, { demo = false, packageRoot = root } = {}) {
   await mkdir(location.project, { recursive: true });
   for (const [name, text] of Object.entries({ 'README.md': walkthrough,
     'message.txt': 'The Warp playground marker is violet-comet-42.\n',
     'greeting.js': 'export function greet(name) {\n  return `Hello, ${name}!`;\n}\n' })) {
     try { await writeFile(path.join(location.project, name), text, { flag: 'wx' }); }
-    catch (error) { if (error.code !== 'EEXIST') throw error; }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      if (name === 'README.md' && (await readFile(path.join(location.project, name), 'utf8')).replaceAll('\r\n', '\n') === legacyWalkthrough.replaceAll('\r\n', '\n')) {
+        await writeFile(path.join(location.project, name), text);
+      }
+    }
   }
   const settingsPath = path.join(demo ? location.demoAgent : location.agent, 'settings.json');
   const settings = await exists(settingsPath) ? await readJson(settingsPath) : {};

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { beforeAll, expect, it, vi } from 'vitest';
 import { paths, root, build, readJson, writeJson, checkNode, launchArguments, piEnvironment, dependenciesPresent } from '../scripts/environment.mjs';
-import { prepareWorkspace } from '../scripts/workspace.mjs';
+import { prepareWorkspace, legacyWalkthrough, walkthrough, saveDevelopment } from '../scripts/workspace.mjs';
 import { setup, launch, parseArgs } from '../scripts/development.mjs';
 import { inspectDevelopment, probeRegistration } from '../scripts/doctor.mjs';
 import { writeUmaFixture } from './uma-fixture.ts';
@@ -19,6 +19,20 @@ async function temporary(action) {
     await rm(dir, { recursive: true, force: true });
   }
 }
+
+it('migrates saved playground defaults and generated walkthroughs while preserving custom edits', async () => temporary(async location => {
+  await prepareWorkspace(location);
+  await writeJson(location.development, { project: location.project, descriptor: 'keep.json' });
+  await writeFile(path.join(location.project, 'README.md'), legacyWalkthrough);
+  await prepareWorkspace(location);
+  expect(await readFile(path.join(location.project, 'README.md'), 'utf8')).toBe(walkthrough);
+  expect(await saveDevelopment(location)).toMatchObject({ project: location.root, descriptor: 'keep.json' });
+  await writeFile(path.join(location.project, 'README.md'), 'developer walkthrough');
+  await writeJson(location.development, { project: 'custom project' });
+  await prepareWorkspace(location);
+  expect(await readFile(path.join(location.project, 'README.md'), 'utf8')).toBe('developer walkthrough');
+  expect((await saveDevelopment(location)).project).toBe('custom project');
+}));
 
 it('sets up a fresh environment and preserves edits, sessions and descriptor on repeat setup', async () => temporary(async location => {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});

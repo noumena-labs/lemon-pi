@@ -4,6 +4,7 @@ coverage/
 *.tgz
 .pi/
 .pi-warp/
+.sipp-models/
 warp.local.json
 
 *.uma

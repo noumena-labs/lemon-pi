@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { isContextOverflow } from '@earendil-works/pi-ai';
 import { createWarpProvider } from '../src/provider/provider.js';
 import { FakeRuntime } from './fake-runtime.js';
 import { context, model } from './fixtures.js';
@@ -40,6 +41,14 @@ describe('Pi stream contract', () => {
     const { events, result } = await collect(run());
     expect(events.at(-1)?.type).toBe('error');
     expect(result.errorMessage).toBe(message);
+  });
+  it('reports a native context overflow in the form Pi compacts and retries', async () => {
+    const runtime = new FakeRuntime();
+    runtime.generate = async () => { throw Object.assign(new Error('context_length_exceeded: 9000 input + 2048 output tokens exceeds 8192 context tokens'), { code: 'context_length_exceeded', inputTokens: 9000, outputTokens: 2048, contextWindow: 8192 }); };
+    const { result } = await collect(setup(runtime).run());
+    expect(result.stopReason).toBe('error');
+    expect(isContextOverflow(result, 8192)).toBe(true);
+    expect(result.diagnostics).toMatchObject([{ type: 'context_length_exceeded', details: { inputTokens: 9000, outputTokens: 2048, contextWindow: 8192 } }]);
   });
   it('rejects malformed final arguments, incomplete calls and missing stop reasons', async () => {
     const runtimes = [

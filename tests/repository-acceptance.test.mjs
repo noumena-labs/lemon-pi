@@ -17,8 +17,8 @@ it('migrates only the legacy playground default and preserves custom projects', 
 });
 it('repository acceptance requires inspection, replay and grounded answers together', () => {
   const final = { type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'fact-123 npm run checks' }] } };
-  const executed = { type: 'tool_execution_end', toolName: 'read', isError: false };
-  const traces = [{ kind: 'sipp-request', data: { request: { messages: [{ role: 'tool', content: 'fact-123' }] } } }];
+  const executed = { type: 'tool_execution_end', toolName: 'read', toolCallId: 'read-1', isError: false };
+  const traces = [{ kind: 'sipp-request', data: { request: { messages: [{ role: 'tool', toolName: 'read', toolCallId: 'read-1', content: 'fact-123' }] } } }];
   expect(assessRepositoryAnswer([executed, final], traces, 'fact-123', ['npm run checks']).passed).toBe(true);
   expect(assessRepositoryAnswer([final], traces, 'fact-123', ['npm run checks']).passed).toBe(false);
   expect(assessRepositoryAnswer([executed, final], [], 'fact-123', ['npm run checks']).passed).toBe(false);

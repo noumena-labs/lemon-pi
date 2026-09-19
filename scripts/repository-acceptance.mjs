@@ -12,7 +12,7 @@ export function assessRepositoryAnswer(events, traces, fact, commands) {
   const final = events.filter(e => e.type === 'message_end' && e.message?.role === 'assistant').at(-1)?.message;
   const text = final?.content.filter(c => c.type === 'text').map(c => c.text).join('') ?? '';
   const executions = events.filter(e => e.type === 'tool_execution_end' && !e.isError && ['read', 'bash', 'powershell', 'grep', 'find', 'ls'].includes(e.toolName));
-  const replayed = traces.some(t => t.kind === 'sipp-request' && t.data.request.messages.some(m => m.role === 'tool'));
+  const replayed = traces.some(t => t.kind === 'sipp-request' && t.data.request.messages.some(m => m.role === 'tool' && executions.some(e => e.toolCallId === m.toolCallId && e.toolName === m.toolName)));
   const checks = { stopped: final?.stopReason === 'stop', inspected: executions.length > 0, replayed, fact: text.includes(fact), commands: commands.every(c => text.includes(c)) };
   return { passed: Object.values(checks).every(Boolean), checks, text };
 }
@@ -58,6 +58,7 @@ export async function runRepositoryAcceptance() {
     let traces = [];
     try { traces = (await readFile(traceFile, 'utf8')).trim().split('\n').map(JSON.parse); } catch (error) { result.traceError = error.message; }
     Object.assign(result, assessRepositoryAnswer(result.events, traces, test.fact, test.commands));
+    result.providerErrors = traces.filter(t => t.kind === 'provider-error').map(t => t.data);
     if (result.error || result.traceError || !result.cleanExit) result.passed = false;
     report.runs.push(result); await writeJson(reportFile, report);
     console.log(`${test.control ? 'CONTROL' : 'REPOSITORY'} ${test.prompt} #${test.attempt}: ${result.passed ? 'PASS' : 'FAIL'} ${JSON.stringify(result.checks)}`);

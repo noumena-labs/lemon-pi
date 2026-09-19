@@ -36,6 +36,41 @@ export class SippWarpRuntime implements WarpRuntime {
   get capabilities(): WarpCapabilities {
     return this.configuration?.model.capabilities ?? { tools: false, thinking: false };
   }
+  private validateRequest(request: WarpRequest): void {
+    const configuration = this.configuration;
+    if (!configuration) throw new Error('Configure a local UMA with npm run setup -- --artifact <path>');
+    if (request.model !== configuration.model.id) throw new Error('Requested model does not match UMA identity');
+    if (request.toolChoice !== undefined && request.toolChoice !== 'auto' && request.toolChoice !== 'none') throw new Error('Unsupported tool choice: Sipp supports auto and none only');
+    if (request.tools.length && !this.capabilities.tools) throw new Error('This UMA artifact declares no tool-call family; structured tools are unavailable');
+    if (!Number.isSafeInteger(request.maxTokens) || request.maxTokens < 1 || request.maxTokens > configuration.model.maxTokens) throw new Error('Invalid Warp output limit');
+  }
+  private chatRequest(request: WarpRequest) {
+    return { messages: toSippMessages(request), emitTokens: true,
+      ...(request.tools.length && request.toolChoice !== 'none' ? { tools: request.tools } : {}),
+      ...(this.capabilities.thinking && this.capabilities.thinkingSwitchable ? { reasoning: request.thinking !== undefined } : {}),
+      options: { maxTokens: request.maxTokens, temperature: request.temperature } };
+  }
+  private guard(signal: AbortSignal): void {
+    signal.throwIfAborted();
+    if (this.disposed) throw new Error('Warp runtime is disposed');
+  }
+  /** Loads the artifact once. The endpoint outlives failed and aborted requests; only dispose releases it. */
+  private async initialize(signal: AbortSignal): Promise<void> {
+    if (this.endpoint) return;
+    const configuration = this.configuration!;
+    if (this.load === loadNative) {
+      const readiness = await inspectNativeReadiness(configuration);
+      if (!readiness.ready) throw new Error(readiness.checks.filter(check => !check.ok).map(check => check.detail).join('\n'));
+    }
+    this.guard(signal);
+    const native = await this.load(); this.guard(signal);
+    if (native.getActiveBackend() !== 'cuda') throw new Error('Sipp backend mismatch: CUDA required');
+    const client = new native.SippClient();
+    const model = await client.models.add([configuration.artifactPath]); this.guard(signal);
+    const endpoint = await client.add(this.endpointId, native.Endpoint.local(model, { runtime: { context: { n_ctx: configuration.model.contextWindow } } }));
+    if (signal.aborted || this.disposed) { await client.remove(this.endpointId); this.guard(signal); }
+    this.client = client; this.endpoint = endpoint;
+  }
   generate(request: WarpRequest, options: Parameters<WarpRuntime['generate']>[1]): Promise<WarpResult> {
     if (this.disposed) return Promise.reject(new Error('Warp runtime is disposed'));
     if (this.pending) return Promise.reject(new Error('Overlapping Warp generation is not supported'));
@@ -45,39 +80,15 @@ export class SippWarpRuntime implements WarpRuntime {
     return pending;
   }
   private async generateOnce(request: WarpRequest, { signal, onEvent, traceId }: Parameters<WarpRuntime['generate']>[1]): Promise<WarpResult> {
-    const guard = () => { signal.throwIfAborted(); if (this.disposed) throw new Error('Warp runtime is disposed'); };
+    const guard = () => this.guard(signal);
     guard();
-    const configuration = this.configuration;
-    if (!configuration) throw new Error('Configure a local UMA with npm run setup -- --artifact <path>');
-    if (request.model !== configuration.model.id) throw new Error('Requested model does not match UMA identity');
-    if (request.toolChoice !== undefined && request.toolChoice !== 'auto' && request.toolChoice !== 'none') throw new Error('Unsupported tool choice: Sipp supports auto and none only');
-    if (request.tools.length && !this.capabilities.tools) throw new Error('This UMA artifact declares no tool-call family; structured tools are unavailable');
-    if (!Number.isSafeInteger(request.maxTokens) || request.maxTokens < 1 || request.maxTokens > configuration.model.maxTokens) throw new Error('Invalid Warp output limit');
-    const messages = toSippMessages(request);
+    this.validateRequest(request);
     const cancel = () => this.run?.cancel('caller_cancelled');
     signal.addEventListener('abort', cancel, { once: true });
     try {
-      if (!this.endpoint) {
-        if (this.load === loadNative) {
-          const readiness = await inspectNativeReadiness(configuration);
-          if (!readiness.ready) throw new Error(readiness.checks.filter(check => !check.ok).map(check => check.detail).join('\n'));
-        }
-        guard();
-        const native = await this.load(); guard();
-        if (native.getActiveBackend() !== 'cuda') throw new Error('Sipp backend mismatch: CUDA required');
-        this.client = new native.SippClient();
-        const model = await this.client.models.add([configuration.artifactPath]); guard();
-        this.endpoint = await this.client.add(this.endpointId, native.Endpoint.local(model, { runtime: { context: { n_ctx: configuration.model.contextWindow } } }));
-        guard();
-      }
-      const sippRequest = {
-        messages, emitTokens: true,
-        ...(request.tools.length && request.toolChoice !== 'none' ? { tools: request.tools } : {}),
-        // Pi sends a reasoning level only when thinking is on; without one, the model answers directly.
-        ...(this.capabilities.thinking && this.capabilities.thinkingSwitchable ? { reasoning: request.thinking !== undefined } : {}),
-        options: { maxTokens: request.maxTokens, temperature: request.temperature },
-      };
-      diagnosticTrace('sipp-request', { configuration, request: sippRequest }, traceId);
+      await this.initialize(signal);
+      const sippRequest = this.chatRequest(request);
+      diagnosticTrace('sipp-request', { configuration: this.configuration, request: sippRequest }, traceId);
       const run = this.client!.chat({ ...sippRequest, endpoint: this.endpoint });
       this.run = run;
       const response = run.response;
@@ -109,18 +120,14 @@ export class SippWarpRuntime implements WarpRuntime {
       return { stopReason: final.finishReason, usage: final.usage };
     } catch (error) {
       this.run?.cancel('caller_cancelled');
-      await this.release();
       throw error;
     } finally { signal.removeEventListener('abort', cancel); this.run = undefined; }
-  }
-  private async release(): Promise<void> {
-    const client = this.client, endpoint = this.endpoint;
-    this.endpoint = undefined; this.client = undefined;
-    if (client && endpoint) await client.remove(this.endpointId);
   }
   async dispose(): Promise<void> {
     this.disposed = true; this.run?.cancel('server_shutdown');
     await this.pending?.catch(() => {});
-    await this.release();
+    const client = this.client;
+    this.endpoint = undefined; this.client = undefined;
+    await client?.remove(this.endpointId);
   }
 }

@@ -18,6 +18,11 @@ export function toPiModel(model: WarpModel): Model<'warp-local'> {
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 }
 
+/** Pi's compaction defaults (16384 reserved, 20000 kept) assume a very large window; these scale the same two settings to a local one. */
+export function compactionSettings(contextWindow: number): { reserveTokens: number; keepRecentTokens: number } {
+  return { reserveTokens: Math.max(4096, Math.floor(contextWindow / 8)), keepRecentTokens: Math.floor(contextWindow / 4) };
+}
+
 export async function readConfiguration(filename: string): Promise<WarpConfiguration> {
   const value: unknown = JSON.parse(await readFile(filename, 'utf8'));
   return parseConfiguration(value, filename);
@@ -33,7 +38,7 @@ export async function parseConfiguration(value: unknown, filename: string): Prom
   const artifactPath = path.resolve(path.dirname(filename), config.artifactPath);
   const metadata = await readUmaMetadata(artifactPath);
   if (metadata.backend !== 'cuda') throw new Error(`Unsupported UMA backend: ${metadata.backend}; this build requires cuda`);
-  const contextWindow = (config.contextWindow ?? Math.min(metadata.maximumContext, 8192)) as number;
+  const contextWindow = (config.contextWindow ?? metadata.maximumContext) as number;
   const model: WarpModel = { id: metadata.modelRevision, name: metadata.family,
     contextWindow, maxTokens: (config.maxTokens ?? Math.min(2048, Math.max(1, Math.floor(contextWindow / 4)))) as number,
     capabilities: { tools: metadata.tools, thinking: metadata.thinking, thinkingSwitchable: metadata.thinkingSwitchable } };

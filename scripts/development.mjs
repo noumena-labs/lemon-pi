@@ -50,7 +50,14 @@ export async function setup(location, options) {
     const value = await readJson(supplied);
     persisted = { artifactPath: configuration.artifactPath, ...(value.contextWindow === undefined ? {} : { contextWindow: value.contextWindow }), ...(value.maxTokens === undefined ? {} : { maxTokens: value.maxTokens }) };
   }
-  if (configuration) await writeJson(location.descriptor, persisted);
+  if (configuration) {
+    await writeJson(location.descriptor, persisted);
+    // Stock Pi sizes compaction for very large windows; the development agent gets settings that fit this artifact.
+    const settings = path.join(location.agent, 'settings.json');
+    const compaction = { enabled: true, ...api.compactionSettings(configuration.model.contextWindow) };
+    await writeJson(settings, { ...await readJson(settings), compaction });
+    console.log(`Context: ${configuration.model.contextWindow} tokens. Pi compaction for this window: ${JSON.stringify({ compaction })}`);
+  }
   await saveDevelopment(location, configuration ? location.descriptor : undefined);
   console.log(`Development environment: ${location.state}\nPlayground: ${location.project}`);
   const report = await inspectDevelopment(location);

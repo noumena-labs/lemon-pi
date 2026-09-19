@@ -2,6 +2,8 @@
 /* eslint-disable */
 /** Client facade for registered inference endpoints. */
 export declare class SippClient {
+  /** Count the fully rendered request without generating tokens. */
+  prepareChat(request: SippChatRequest): Promise<RequestBudget>
   constructor(options?: SippClientOptions)
   readonly models: ModelStore
   /** Register or replace a local, gateway, or direct provider endpoint. */
@@ -21,6 +23,13 @@ export declare class SippClient {
 }
 
 /** Client storage configuration. */
+export interface RequestBudget {
+  readonly inputTokens: number
+  readonly outputTokens: number
+  readonly contextWindow: number
+  readonly fits: boolean
+}
+
 export interface SippClientOptions {
   readonly storageRoot?: string
 }

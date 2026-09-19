@@ -2,7 +2,7 @@ import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
-import { readConfiguration, toPiModel } from '../src/provider/models.js';
+import { readConfiguration, compactionSettings, toPiModel } from '../src/provider/models.js';
 import { model } from './fixtures.js';
 import { writeUmaFixture, umaFixture } from './uma-fixture.js';
 
@@ -34,7 +34,12 @@ it('derives identity/defaults from UMA and validates overrides, metadata hashes 
   try {
     await writeUmaFixture(artifact);
     await writeFile(config, JSON.stringify({ artifactPath: artifact, model: 'ignored' }));
-    expect((await readConfiguration(config)).model).toMatchObject({ id: 'registration-fixture', name: 'fixture-family', contextWindow: 8192, maxTokens: 2048 });
+    expect((await readConfiguration(config)).model).toMatchObject({ id: 'registration-fixture', name: 'fixture-family', contextWindow: 32768, maxTokens: 2048 });
+    await writeUmaFixture(artifact, { maximumContext: 128000 });
+    expect((await readConfiguration(config)).model).toMatchObject({ contextWindow: 128000, maxTokens: 2048 });
+    await writeFile(config, JSON.stringify({ artifactPath: artifact, contextWindow: 16384 }));
+    expect((await readConfiguration(config)).model).toMatchObject({ contextWindow: 16384, maxTokens: 2048 });
+    await writeFile(config, JSON.stringify({ artifactPath: artifact }));
     await writeUmaFixture(artifact, { maximumContext: 7 });
     expect((await readConfiguration(config)).model).toMatchObject({ contextWindow: 7, maxTokens: 1 });
     await writeFile(config, JSON.stringify({ artifactPath: artifact, contextWindow: 8 }));
@@ -72,4 +77,10 @@ it('offers only truthful thinking controls in the actual Pi registry', async () 
   expect(getSupportedThinkingLevels(toPiModel({ ...model, capabilities: { tools: true, thinking: true, thinkingSwitchable: false } }))).toEqual(['high']);
   expect(getSupportedThinkingLevels(toPiModel({ ...model, capabilities: { tools: true, thinking: true, thinkingSwitchable: true } }))).toEqual(['off', 'high']);
   expect(getSupportedThinkingLevels(toPiModel({ ...model, capabilities: { tools: true, thinking: false } }))).toEqual(['off']);
+});
+
+it('scales Pi compaction settings to the local window', () => {
+  expect(compactionSettings(128000)).toEqual({ reserveTokens: 16000, keepRecentTokens: 32000 });
+  expect(compactionSettings(32768)).toEqual({ reserveTokens: 4096, keepRecentTokens: 8192 });
+  expect(compactionSettings(8192)).toEqual({ reserveTokens: 4096, keepRecentTokens: 2048 });
 });
