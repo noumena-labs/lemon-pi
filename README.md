@@ -52,6 +52,21 @@ context, themes and prompt templates enabled, subject to Pi's normal trust/setti
 It still uses the dedicated `.pi-warp/agent` environment; it does not copy your
 personal Pi packages or settings. Telemetry follows Pi and inherited preferences.
 
+Development observability is defined in `scripts/dev-observability.json`: a pinned
+revision of [pi-turn-metrics](https://github.com/leon-zym/pi-turn-metrics) and
+[pi-context-inspector](https://github.com/yuriteixeira/pi-context-inspector) 1.1.1.
+Setup and normal `npm run dev` synchronize these entries into `.pi-warp/agent/settings.json`,
+preserving unrelated packages and personal settings. Pi downloads missing packages on
+the first normal launch, which requires network access; later launches reuse them.
+The footer shows TTFT, tok/s and model/tool timings after completed responses;
+`/context` inspects prompts, tools and messages. Thinking is visible by default
+(Ctrl+T toggles it); an existing visibility preference is preserved.
+These are development tools, not Warp provider dependencies. The demo and safe mode
+do not load them. Downloads, model paths, credentials and sessions remain gitignored.
+Change the shared manifest to update the team defaults; for an already-installed Git
+extension, use Pi's `update --extensions` with `PI_CODING_AGENT_DIR` set to the absolute
+`.pi-warp/agent` path to reconcile its checkout to a changed revision.
+
 **Tools and reasoning come from the artifact.** When a UMA is baked, Forge reads
 the chat-template family its package declares (`[model] chat` in `forge.toml`,
 verified against the template) and seals the tool-call and reasoning formats in

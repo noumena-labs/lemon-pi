@@ -50,6 +50,21 @@ export async function prepareWorkspace(location, { demo = false, packageRoot = r
   if (!Array.isArray(packages)) throw new Error(`${settingsPath}: packages must be an array`);
   if (!packages.some(entry => (typeof entry === 'string' ? entry : entry.source) === packagePath)) packages.push(packagePath);
   await writeJson(settingsPath, { ...settings, packages });
+  if (!demo) await configureDevObservability(location);
+}
+
+/** Shared dev defaults only; downloaded packages and personal state remain local. */
+export async function configureDevObservability(location) {
+  const defaults = await readJson(new URL('./dev-observability.json', import.meta.url));
+  const settingsPath = path.join(location.agent, 'settings.json');
+  const settings = await exists(settingsPath) ? await readJson(settingsPath) : {};
+  const packages = settings.packages ?? [];
+  if (!Array.isArray(packages)) throw new Error(`${settingsPath}: packages must be an array`);
+  const identity = source => source.replace(/@[^@/]+$/, '');
+  const managed = new Set(defaults.packages.map(identity));
+  const otherPackages = packages.filter(entry => !managed.has(identity(typeof entry === 'string' ? entry : entry.source)));
+  const next = { ...settings, packages: [...otherPackages, ...defaults.packages], hideThinkingBlock: settings.hideThinkingBlock ?? defaults.hideThinkingBlock };
+  if (JSON.stringify(settings) !== JSON.stringify(next)) await writeJson(settingsPath, next);
 }
 
 export async function saveDevelopment(location) {

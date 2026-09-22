@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { checkNode, paths, root, exists, readJson, writeJson, ensureDependencies, build, runNode, launchArguments, piEnvironment } from './environment.mjs';
-import { prepareWorkspace, saveDevelopment } from './workspace.mjs';
+import { prepareWorkspace, saveDevelopment, configureDevObservability } from './workspace.mjs';
 import { inspectDevelopment, printReport, library } from './doctor.mjs';
 import { ensureSippInstalled } from './install-sipp.mjs';
 import { setupChoices } from './setup-prompts.mjs';
@@ -131,6 +131,7 @@ export async function launch(location, options, demo) {
     await step('Checking dependencies', ensureDependencies);
     await step('Verifying local Sipp installation', ensureSippInstalled);
     await step('Building development files', build);
+    if (!options.safeMode) await step('Configuring shared dev observability', () => configureDevObservability(location));
   }
   let development = { project: location.project };
   let model = 'pi-warp-demo';
@@ -149,6 +150,7 @@ export async function launch(location, options, demo) {
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('Interactive Pi needs a terminal. Run this command in your terminal, or use npm run test:e2e for headless checks.');
   const mode = { safeMode: options.safeMode };
   console.log('Starting interactive Pi...');
+  if (!demo && !options.safeMode) console.log('Pi installs missing dev extensions on first launch (network access required).');
   return runNode(launchArguments(model, { ...mode, continuing: options.continuing, extension: path.join(root, demo ? 'tests/demo/extension.ts' : 'extensions/warp.ts') }), { cwd: project, env: piEnvironment(agent, mode) });
 }
 

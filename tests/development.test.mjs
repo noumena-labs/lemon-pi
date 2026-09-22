@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { beforeAll, expect, it, vi } from 'vitest';
 import { paths, root, build, readJson, writeJson, checkNode, launchArguments, piEnvironment, dependenciesPresent } from '../scripts/environment.mjs';
-import { prepareWorkspace, legacyWalkthrough, walkthrough, saveDevelopment } from '../scripts/workspace.mjs';
+import { prepareWorkspace, legacyWalkthrough, walkthrough, saveDevelopment, configureDevObservability } from '../scripts/workspace.mjs';
 import { setup, launch, parseArgs, resolveWindow, deviceBudget } from '../scripts/development.mjs';
 import { inspectDevelopment, probeRegistration } from '../scripts/doctor.mjs';
 import { writeUmaFixture } from './uma-fixture.ts';
@@ -118,7 +118,8 @@ it('keeps demo registration separate and uses stable absolute launch paths', asy
   await prepareWorkspace(location);
   await prepareWorkspace(location, { demo: true });
   expect((await readJson(path.join(location.demoAgent, 'settings.json'))).packages).toEqual([path.join(root, 'tests/demo')]);
-  expect((await readJson(path.join(location.agent, 'settings.json'))).packages).toEqual([root]);
+  const defaults = await readJson(new URL('../scripts/dev-observability.json', import.meta.url));
+  expect((await readJson(path.join(location.agent, 'settings.json'))).packages).toEqual([root, ...defaults.packages]);
   const args = launchArguments('fixture', { continuing: true });
   expect(path.isAbsolute(args[0])).toBe(true);
   expect(args).toContain('--continue');
@@ -127,6 +128,22 @@ it('keeps demo registration separate and uses stable absolute launch paths', asy
   expect(env.PI_CODING_AGENT_DIR).toBe(location.agent);
   expect(env.PI_OFFLINE).toBeUndefined();
   expect(env.PI_CODING_AGENT_SESSION_DIR).toBeUndefined();
+}));
+
+it('reconciles shared observability pins without duplicating packages or overwriting personal settings', async () => temporary(async location => {
+  const filename = path.join(location.agent, 'settings.json');
+  await writeJson(filename, {
+    packages: [root, 'npm:personal-extension', 'git:github.com/leon-zym/pi-turn-metrics',
+      { source: 'npm:pi-context-inspector@1.0.0', extensions: [] }],
+    hideThinkingBlock: true, compaction: { enabled: false }, theme: 'light',
+  });
+  await configureDevObservability(location);
+  const once = await readFile(filename, 'utf8');
+  await configureDevObservability(location);
+  expect(await readFile(filename, 'utf8')).toBe(once);
+  const defaults = await readJson(new URL('../scripts/dev-observability.json', import.meta.url));
+  expect(JSON.parse(once)).toEqual({ packages: [root, 'npm:personal-extension', ...defaults.packages],
+    hideThinkingBlock: true, compaction: { enabled: false }, theme: 'light' });
 }));
 
 it('validates bootstrap version and command arguments', () => {

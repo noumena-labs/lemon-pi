@@ -1,0 +1,7 @@
+{
+  "packages": [
+    "git:github.com/leon-zym/pi-turn-metrics@2fb2deb154b585b40b9a870dd826d4e0c5f192f9",
+    "npm:pi-context-inspector@1.1.1"
+  ],
+  "hideThinkingBlock": false
+}
