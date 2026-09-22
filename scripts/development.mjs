@@ -111,17 +111,31 @@ export async function setup(location, options, fit = fitContext) {
 }
 
 export async function launch(location, options, demo) {
-  if (demo) { await ensureDependencies(); await build(); await prepareWorkspace(location, { demo: true }); }
+  const step = async (label, action) => {
+    const started = Date.now();
+    console.log(`${label}...`);
+    const timer = setInterval(() => console.log(`${label} — still working (${Math.round((Date.now() - started) / 1000)}s)`), 10000);
+    try {
+      const result = await action();
+      console.log(`${label} done (${((Date.now() - started) / 1000).toFixed(1)}s).`);
+      return result;
+    } finally { clearInterval(timer); }
+  };
+  if (demo) {
+    await step('Checking dependencies', ensureDependencies);
+    await step('Building development files', build);
+    await step('Preparing demo workspace', () => prepareWorkspace(location, { demo: true }));
+  }
   else {
     if (!(await exists(location.development))) throw new Error('Development setup is missing. Run npm run setup.');
-    await ensureDependencies();
-    await ensureSippInstalled();
-    await build();
+    await step('Checking dependencies', ensureDependencies);
+    await step('Verifying local Sipp installation', ensureSippInstalled);
+    await step('Building development files', build);
   }
   let development = { project: location.project };
   let model = 'pi-warp-demo';
   if (!demo) {
-    const report = await inspectDevelopment(location, { project: options.project });
+    const report = await step('Checking model configuration and Pi registration', () => inspectDevelopment(location, { project: options.project }));
     if (!report.ready) { printReport(report); return 2; }
     development = report.development;
     model = report.configuration.model.id;
@@ -134,6 +148,7 @@ export async function launch(location, options, demo) {
   if (demo) console.log('Try: Say hello; read message.txt; change Hello to Hi in greeting.js; write a long response.');
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('Interactive Pi needs a terminal. Run this command in your terminal, or use npm run test:e2e for headless checks.');
   const mode = { safeMode: options.safeMode };
+  console.log('Starting interactive Pi...');
   return runNode(launchArguments(model, { ...mode, continuing: options.continuing, extension: path.join(root, demo ? 'tests/demo/extension.ts' : 'extensions/warp.ts') }), { cwd: project, env: piEnvironment(agent, mode) });
 }
 

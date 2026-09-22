@@ -103,7 +103,8 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         }
         // Pi counts cache reads apart from input, and sums the two wherever it needs the prompt size.
         output.usage.cacheRead = result.usage?.cacheReadTokens ?? 0;
-        output.usage.input = (result.usage?.inputTokens ?? 0) - output.usage.cacheRead;
+        // Cache reads are part of inputTokens, but a runtime could report them inconsistently; keep input non-negative.
+        output.usage.input = Math.max(0, (result.usage?.inputTokens ?? 0) - output.usage.cacheRead);
         output.usage.output = result.usage?.outputTokens ?? 0;
         output.usage.totalTokens = result.usage?.totalTokens ?? output.usage.input + output.usage.cacheRead + output.usage.output;
         output.stopReason = result.stopReason;
