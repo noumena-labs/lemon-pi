@@ -447,6 +447,11 @@ export interface ResidencyRuntimeConfig {
  * 1 GiB.
  */
 export interface WarpRuntimeConfig {
+  /**
+   * Device memory for the prefix cache, in bytes; unset, it gets what the context window leaves
+   * of the device budget.
+   */
+  kv_cache_bytes?: number
   device_memory_bytes?: number
   host_memory_bytes?: number
 }

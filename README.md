@@ -113,10 +113,14 @@ and configuration; use a fresh session if prior history contains tool results.
 
 ## Configuration
 
-Context is managed by stock Pi; pi-warp gives it what it needs. The model advertises the
+Context boundaries and checkpoints are managed by stock Pi. The model advertises the
 context Sipp allocates, every response reports exact token usage, and a request that does
 not fit fails with a `context_length_exceeded` error that Pi answers by compacting and
 retrying. The loaded model stays resident through that error and through Esc.
+
+Warp uses a bounded summary policy through Pi's compaction hook. If a summary still fails
+after its bounded retry, generation pauses with history preserved. Use `/compact` to recover
+or start a new session; further tool reads cannot continue filling the failed context.
 
 Pi's compaction defaults (`reserveTokens: 16384`, `keepRecentTokens: 20000`) assume a very
 large window. For a local window set them in Pi's `settings.json`; `npm run setup` prints
@@ -133,18 +137,21 @@ See [context management](docs/CONTEXT_RECOVERY.md).
 ### Context window and GPU memory
 
 Warp allocates a session in full for its context window, so the window is fitted to the
-GPU rather than assumed. `npm run setup` gives Warp a share of the GPU's memory as its
-budget, loads the artifact without stating a window, and saves the window Warp serves:
-the largest whose session fits that budget beside the weights.
+GPU rather than assumed. `npm run setup` gives Warp a budget of the weights, which are
+always resident, plus a share of the GPU memory they leave, loads the artifact without
+stating a window, and saves the window Warp serves: the largest whose session fits that
+budget beside the weights. The share is of what the weights leave rather than of the whole
+card, so it scales with the model: a large model is not squeezed into a fixed fraction of
+the GPU, and a small one does not claim most of it.
 
 ```sh
-npm run setup -- --artifact "D:\models\model.uma"   # fits to 75% of GPU memory
-npm run setup -- --vram 0.5                          # use half the GPU instead
+npm run setup -- --artifact "D:\models\model.uma"   # weights + 75% of the memory they leave
+npm run setup -- --vram 0.5                          # weights + half of what they leave instead
 npm run setup -- --context 32768                     # or state the window outright
 ```
 
 ```text
-NVIDIA GeForce RTX 3090: 24.00 GiB; Warp may use 75% = 18.00 GiB
+NVIDIA GeForce RTX 3090: 24.00 GiB; Warp may use the 8.00 GiB of weights + 75% of the 16.00 GiB they leave = 20.00 GiB
 Largest context window that fits: 131072 tokens
 ```
 

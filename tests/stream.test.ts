@@ -10,6 +10,17 @@ function setup(runtime: FakeRuntime) {
 }
 
 describe('Pi stream contract', () => {
+  it('shows stalled native generation as one error and never retries it', async () => {
+    const runtime = new FakeRuntime();
+    let calls = 0;
+    runtime.generate = async () => { calls++; throw new Error('generation ended without EOS: phase prefill, cursor 0, generated 0 tokens'); };
+    const { events, result } = await collect(setup(runtime).run());
+    expect(result.stopReason).toBe('error');
+    expect(result.errorMessage).toContain('phase prefill, cursor 0');
+    expect(events.filter(event => event.type === 'error')).toHaveLength(1);
+    expect(events.some(event => event.type === 'done')).toBe(false);
+    expect(calls).toBe(1);
+  });
   it('emits start, text and thinking lifecycles, final usage and zero cost', async () => {
     const runtime = new FakeRuntime([{ type: 'thinking', delta: 'Plan' }, { type: 'text', delta: 'Hel' }, { type: 'text', delta: 'lo' }], { stopReason: 'stop', usage: { inputTokens: 12, outputTokens: 3 } });
     const { run, state } = setup(runtime);

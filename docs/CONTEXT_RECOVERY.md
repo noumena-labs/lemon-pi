@@ -1,7 +1,8 @@
 # Context management
 
-pi-warp runs on stock Pi. Pi owns the conversation, compaction and retry; pi-warp's job is
-to give it true numbers and a recognisable failure.
+pi-warp runs on stock Pi. Pi owns the conversation, compaction boundaries and checkpoint
+persistence. Warp supplies exact usage, recognisable overflow errors, and a bounded
+summary policy through Pi's supported compaction hook.
 
 ## Window
 
@@ -16,9 +17,10 @@ cache, prefill planes and scratch all scale with it, whatever the prompt length.
 | 65,536 | 5.20 GiB | 9.9 GiB |
 | 131,072 | 10.39 GiB | 15.1 GiB |
 
-So the window is fitted, never assumed. `npm run setup` reads the GPU's total memory,
-takes `vramFraction` of it (0.75 unless `--vram` says otherwise) as Warp's device budget,
-and loads the artifact without stating a window. Warp then serves the largest window whose
+So the window is fitted, never assumed. `npm run setup` reads the GPU's total memory and
+the artifact's weight arena, gives Warp the weights plus `vramFraction` (0.75 unless
+`--vram` says otherwise) of the memory they leave as its device budget, and loads the
+artifact without stating a window. Warp then serves the largest window whose
 session fits that budget beside the weights - it sizes the session without allocating it -
 and reports it. The result is saved as `contextWindow` in `extensions/warp.json` under
 Pi's agent directory, with the artifact build it was fitted for. `--context` states a
@@ -79,6 +81,34 @@ listens for `agent_end`, tells the model it was cut off, and triggers another tu
 turn if the window needs it. The message differs when the whole allowance went to reasoning:
 the model is told to act instead of deliberating again. After three consecutive cut-off
 responses the run is handed back with a warning, so a model that never finishes cannot loop.
+
+## Summary generation and failure recovery
+
+Manual, threshold and overflow compaction use Pi's exported summary helper through
+`session_before_compact`. Warp disables reasoning for summaries only when the artifact
+declares it switchable; normal responses keep the session's thinking setting. Mandatory
+thinking artifacts keep their native policy.
+
+Summary prose targets `min(4000, maxTokens)` characters, divided between history and
+turn-prefix summaries when both are needed. Pi's file-operation appendix is excluded.
+Instructions prioritize the task, constraints, verified findings, unresolved work and next
+actions, consolidating repeated details rather than copying source files. This is prompt
+guidance: complete summaries exceeding the target are accepted without truncation or retry.
+A summary that hits its output token limit gets one fresh attempt with half the prose target
+and the same generation token allowance. Empty output, tool calls, provider errors and cancellation do
+not retry. Incomplete checkpoints are never saved.
+
+If compaction fails, the extension preserves history and stops the active run. A provider
+gate blocks normal generation and further automatic compaction attempts until `/compact`
+succeeds or a new session starts. This also prevents a fresh prompt from bypassing the stop
+with a new abort signal. Manual compaction can still use the same loaded runtime; it clears
+the gate only after Pi persists a successful checkpoint. Esc cancels without a warning,
+but still requires successful compaction before normal generation resumes.
+
+This policy prevents repeated failed summaries followed by more tool reads and eventual
+overflow. It cannot guarantee that every model will produce a usable summary. If `/compact`
+continues to fail, start a new session with a concise handoff. Cumulative read/modified file
+metadata is carried forward explicitly for extension-produced checkpoints.
 
 ## Limits
 

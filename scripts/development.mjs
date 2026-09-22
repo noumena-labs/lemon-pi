@@ -20,7 +20,7 @@ export function parseArgs(argv) {
     else if (arg === '--update-sipp') options.updateSipp = true;
     else if (arg === '--vram' || arg === '--context') {
       const value = Number(args[++index]);
-      if (arg === '--vram' ? !(value > 0 && value <= 1) : !(Number.isSafeInteger(value) && value > 0)) throw new Error(arg === '--vram' ? '--vram requires a fraction of GPU memory above 0 and at most 1' : '--context requires a positive token count');
+      if (arg === '--vram' ? !(value > 0 && value <= 1) : !(Number.isSafeInteger(value) && value > 0)) throw new Error(arg === '--vram' ? '--vram requires a fraction, above 0 and at most 1, of the GPU memory the weights leave' : '--context requires a positive token count');
       options[arg.slice(2)] = value;
     }
     else {
@@ -32,11 +32,23 @@ export function parseArgs(argv) {
   return options;
 }
 
-/** Default share of the GPU that the weights and one session may use together. */
+/** Default share of the GPU memory the weights leave that one session may use. */
 export const defaultVramFraction = 0.75;
 
+const gib = bytes => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
+
 /**
- * The context window Warp serves inside a share of the GPU. With no window stated, Warp serves the largest one
+ * Warp's device budget on a GPU: the weights, which are always resident, plus `vramFraction` of the memory they
+ * leave. The share scales with the model instead of the card: a large model is not squeezed into a fixed
+ * fraction of the whole GPU, and a small one does not claim most of it.
+ */
+export function deviceBudget(totalBytes, weightBytes, vramFraction) {
+  if (!(weightBytes < totalBytes)) throw new Error(`The artifact's weights (${gib(weightBytes)}) do not fit this GPU (${gib(totalBytes)})`);
+  return weightBytes + Math.floor((totalBytes - weightBytes) * vramFraction);
+}
+
+/**
+ * The context window Warp serves inside its device budget. With no window stated, Warp serves the largest one
  * whose session fits the device budget beside the weights, and reports it; the weights are loaded to ask.
  */
 export async function fitContext(artifactPath, vramFraction) {
@@ -45,12 +57,13 @@ export async function fitContext(artifactPath, vramFraction) {
   const sipp = imported.default ?? imported;
   const gpu = JSON.parse(sipp.backendObservabilityJson(true)).devices.find(device => device.type === 'GPU');
   if (!gpu) throw new Error('Sipp reports no GPU');
-  const totalBytes = gpu.memoryTotalBytes, deviceBytes = Math.floor(totalBytes * vramFraction);
+  const { weightBytes } = await (await library()).readUmaMetadata(artifactPath);
+  const totalBytes = gpu.memoryTotalBytes, deviceBytes = deviceBudget(totalBytes, weightBytes, vramFraction);
   const client = new sipp.SippClient();
   try {
     const endpoint = await client.add('pi-warp-fit', sipp.Endpoint.local(await client.models.add([artifactPath]), { runtime: { warp: { device_memory_bytes: deviceBytes } } }));
     const { contextWindow } = await client.prepareChat({ endpoint, messages: [{ role: 'user', content: 'fit' }], options: { maxTokens: 1 } });
-    return { gpu: gpu.description, totalBytes, deviceBytes, contextWindow };
+    return { gpu: gpu.description, totalBytes, weightBytes, deviceBytes, contextWindow };
   } finally { await client.remove('pi-warp-fit').catch(() => {}); }
 }
 
@@ -67,8 +80,7 @@ export async function resolveWindow(previous, options, fit = fitContext) {
   if (stated !== undefined) return { artifactPath, contextWindow: stated, ...maxTokens };
   const vramFraction = options.vram ?? previous.vramFraction ?? defaultVramFraction;
   const fitted = await fit(artifactPath, vramFraction);
-  const gib = bytes => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
-  console.log(`${fitted.gpu}: ${gib(fitted.totalBytes)}; Warp may use ${Math.round(vramFraction * 100)}% = ${gib(fitted.deviceBytes)} (npm run setup -- --vram <fraction> changes this)\nLargest context window that fits: ${fitted.contextWindow} tokens`);
+  console.log(`${fitted.gpu}: ${gib(fitted.totalBytes)}; Warp may use the ${gib(fitted.weightBytes)} of weights + ${Math.round(vramFraction * 100)}% of the ${gib(fitted.totalBytes - fitted.weightBytes)} they leave = ${gib(fitted.deviceBytes)} (npm run setup -- --vram <fraction> changes this)\nLargest context window that fits: ${fitted.contextWindow} tokens`);
   return { artifactPath, vramFraction, contextWindow: fitted.contextWindow, ...maxTokens };
 }
 

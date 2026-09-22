@@ -4,7 +4,7 @@ import path from 'node:path';
 import { beforeAll, expect, it, vi } from 'vitest';
 import { paths, root, build, readJson, writeJson, checkNode, launchArguments, piEnvironment, dependenciesPresent } from '../scripts/environment.mjs';
 import { prepareWorkspace, legacyWalkthrough, walkthrough, saveDevelopment } from '../scripts/workspace.mjs';
-import { setup, launch, parseArgs, resolveWindow } from '../scripts/development.mjs';
+import { setup, launch, parseArgs, resolveWindow, deviceBudget } from '../scripts/development.mjs';
 import { inspectDevelopment, probeRegistration } from '../scripts/doctor.mjs';
 import { writeUmaFixture } from './uma-fixture.ts';
 import { PiRpc } from '../scripts/pi-rpc.mjs';
@@ -40,7 +40,7 @@ it('sets up a fresh environment and preserves edits, sessions and descriptor on 
     const artifact = path.join(location.root, 'fixture.uma');
     await writeUmaFixture(artifact);
     // The fit plans against a real GPU and artifact; here it states what a 16 GiB card would admit.
-    const fit = vi.fn(async (_artifact, vramFraction) => ({ gpu: 'Test GPU', totalBytes: 16 * 2 ** 30, deviceBytes: 16 * 2 ** 30 * vramFraction, contextWindow: vramFraction < 0.75 ? 8192 : 16384 }));
+    const fit = vi.fn(async (_artifact, vramFraction) => ({ gpu: 'Test GPU', totalBytes: 16 * 2 ** 30, weightBytes: 4 * 2 ** 30, deviceBytes: deviceBudget(16 * 2 ** 30, 4 * 2 ** 30, vramFraction), contextWindow: vramFraction < 0.75 ? 8192 : 16384 }));
     expect(await setup(location, { artifact }, fit)).toBe(0);
     expect(fit).toHaveBeenLastCalledWith(artifact, 0.75);
     const config = await readJson(location.descriptor);
@@ -68,15 +68,23 @@ it('sets up a fresh environment and preserves edits, sessions and descriptor on 
   } finally { log.mockRestore(); }
 }), 40000);
 
+it('budgets the weights plus a share of the memory they leave', () => {
+  const gib = 2 ** 30;
+  expect(deviceBudget(24 * gib, 12 * gib, 0.75)).toBe(21 * gib);
+  expect(deviceBudget(24 * gib, 4 * gib, 0.75)).toBe(19 * gib);
+  expect(deviceBudget(24 * gib, 12 * gib, 1)).toBe(24 * gib);
+  expect(() => deviceBudget(24 * gib, 24 * gib, 0.75)).toThrow('do not fit');
+});
+
 it('fits the window to a share of the GPU, refits a fitted window and keeps a stated one', async () => {
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try {
-    const fit = vi.fn(async (_artifact, vramFraction) => ({ gpu: 'Test GPU', totalBytes: 16 * 2 ** 30, deviceBytes: 16 * 2 ** 30 * vramFraction, contextWindow: vramFraction < 0.75 ? 8192 : 16384 }));
+    const fit = vi.fn(async (_artifact, vramFraction) => ({ gpu: 'Test GPU', totalBytes: 16 * 2 ** 30, weightBytes: 4 * 2 ** 30, deviceBytes: deviceBudget(16 * 2 ** 30, 4 * 2 ** 30, vramFraction), contextWindow: vramFraction < 0.75 ? 8192 : 16384 }));
     const artifactPath = path.resolve('model.uma');
     expect(await resolveWindow({}, {}, fit)).toBeUndefined();
     const fitted = await resolveWindow({}, { artifact: 'model.uma' }, fit);
     expect(fitted).toEqual({ artifactPath, vramFraction: 0.75, contextWindow: 16384 });
-    expect(log.mock.calls.at(-1)[0]).toContain('75% = 12.00 GiB');
+    expect(log.mock.calls.at(-1)[0]).toContain('4.00 GiB of weights + 75% of the 12.00 GiB they leave = 13.00 GiB');
     expect(await resolveWindow({ ...fitted, maxTokens: 512 }, { vram: 0.5 }, fit)).toEqual({ artifactPath, vramFraction: 0.5, contextWindow: 8192, maxTokens: 512 });
     expect(await resolveWindow(fitted, {}, fit)).toEqual(fitted);
     expect(fit).toHaveBeenCalledTimes(3);

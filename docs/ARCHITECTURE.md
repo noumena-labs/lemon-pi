@@ -67,7 +67,8 @@ manifest, target and model_interface, never the weight arena. The artifact model
 is Pi's model ID and the family is its display name. CUDA is required.
 
 A Warp session is allocated in full for its window, so no window is derived at startup.
-Setup takes vramFraction (0.75 by default) of the GPU's total memory, which Sipp reports in
+Setup takes the weight arena's length from the artifact's table plus vramFraction (0.75 by
+default) of what it leaves of the GPU's total memory, which Sipp reports in
 `backendObservabilityJson`, as `warp.device_memory_bytes`, registers the artifact with no
 `n_ctx`, and reads the window Warp chose from `prepareChat`. Warp sizes a session without
 allocating it, so only the weights are loaded to ask. At run time the saved window is stated

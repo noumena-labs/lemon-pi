@@ -115,9 +115,10 @@ export class SippWarpRuntime implements WarpRuntime {
       if ((final.thinking ?? '').length > thinking.length) onEvent({ type: 'thinking', delta: final.thinking.slice(thinking.length) });
       if (final.text.length > text.length) onEvent({ type: 'text', delta: final.text.slice(text.length) });
       for (const call of calls) onEvent({ type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments });
-      if (final.finishReason === 'tool_use') return { stopReason: 'toolUse', usage: final.usage };
+      const usage = { ...final.usage, cacheReadTokens: final.localStats?.cacheHits };
+      if (final.finishReason === 'tool_use') return { stopReason: 'toolUse', usage };
       if (final.finishReason !== 'stop' && final.finishReason !== 'length') throw new Error(`Unexpected Sipp finish reason: ${final.finishReason}`);
-      return { stopReason: final.finishReason, usage: final.usage };
+      return { stopReason: final.finishReason, usage };
     } catch (error) {
       this.run?.cancel('caller_cancelled');
       throw error;

@@ -43,6 +43,8 @@ export interface WarpUsage {
   inputTokens?: number;
   outputTokens?: number;
   totalTokens?: number;
+  /** Input tokens the engine reused instead of prefilling; part of `inputTokens`. */
+  cacheReadTokens?: number;
 }
 
 export interface WarpResult {

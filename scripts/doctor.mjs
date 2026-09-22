@@ -9,7 +9,8 @@ import { resolveDevelopmentProject } from './workspace.mjs';
 export async function library() {
   const models = await import(pathToFileURL(path.join(root, 'dist/src/provider/models.js')).href);
   const readiness = await import(pathToFileURL(path.join(root, 'dist/src/runtime/readiness.js')).href);
-  return { ...models, ...readiness };
+  const uma = await import(pathToFileURL(path.join(root, 'dist/src/runtime/uma.js')).href);
+  return { ...models, ...readiness, ...uma };
 }
 
 export async function probeRegistration(agent, model, project) {
@@ -45,7 +46,7 @@ export async function inspectDevelopment(location, { project } = {}) {
     development.project = resolveDevelopmentProject(location, development.project);
     if (typeof development.project !== 'string' || !path.isAbsolute(development.project)) throw new Error('The development project path must be absolute.');
     configuration = await api.readConfiguration(location.descriptor);
-    checks.push({ name: 'Configuration', ok: true, detail: `${location.descriptor}: ${configuration.model.contextWindow} tokens${configuration.vramFraction === undefined ? '' : `, fitted to ${Math.round(configuration.vramFraction * 100)}% of GPU memory`}` });
+    checks.push({ name: 'Configuration', ok: true, detail: `${location.descriptor}: ${configuration.model.contextWindow} tokens${configuration.vramFraction === undefined ? '' : `, fitted to the weights + ${Math.round(configuration.vramFraction * 100)}% of the GPU memory they leave`}` });
   } catch (error) { checks.push({ name: 'Configuration', ok: false, detail: `${error.message} Run npm run setup -- --artifact <local.uma>.` }); }
   try {
     if (!configuration) throw new Error('Configure a model before checking discovery.');

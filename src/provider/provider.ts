@@ -14,5 +14,7 @@ export function createWarpProvider(runtime: WarpRuntime, model?: WarpModel, opti
     } } },
     api: streams,
   });
-  return { provider, state: streams.state, dispose: streams.dispose };
+  return { provider, state: streams.state, dispose: streams.dispose,
+    streamCompaction: streams.streamCompaction, setCompactionBlocked: streams.setCompactionBlocked,
+    isCompactionBlocked: streams.isCompactionBlocked };
 }

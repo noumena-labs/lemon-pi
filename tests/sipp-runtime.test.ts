@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { SippWarpRuntime, type SippModule } from '../src/runtime/sipp-warp.js';
 import type { WarpConfiguration } from '../src/provider/models.js';
 import type { WarpRequest } from '../src/runtime/types.js';
-const configuration: WarpConfiguration = { artifactPath: 'fixture.uma', backend: 'cuda', model: { id: 'revision', contextWindow: 8192, maxTokens: 2048, capabilities: { tools: false, thinking: false } }, metadata: { family: 'fixture', modelRevision: 'revision', artifactIdentity: 'build', backend: 'cuda', maximumContext: 32768, tools: false, thinking: false } };
+const configuration: WarpConfiguration = { artifactPath: 'fixture.uma', backend: 'cuda', model: { id: 'revision', contextWindow: 8192, maxTokens: 2048, capabilities: { tools: false, thinking: false } }, metadata: { family: 'fixture', modelRevision: 'revision', artifactIdentity: 'build', backend: 'cuda', maximumContext: 32768, weightBytes: 4096, tools: false, thinking: false } };
 const request: WarpRequest = { model: 'revision', systemPrompt: 'system', tools: [], maxTokens: 32, messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }, { role: 'assistant', content: [{ type: 'text', text: 'hi' }] }, { role: 'user', content: [{ type: 'text', text: 'again' }] }] };
 function harness(config: WarpConfiguration = configuration) {
   const cancel = vi.fn(), remove = vi.fn(async () => {}), local = vi.fn(() => ({}));
@@ -16,6 +16,15 @@ function harness(config: WarpConfiguration = configuration) {
 }
 const declaring: WarpConfiguration = { ...configuration, model: { ...configuration.model, capabilities: { tools: true, thinking: true, thinkingSwitchable: true } } };
 const read = { name: 'read', description: 'Read a file.', parameters: { type: 'object', properties: { path: { type: 'string' } } } };
+it('propagates native incomplete-generation failures without emitting a successful empty answer', async () => {
+  const h = harness(), onEvent = vi.fn();
+  const error = new Error('generation ended without EOS, cancellation or the output limit: phase prefill, window 0, cursor 0, generated 0 tokens');
+  h.chat.mockImplementation(() => ({ cancel: h.cancel, response: Promise.reject(error), tokens: (async function* () {})() }));
+  await expect(h.runtime.generate(request, { signal: new AbortController().signal, onEvent })).rejects.toThrow(error);
+  expect(onEvent).not.toHaveBeenCalled();
+  await h.runtime.dispose();
+  expect(h.remove).toHaveBeenCalledTimes(1);
+});
 it('uses the shipped loading/chat API, preserves history, reconciles final text, reuses and releases resources', async () => {
   const h = harness(), onEvent = vi.fn(), signal = new AbortController().signal;
   expect(await h.runtime.generate(request, { signal, onEvent })).toEqual({ stopReason: 'stop', usage: { outputTokens: 2 } });

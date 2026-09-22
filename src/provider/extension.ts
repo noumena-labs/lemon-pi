@@ -3,6 +3,7 @@ import type { WarpModel, WarpRuntime } from '../runtime/types.js';
 import type { RuntimeReadiness } from '../runtime/readiness.js';
 import { createWarpProvider } from './provider.js';
 import { continueTruncatedResponses } from './continuation.js';
+import { registerWarpCompaction } from './compaction.js';
 
 export function registerWarpExtension(pi: ExtensionAPI, options: {
   runtime: WarpRuntime;
@@ -18,6 +19,7 @@ export function registerWarpExtension(pi: ExtensionAPI, options: {
   const integration = createWarpProvider(runtime, model, { unavailableReason });
   pi.registerProvider(integration.provider);
   if (model) continueTruncatedResponses(pi, model);
+  if (model) registerWarpCompaction(pi, model, integration);
   pi.registerCommand('warp', { description: 'Show local Warp diagnostics', handler: async (_args, ctx) => {
     const metrics = integration.state.current ?? integration.state.last;
     const usage = ctx.getContextUsage();
@@ -27,7 +29,7 @@ export function registerWarpExtension(pi: ExtensionAPI, options: {
       'Profile: generic', 'Specialize: no', `Ready: ${readiness.ready ? 'yes' : 'no'}`, configurationError,
       ...readiness.checks.map(check => `${check.ok ? 'OK' : 'BLOCKED'} ${check.name}: ${check.detail}`),
       metrics ? `Last generation: ${metrics.status}, ${Math.round(metrics.durationMs ?? 0)} ms` : '',
-      `Context: ${usage?.tokens ?? 'unknown'} of ${model?.contextWindow ?? 'unconfigured'} tokens${vramFraction === undefined ? '' : ` (fitted to ${Math.round(vramFraction * 100)}% of GPU memory)`}`,
+      `Context: ${usage?.tokens ?? 'unknown'} of ${model?.contextWindow ?? 'unconfigured'} tokens${vramFraction === undefined ? '' : ` (fitted to the weights + ${Math.round(vramFraction * 100)}% of the GPU memory they leave)`}`,
       configurationPath ? `Configuration: ${configurationPath}` : '',
       metrics?.usage ? `Last usage: ${JSON.stringify(metrics.usage)}` : '',
       `Compactions: ${ctx.sessionManager.getBranch().filter(entry => entry.type === 'compaction').length}`,

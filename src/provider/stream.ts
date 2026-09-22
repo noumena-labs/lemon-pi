@@ -14,10 +14,11 @@ import { diagnosticTrace } from '../telemetry/trace.js';
 export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState(), profiles: readonly ApplicationProfile[] = [], unavailableReason?: string) {
   let busy = false;
   let disposed = false;
+  let compactionBlocked = false;
   let active: AbortController | undefined;
   let settled: Promise<void> = Promise.resolve();
 
-  function stream(model: Model<Api>, context: Context, options: SimpleStreamOptions = {}) {
+  function generate(model: Model<Api>, context: Context, options: SimpleStreamOptions = {}, summary = false) {
     const events = createAssistantMessageEventStream();
     const output: AssistantMessage = {
       role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id,
@@ -41,6 +42,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         diagnosticTrace('pi-request', { model, context, options: { ...options, signal: undefined } }, traceId);
         if (options.signal?.aborted) throw new Error('Warp generation aborted');
         if (disposed) throw new Error('Warp session is disposed');
+        if (compactionBlocked && !summary) throw new Error('Warp generation paused after failed compaction. Run /compact to recover, or start a new session.');
         if (busy && !active) {
           // Pi has already closed an aborted turn. Let native cleanup settle before
           // accepting its next prompt, without ever running two native requests.
@@ -99,9 +101,11 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         for (const count of Object.values(result.usage ?? {})) {
           if (count !== undefined && (!Number.isSafeInteger(count) || count < 0)) throw new Error('Invalid runtime token usage');
         }
-        output.usage.input = result.usage?.inputTokens ?? 0;
+        // Pi counts cache reads apart from input, and sums the two wherever it needs the prompt size.
+        output.usage.cacheRead = result.usage?.cacheReadTokens ?? 0;
+        output.usage.input = (result.usage?.inputTokens ?? 0) - output.usage.cacheRead;
         output.usage.output = result.usage?.outputTokens ?? 0;
-        output.usage.totalTokens = result.usage?.totalTokens ?? output.usage.input + output.usage.output;
+        output.usage.totalTokens = result.usage?.totalTokens ?? output.usage.input + output.usage.cacheRead + output.usage.output;
         output.stopReason = result.stopReason;
         metrics.usage = result.usage;
         metrics.status = result.stopReason;
@@ -139,7 +143,12 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
     return events;
   }
 
-  return { stream, streamSimple: stream, state, async dispose() {
+  const stream = (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => generate(model, context, options);
+  return { stream, streamSimple: stream,
+    streamCompaction: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => generate(model, context, options, true),
+    setCompactionBlocked: (blocked: boolean) => { compactionBlocked = blocked; },
+    isCompactionBlocked: () => compactionBlocked,
+    state, async dispose() {
     if (disposed) return;
     disposed = true;
     active?.abort();
