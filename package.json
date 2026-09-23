@@ -19,6 +19,9 @@
       "./extensions/warp.ts"
     ]
   },
+  "bin": {
+    "pi-warp": "./scripts/warp-cli.mjs"
+  },
   "exports": {
     ".": {
       "types": "./dist/src/index.d.ts",
@@ -38,6 +41,7 @@
   ],
   "scripts": {
     "setup": "node scripts/development.mjs setup",
+    "warp": "npm run build --silent && node scripts/warp-cli.mjs --agent-dir .pi-warp/agent",
     "dev": "node scripts/development.mjs dev",
     "doctor": "node scripts/development.mjs doctor",
     "demo": "node scripts/development.mjs demo",
@@ -47,7 +51,8 @@
     "build": "tsc -p tsconfig.build.json",
     "vendor:sipp": "node scripts/vendor-sipp.mjs",
     "test:native": "node scripts/native-acceptance.mjs",
-    "test:native:repo": "node scripts/repository-acceptance.mjs"
+    "test:native:repo": "node scripts/repository-acceptance.mjs",
+    "test:native:models": "node scripts/model-switch-acceptance.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

@@ -59,12 +59,15 @@ Test-only code is excluded from package contents.
 ## UMA and configuration
 
 Configuration is `extensions/warp.json` under Pi's agent directory, the convention Pi's own
-extensions follow; Pi has no per-extension settings. Setup persists artifactPath, a
-contextWindow, the artifact build it was fitted for, and either vramFraction (fitted) or
-nothing more (stated). The metadata reader validates the UMA header/schema, bounded table
+extensions follow; Pi has no per-extension settings. The version-2 catalog holds separate
+artifact paths, context and output limits, and fitted build identities for each model.
+Legacy single-artifact files remain readable and migrate on the first explicit save.
+The metadata reader validates the UMA header/schema, bounded table
 and metadata ranges, non-overlap, required fields and BLAKE3 section digests. It reads
-manifest, target and model_interface, never the weight arena. The artifact model revision
-is Pi's model ID and the family is its display name. CUDA is required.
+manifest, target and model_interface, never the weight arena. Pi's readable model ID comes
+from the UMA family; a build suffix distinguishes collisions. Revision and build hashes
+remain internal identities. A coordinator serializes requests, endpoint release, and GPU
+fitting so one artifact is resident at a time. CUDA is required.
 
 A Warp session is allocated in full for its window, so no window is derived at startup.
 Setup takes the weight arena's length from the artifact's table plus vramFraction (0.75 by

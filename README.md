@@ -12,11 +12,9 @@ npm run dev
 ```
 
 Interactive `npm run setup` first asks whether to import the latest staged Sipp
-packages from `../Sipp-Internal/.build/artifacts/npm/`. It then displays the current
-UMA path and asks `Replace the configured UMA? [y/N]`. Yes requests a new local
-path; No preserves the descriptor and its advanced overrides. Model files are not
-overwritten. A replacement is validated before saving; new artifacts use metadata
-defaults rather than inheriting the old model's overrides.
+packages from `../Sipp-Internal/.build/artifacts/npm/`. It then shows the model
+library and can add or refit a local UMA. Existing entries and model files remain
+in place. Each model keeps its own context and output limits.
 
 Both confirmations default to No. Without a terminal setup preserves existing
 choices; use explicit flags for automation:
@@ -25,7 +23,7 @@ choices; use explicit flags for automation:
 npm run setup -- --update-sipp --artifact "D:\models\new-model.uma"
 ```
 
-`--artifact` selects a replacement without a second UMA confirmation.
+`--artifact` adds the UMA or refits its existing entry without a second UMA confirmation.
 `--update-sipp` imports complete staged wrapper/CUDA packages, validates them before
 replacement, updates the relative lockfile, and refreshes installed copies. Missing
 or incomplete staged packages stop setup without replacing the current vendored
@@ -81,14 +79,17 @@ explicitly, even for a greeting; rebake it, or use safe mode for text chat.
 
 | Command | Purpose |
 | --- | --- |
-| `npm run dev` | Open stock Pi with the artifact-selected Warp model |
+| `npm run dev` | Open stock Pi with its saved default or resumed session model |
+| `npm run dev -- --model <id>` | Start with a specific registered Warp model |
 | `npm run dev -- --safe-mode` | Offline text chat; disable tools and resource discovery except the provider |
 | `npm run dev -- --project "D:\path\to\project"` | Use another working directory |
 | `npm run dev -- --continue` | Resume the latest session for that project |
+| `npm run warp -- help` | Show shell model/configuration commands for `.pi-warp/agent` |
 | `npm run doctor` | Read-only package, metadata, completeness and discovery checks |
 | `npm run demo` | Explicit scripted runtime with real Pi tools; separate sessions |
 | `npm run test:e2e` | Deterministic stock-Pi loading and tool-flow tests |
 | `npm run test:native` | Opt-in real CUDA read/edit/skill/thinking/cancellation acceptance |
+| `npm run test:native:models -- <first.uma> <second.uma>` | Opt-in CUDA load, switch, switch back and release check with two compatible artifacts |
 | `npm run test:native:repo` | Opt-in unchanged repository prompts, three fresh trials each, with request traces |
 | `npm run vendor:sipp` | Maintainer operation: replace vendored runtime from local build |
 
@@ -96,7 +97,37 @@ explicitly, even for a greeting; rebake it, or use safe mode for text chat.
 copies even if package versions did not change. It never imports from a sibling
 checkout automatically. Static readiness does not prove a GPU can execute the
 artifact: Pi loads it once on its first prompt and surfaces native failures.
-`/warp` reports readiness, limitations and current/last-request metrics.
+Bare `/warp` shows the four commands. `/warp info` reports readiness and
+current/last-request metrics. `/warp config` lists models; `/warp config <id>`
+shows that model's settings and UMA options. In terminal Pi, `add`, `remove`,
+and `config` without arguments open simple menus. Argument forms run directly.
+Pi completes command names, model IDs, and option names. Use Pi's `/model` to select or
+switch artifacts. Warp releases the previous GPU endpoint before loading the
+next; only one UMA remains resident at a time.
+
+The same grammar is available from the shell as `pi-warp`, or from this checkout
+as `npm run warp -- <command>`, which targets `.pi-warp/agent`. Installed
+`pi-warp` uses `PI_CODING_AGENT_DIR` or Pi's default agent directory; pass
+`--agent-dir <directory>` to select another. Shell edits print the configuration
+path. If Pi is running, run `/warp config reload` after the edit. Shell GPU fitting
+refuses while a Pi process is active for that agent.
+
+```text
+info                         Runtime status and model readiness
+add <path> [--context N | --vram F] [--max-tokens N]
+remove <id>                  Remove a catalog entry, keeping its UMA
+config [id]                  List models or show one model's configuration
+config <id> set <name> <value>
+config <id> reset <name>
+config <id> default          Set Pi's startup model
+config reload                Re-read manually edited JSON in Pi
+```
+
+For example, run `npm run warp -- add "D:\models\qwen.uma"` (75% VRAM fitting
+by default), `npm run warp -- config <id> set max-tokens 8192`, and then select
+it with `/model warp/<id>`. `context` is a positive explicit token count;
+`vram` is a fraction above zero and at most one of memory left after weights.
+`reset max-tokens` restores the context-derived output default.
 
 ## Manual walkthrough
 
@@ -138,15 +169,19 @@ after its bounded retry, generation pauses with history preserved. Use `/compact
 or start a new session; further tool reads cannot continue filling the failed context.
 
 Pi's compaction defaults (`reserveTokens: 16384`, `keepRecentTokens: 20000`) assume a very
-large window. For a local window set them in Pi's `settings.json`; `npm run setup` prints
-the values for the configured artifact and applies them to the development agent.
+large window. Fresh development agents get initial settings sized for the smallest
+registered context; later setup runs preserve developer edits to Pi's `settings.json`.
+Warp adapts summary boundaries to the selected model.
 For a 131,072-token window with the default 16,384-token output limit:
 
 ```json
 { "compaction": { "enabled": true, "reserveTokens": 20480, "keepRecentTokens": 32768 } }
 ```
 
-The rule is `reserveTokens = max(context / 8, maxTokens + 4096)` and `keepRecentTokens = context / 4`.
+The initial rule keeps the latest `context / 4` tokens and reserves up to
+`max(context / 8, maxTokens + 4096)`, leaving at least `context / 8` for the
+next prompt. Warp also applies this headroom when preparing a summary after a
+switch to a smaller model.
 See [context management](docs/CONTEXT_RECOVERY.md).
 
 ### Context window and GPU memory
@@ -172,24 +207,51 @@ Largest context window that fits: 131072 tokens
 
 Pi has no per-extension settings, so the configuration follows Pi's convention for
 extensions: `extensions/warp.json` under the agent directory (`~/.pi/agent`, or
-`.pi-warp/agent` under `npm run dev`). `/warp` prints its path.
+`.pi-warp/agent` under `npm run dev`). `/warp` prints its path. The current format is:
 
 ```json
-{ "artifactPath": "D:/models/model.uma", "vramFraction": 0.75, "contextWindow": 131072 }
+{
+  "version": 2,
+  "models": [
+    { "id": "qwen38-27b-gsq-rco-iq3s-mtp", "artifactPath": "D:/models/qwen.uma",
+      "vramFraction": 0.75, "contextWindow": 131072 }
+  ]
+}
 ```
 
-`contextWindow` is required and may be edited by hand, up to the artifact maximum;
-`vramFraction` marks a fitted window, which every later `npm run setup` refits.
-Run setup again after changing the artifact or the GPU: the file records the artifact
-build the window was fitted for, and Pi reports a configuration error when it differs.
+Model IDs come from the UMA's family name, with a short build suffix when two artifacts
+share a name. The source checkpoint, semantic revision and build identity appear in
+`/warp config <id>` or `/warp config` → View settings. The catalog accepts version 2
+only; sessions and defaults refer to the readable model ID.
+
+`contextWindow` is required per model and may be edited up to that UMA's maximum;
+`vramFraction` marks a fitted window, which `npm run setup` refits. After an artifact
+or GPU change, use `/warp config <id> set vram 0.75` if the saved window no
+longer fits. Warp attempts to load the selected UMA with the saved context;
+`/warp config reload` revalidates manual edits.
 `maxTokens` is the most one response may generate, reasoning and tool calls included, and
 defaults to `min(16384, max(1, floor(context / 4)))`. Pi reports "Response was truncated
 before completion" when a response reaches it, and pi-warp then tells the model it was cut
-off and gives it another turn, up to three times in a row. Raise the limit in this file, up
-to the window, if responses are routinely cut off.
+off and gives it another turn, up to three times in a row. Raise that model's limit in
+`/warp config <id> set max-tokens <N>`, up to its context window, if responses are routinely cut off.
 Warp allocates nothing for output, so a higher limit costs no GPU memory, only room the
 input may not use. Relative artifact paths
 resolve against the file's directory. URL/UNC sources are rejected.
+
+`/warp config <id>` shows every numeric deployment tuning domain
+declared by the UMA: default, minimum, maximum, configured value, and whether
+it is fixed. For the known Qwen3.8 artifact, `kv_format=0` selects f16 KV and
+`kv_format=1` selects KV8 (`q8_0`). Other names are shown without guessing
+their meaning. The artifact's tools, thinking, continuation support, and
+sampling defaults appear separately; sampling is read-only because this Warp
+backend currently uses greedy decoding. Existing entries omit `tuning`; a
+future supported entry will store overrides as `"tuning": { "kv_format": 1 }`.
+
+The vendored Sipp build cannot yet apply deployment tuning. `config <id> set/reset <UMA option>`
+and hand-edited nonempty `tuning` fail explicitly, so an untuned model is never
+silently substituted. Invalid tuning blocks only that model entry; use
+`/warp config <id>` or `npm run doctor` for the error. The requested Sipp
+contract and acceptance criteria are in [the engineering handoff](docs/SIPP_TUNING_HANDOFF.md).
 
 ## Updating Sipp
 
@@ -240,6 +302,8 @@ startup, disposable fixtures, and isolated persistent sessions. Reports and fixt
 sessions are retained under ignored `.pi-warp/native-acceptance/`. Scenarios have
 60-second RPC/event timeouts and a six-turn bound; failures are never automatically
 retried. Missing thinking output is recorded as unverified and exits nonzero.
+With multiple configured models, pass `-- --model <id>` to `test:native` or
+`test:native:repo` to select a specific model; otherwise they use the first valid entry.
 The acceptance project is disposable but this runner is not an OS sandbox.
 
 `test:native` also runs the repository-question gate. Its reports and disposable

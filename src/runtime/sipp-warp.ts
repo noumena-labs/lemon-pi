@@ -66,10 +66,17 @@ export class SippWarpRuntime implements WarpRuntime {
     const native = await this.load(); this.guard(signal);
     if (native.getActiveBackend() !== 'cuda') throw new Error('Sipp backend mismatch: CUDA required');
     const client = new native.SippClient();
-    const model = await client.models.add([configuration.artifactPath]); this.guard(signal);
-    const endpoint = await client.add(this.endpointId, native.Endpoint.local(model, { runtime: { context: { n_ctx: configuration.model.contextWindow } } }));
-    if (signal.aborted || this.disposed) { await client.remove(this.endpointId); this.guard(signal); }
-    this.client = client; this.endpoint = endpoint;
+    this.client = client;
+    try {
+      const model = await client.models.add([configuration.artifactPath]); this.guard(signal);
+      const endpoint = await client.add(this.endpointId, native.Endpoint.local(model, { runtime: { context: { n_ctx: configuration.model.contextWindow } } }));
+      this.guard(signal);
+      this.endpoint = endpoint;
+    } catch (error) {
+      await client.remove(this.endpointId).catch(() => {});
+      this.client = undefined;
+      throw error;
+    }
   }
   generate(request: WarpRequest, options: Parameters<WarpRuntime['generate']>[1]): Promise<WarpResult> {
     if (this.disposed) return Promise.reject(new Error('Warp runtime is disposed'));

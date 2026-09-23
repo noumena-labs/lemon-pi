@@ -9,7 +9,7 @@ import { parseArgs } from '../scripts/development.mjs';
 async function fixture(action) {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-prompts-'));
   const location = paths(dir);
-  await writeJson(location.descriptor, { artifactPath: 'old model.uma', contextWindow: 4096 });
+  await writeJson(location.descriptor, { version: 2, models: [{ id: 'old-model', artifactPath: 'old model.uma', contextWindow: 4096 }] });
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
   try { await action(location, log); }
   finally {
@@ -20,21 +20,21 @@ async function fixture(action) {
 }
 function answers(...values) { return vi.fn(async () => { if (!values.length) throw Error('Unexpected prompt'); return values.shift(); }); }
 
-it('asks about Sipp and shows current UMA while preserving both on No', async () => fixture(async (location, log) => {
+it('asks about Sipp and shows the model library while preserving both on No', async () => fixture(async (location, log) => {
   const ask = answers('no', 'no'), importer = vi.fn();
   expect(await setupChoices(location, {}, ask, importer)).toEqual({});
   expect(ask.mock.calls[0][0]).toContain('.build');
-  expect(ask.mock.calls[1][0]).toContain('Replace');
-  expect(log).toHaveBeenCalledWith(`Current UMA: ${path.join(path.dirname(location.descriptor), 'old model.uma')}`);
+  expect(ask.mock.calls[1][0]).toContain('Add or reconfigure');
+  expect(log).toHaveBeenCalledWith('Model library: old-model');
   expect(importer).not.toHaveBeenCalled();
-  expect(await readJson(location.descriptor)).toEqual({ artifactPath: 'old model.uma', contextWindow: 4096 });
+  expect((await readJson(location.descriptor)).models[0].artifactPath).toBe('old model.uma');
 }));
 
 it('imports staged packages and selects a replacement UMA without mutating its descriptor yet', async () => fixture(async location => {
   const importer = vi.fn(), ask = answers('yes', 'y', '"new model.uma"');
   expect(await setupChoices(location, {}, ask, importer)).toEqual({ artifact: path.resolve('new model.uma') });
   expect(importer).toHaveBeenCalledWith({ stage: false });
-  expect((await readJson(location.descriptor)).artifactPath).toBe('old model.uma');
+  expect((await readJson(location.descriptor)).models[0].artifactPath).toBe('old model.uma');
 }));
 
 it('defaults to keeping existing files, reprompts invalid answers, and supports explicit automation', async () => fixture(async location => {
@@ -54,5 +54,5 @@ it('explicit artifact skips replacement questions, and failed import stops setup
   expect(ask).toHaveBeenCalledTimes(1);
   importer.mockRejectedValue(new Error('Incomplete staged CUDA package'));
   await expect(setupChoices(location, {}, answers('y'), importer)).rejects.toThrow('Incomplete');
-  expect((await readJson(location.descriptor)).artifactPath).toBe('old model.uma');
+  expect((await readJson(location.descriptor)).models[0].artifactPath).toBe('old model.uma');
 }));

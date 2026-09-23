@@ -7,6 +7,8 @@ export interface WarpCapabilities {
 export interface WarpModel {
   id: string;
   name?: string;
+  /** Semantic UMA identity, independent of the public Pi model ID. */
+  revision?: string;
   contextWindow: number;
   maxTokens: number;
   capabilities: WarpCapabilities;
@@ -55,6 +57,7 @@ export interface WarpResult {
 export interface WarpRuntime {
   readonly identity: { engine: string; backend: string; version?: string };
   readonly capabilities: WarpCapabilities;
+  modelFor?(id: string): WarpModel | undefined;
   generate(request: WarpRequest, options: {
     signal: AbortSignal;
     traceId?: string;

@@ -2,7 +2,8 @@ import { open } from 'node:fs/promises';
 import { blake3 } from '@noble/hashes/blake3.js';
 
 /** `weightBytes` is the length of the weight arena, which Warp keeps resident on the device. */
-export interface UmaMetadata { modelRevision: string; family: string; artifactIdentity: string; backend: string; maximumContext: number; weightBytes: number; tools: boolean; thinking: boolean; thinkingSwitchable?: boolean }
+export interface UmaTuningDomain { minimum: number; maximum: number; default: number }
+export interface UmaMetadata { modelRevision: string; family: string; sourceCheckpoint?: string; artifactIdentity: string; backend: string; maximumContext: number; weightBytes: number; tools: boolean; thinking: boolean; thinkingSwitchable?: boolean; continues: boolean; samplingDefaults?: Record<string, unknown>; tuningDomains: Record<string, UmaTuningDomain> }
 const limit = 32 * 1024 * 1024;
 /** Read only bounded metadata sections; weight bytes are never read or hashed here. */
 export async function readUmaMetadata(filename: string): Promise<UmaMetadata> {
@@ -46,7 +47,34 @@ export async function readUmaMetadata(filename: string): Promise<UmaMetadata> {
     // The artifact states how its model writes tool calls and marks reasoning, sealed when it was
     // baked; Warp reads its output by the same record, so what Pi is told here is what it serves.
     const serving = model?.serving;
-    return { modelRevision: text(manifest?.identity?.model_revision_id, 'model revision'), family: text(manifest?.identity?.model_family_id, 'family'), artifactIdentity: text(manifest?.identity?.artifact_build_id, 'artifact identity'), backend: text(target?.backend, 'backend target'), maximumContext: maximumContext as number, weightBytes: weights.len,
-      tools: serving?.tools != null, thinking: serving?.thinking != null, thinkingSwitchable: serving?.thinking?.switchable === true };
+    const tuningDomains: Record<string, UmaTuningDomain> = {};
+    if (sections.has('execution_space')) {
+      const execution = await section('execution_space');
+      const implementations: unknown = execution?.sections?.interfaces?.implementations;
+      if (!Array.isArray(implementations)) throw new Error('UMA execution_space has no implementation inventory');
+      for (const implementation of implementations) {
+        const tuning: unknown = implementation?.tuning;
+        if (tuning === undefined || tuning === null) continue;
+        if (typeof tuning !== 'object' || Array.isArray(tuning)) throw new Error('Invalid UMA tuning declaration');
+        for (const [name, raw] of Object.entries(tuning)) {
+          if (!/^[a-z][a-z0-9_]*$/.test(name) || !raw || typeof raw !== 'object') throw new Error('Invalid UMA tuning name or domain');
+          const domain = raw as Record<string, unknown>;
+          const { minimum, maximum } = domain;
+          const defaultValue = domain.default;
+          if (![minimum, maximum, defaultValue].every(value => Number.isSafeInteger(value) && (value as number) >= 0)
+            || (minimum as number) > (defaultValue as number) || (defaultValue as number) > (maximum as number)) throw new Error(`Invalid UMA tuning domain: ${name}`);
+          const parsed = { minimum: minimum as number, maximum: maximum as number, default: defaultValue as number };
+          if (tuningDomains[name] && JSON.stringify(tuningDomains[name]) !== JSON.stringify(parsed)) throw new Error(`Conflicting UMA tuning domain: ${name}`);
+          tuningDomains[name] = parsed;
+        }
+      }
+    }
+    const samplingDefaults = serving?.sampling && typeof serving.sampling === 'object' && !Array.isArray(serving.sampling)
+      ? serving.sampling as Record<string, unknown> : undefined;
+    return { modelRevision: text(manifest?.identity?.model_revision_id, 'model revision'), family: text(manifest?.identity?.model_family_id, 'family'),
+      ...(typeof manifest?.identity?.source_checkpoint?.name === 'string' ? { sourceCheckpoint: manifest.identity.source_checkpoint.name } : {}),
+      artifactIdentity: text(manifest?.identity?.artifact_build_id, 'artifact identity'), backend: text(target?.backend, 'backend target'), maximumContext: maximumContext as number, weightBytes: weights.len,
+      tools: serving?.tools != null, thinking: serving?.thinking != null, thinkingSwitchable: serving?.thinking?.switchable === true,
+      continues: serving?.continues === true, ...(samplingDefaults ? { samplingDefaults } : {}), tuningDomains };
   } finally { await file.close(); }
 }

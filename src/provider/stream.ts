@@ -67,14 +67,17 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         active = controller;
         controller.signal.addEventListener('abort', aborted, { once: true });
         options.signal?.addEventListener('abort', externalAbort, { once: true });
-        const request = convertContext(context, model.id, model.maxTokens, runtime.capabilities, options);
+        const configured = runtime.modelFor?.(model.id);
+        if (runtime.modelFor && !configured) throw new Error(`Warp model ${model.id} is unavailable; use /warp config`);
+        const capabilities = configured?.capabilities ?? runtime.capabilities;
+        const request = convertContext(context, model.id, configured?.maxTokens ?? model.maxTokens, capabilities, options);
         diagnosticTrace('warp-request', request, traceId);
-        const match = resolveApplicationProfile(profiles, model.id, createContextFingerprint(request.systemPrompt, request.tools), runtime.identity.version);
+        const match = resolveApplicationProfile(profiles, configured?.revision ?? model.id, createContextFingerprint(request.systemPrompt, request.tools), runtime.identity.version);
         metrics = { model: model.id, engine: runtime.identity.engine, backend: runtime.identity.backend,
           profile: match.profile?.name, profileMatched: match.matched, mode: 'generic', startedAt: Date.now(), status: 'running' };
         state.start(metrics);
         events.push({ type: 'start', partial: output });
-        const content = new ContentStream(output, events, runtime.capabilities);
+        const content = new ContentStream(output, events, capabilities);
         const signal = controller.signal;
         const native = Promise.resolve().then(() => {
           signal.throwIfAborted();

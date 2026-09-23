@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { SippWarpRuntime, type SippModule } from '../src/runtime/sipp-warp.js';
 import type { WarpConfiguration } from '../src/provider/models.js';
 import type { WarpRequest } from '../src/runtime/types.js';
-const configuration: WarpConfiguration = { artifactPath: 'fixture.uma', backend: 'cuda', model: { id: 'revision', contextWindow: 8192, maxTokens: 2048, capabilities: { tools: false, thinking: false } }, metadata: { family: 'fixture', modelRevision: 'revision', artifactIdentity: 'build', backend: 'cuda', maximumContext: 32768, weightBytes: 4096, tools: false, thinking: false } };
+const configuration: WarpConfiguration = { artifactPath: 'fixture.uma', backend: 'cuda', model: { id: 'revision', contextWindow: 8192, maxTokens: 2048, capabilities: { tools: false, thinking: false } }, metadata: { family: 'fixture', modelRevision: 'revision', artifactIdentity: 'build', backend: 'cuda', maximumContext: 32768, weightBytes: 4096, tools: false, thinking: false, continues: false, tuningDomains: {} } };
 const request: WarpRequest = { model: 'revision', systemPrompt: 'system', tools: [], maxTokens: 32, messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }, { role: 'assistant', content: [{ type: 'text', text: 'hi' }] }, { role: 'user', content: [{ type: 'text', text: 'again' }] }] };
 function harness(config: WarpConfiguration = configuration) {
   const cancel = vi.fn(), remove = vi.fn(async () => {}), local = vi.fn(() => ({}));

@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { compact } from '@earendil-works/pi-coding-agent';
 import type { ExtensionContext, SessionBeforeCompactEvent } from '@earendil-works/pi-coding-agent';
-import { registerWarpCompaction } from '../src/provider/compaction.js';
+import { preparationForModel, registerWarpCompaction } from '../src/provider/compaction.js';
 import { createWarpProvider } from '../src/provider/provider.js';
 import { FakeRuntime } from './fake-runtime.js';
 import { context, model as fixtureModel } from './fixtures.js';
@@ -32,6 +32,13 @@ function harness(runtime = new FakeRuntime([{ type: 'text', delta: 'Complete che
     normal: () => integration.provider.streamSimple(piModel, context, { reasoning: 'high' }).result(),
   };
 }
+
+it('leaves prompt headroom when compacting after a switch to a small context', () => {
+  const h = harness();
+  h.event.preparation.settings = { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 };
+  expect(preparationForModel(h.event, { ...model, contextWindow: 4096, maxTokens: 1024 }).settings)
+    .toMatchObject({ reserveTokens: 2560, keepRecentTokens: 1024 });
+});
 
 it.each(['manual', 'threshold', 'overflow'] as const)('uses stock Pi %s compaction with summary-only thinking disabled and preserves boundary and metadata', async reason => {
   const h = harness();

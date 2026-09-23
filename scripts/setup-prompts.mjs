@@ -20,16 +20,18 @@ export async function setupChoices(location, options, ask, importSipp = vendorSi
   else if (!ask) console.log('Keeping vendored Sipp. Use --update-sipp to import the latest staged local build.');
   if (!ask || options.artifact) return selected;
   const descriptor = location.descriptor;
-  let current;
+  let hasLibrary = false;
   if (await exists(descriptor)) {
     try {
       const config = await readJson(descriptor);
-      if (typeof config.artifactPath === 'string') current = path.resolve(path.dirname(descriptor), config.artifactPath);
+      if (Array.isArray(config.models)) {
+        hasLibrary = config.models.length > 0;
+        console.log('Model library: ' + config.models.map(entry => entry.id ?? entry.artifactPath).join(', '));
+      }
     } catch (error) { console.log(`Cannot read existing UMA configuration: ${error.message}`); }
   }
-  if (current) {
-    console.log(`Current UMA: ${current}`);
-    if (!await confirm('Replace the configured UMA?', ask)) return selected;
+  if (hasLibrary) {
+    if (!await confirm('Add or reconfigure a UMA in the library?', ask)) return selected;
   }
   const answer = (await ask('Local CUDA UMA path (blank keeps current configuration): ')).trim();
   const artifact = answer.replace(/^"(.*)"$/, '$1');

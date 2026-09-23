@@ -11,7 +11,9 @@ import { setupChoices } from './setup-prompts.mjs';
 export function parseArgs(argv) {
   const [command, ...args] = argv;
   const options = { command };
-  const allowed = command === 'setup' ? ['--artifact', '--vram', '--context', '--update-sipp'] : command === 'dev' || command === 'demo' ? ['--project', '--continue', '--safe-mode'] : [];
+  const allowed = command === 'setup' ? ['--artifact', '--vram', '--context', '--update-sipp']
+    : command === 'dev' ? ['--project', '--continue', '--safe-mode', '--model']
+      : command === 'demo' ? ['--project', '--continue', '--safe-mode'] : [];
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
     if (!allowed.includes(arg)) throw new Error(`Unknown option ${arg}. Usage: npm run ${command} -- ${allowed.join(' ')}`);
@@ -26,7 +28,7 @@ export function parseArgs(argv) {
     else {
       const value = args[++index];
       if (!value || value.startsWith('--')) throw new Error(`${arg} requires a path`);
-      options[arg.slice(2)] = path.resolve(value);
+      options[arg.slice(2)] = arg === '--model' ? value : path.resolve(value);
     }
   }
   return options;
@@ -52,19 +54,7 @@ export function deviceBudget(totalBytes, weightBytes, vramFraction) {
  * whose session fits the device budget beside the weights, and reports it; the weights are loaded to ask.
  */
 export async function fitContext(artifactPath, vramFraction) {
-  process.env.SIPP_NODE_BACKEND = 'cuda';
-  const imported = await import('@sipphq/sipp-server');
-  const sipp = imported.default ?? imported;
-  const gpu = JSON.parse(sipp.backendObservabilityJson(true)).devices.find(device => device.type === 'GPU');
-  if (!gpu) throw new Error('Sipp reports no GPU');
-  const { weightBytes } = await (await library()).readUmaMetadata(artifactPath);
-  const totalBytes = gpu.memoryTotalBytes, deviceBytes = deviceBudget(totalBytes, weightBytes, vramFraction);
-  const client = new sipp.SippClient();
-  try {
-    const endpoint = await client.add('pi-warp-fit', sipp.Endpoint.local(await client.models.add([artifactPath]), { runtime: { warp: { device_memory_bytes: deviceBytes } } }));
-    const { contextWindow } = await client.prepareChat({ endpoint, messages: [{ role: 'user', content: 'fit' }], options: { maxTokens: 1 } });
-    return { gpu: gpu.description, totalBytes, weightBytes, deviceBytes, contextWindow };
-  } finally { await client.remove('pi-warp-fit').catch(() => {}); }
+  return (await library()).fitContext(artifactPath, vramFraction);
 }
 
 /**
@@ -93,21 +83,54 @@ export async function setup(location, options, fit = fitContext) {
   await build();
   const api = await library();
   await prepareWorkspace(location);
-  const persisted = await resolveWindow(await exists(location.descriptor) ? await readJson(location.descriptor) : {}, options, fit);
-  if (persisted) {
-    const configuration = await api.parseConfiguration(persisted, location.descriptor);
-    await writeJson(location.descriptor, { ...persisted, artifactIdentity: configuration.metadata.artifactIdentity });
-    // Stock Pi sizes compaction for very large windows; the development agent gets settings that fit this one.
-    const settings = path.join(location.agent, 'settings.json');
-    const compaction = { enabled: true, ...api.compactionSettings(configuration.model.contextWindow, configuration.model.maxTokens) };
-    await writeJson(settings, { ...await readJson(settings), compaction });
-    console.log(`Context: ${configuration.model.contextWindow} tokens, up to ${configuration.model.maxTokens} per response. Pi compaction for this window: ${JSON.stringify({ compaction })}`);
+  const catalog = await api.readCatalog(location.descriptor);
+  const models = [...catalog.document.models];
+  let targets;
+  if (options.artifact) {
+    const absolute = path.resolve(options.artifact);
+    const index = models.findIndex(entry => path.resolve(path.dirname(location.descriptor), entry.artifactPath).toLowerCase() === absolute.toLowerCase());
+    targets = [index < 0 ? models.length : index];
+    if (index < 0) models.push(await api.newEntry(absolute, catalog));
+  } else targets = models.map((_entry, index) => index);
+  let successful = 0, failures = 0;
+  for (const index of targets) {
+    const previous = models[index];
+    try {
+      const artifactPath = path.resolve(path.dirname(location.descriptor), previous.artifactPath);
+      const persisted = await resolveWindow({ ...previous, artifactPath }, { ...options, artifact: artifactPath }, fit);
+      const next = { ...previous, ...persisted };
+      if (persisted.vramFraction === undefined) delete next.vramFraction;
+      const configuration = await api.parseConfiguration(next, location.descriptor);
+      next.id = previous.id ?? configuration.model.id;
+      models[index] = next;
+      successful++;
+      console.log(configuration.model.id + ': ' + configuration.model.contextWindow + ' context tokens; ' + configuration.model.maxTokens + ' output tokens');
+    } catch (error) {
+      if (options.artifact) throw error;
+      failures++;
+      console.warn(`Keeping ${previous.id ?? previous.artifactPath} unchanged: ${error.message}`);
+    }
+  }
+  if (models.length && successful) {
+    const saved = await api.saveCatalog(location.descriptor, { ...catalog.document, models }, catalog);
+    const settingsPath = path.join(location.agent, 'settings.json');
+    const settings = await readJson(settingsPath);
+    if (!settings.defaultModel && !settings.defaultProvider && saved.configurations[0]) {
+      settings.defaultProvider = 'warp';
+      settings.defaultModel = saved.configurations[0].model.id;
+    }
+    if (settings.compaction === undefined && saved.configurations.length) {
+      const smallest = saved.configurations.reduce((left, right) => left.model.contextWindow <= right.model.contextWindow ? left : right);
+      const compaction = api.compactionSettings(smallest.model.contextWindow, smallest.model.maxTokens);
+      settings.compaction = { enabled: true, ...compaction };
+    }
+    await writeJson(settingsPath, settings);
   }
   await saveDevelopment(location);
   console.log(`Development environment: ${location.state}\nPlayground: ${location.project}`);
   const report = await inspectDevelopment(location);
   printReport(report);
-  return report.ready ? 0 : 2;
+  return report.ready && failures === 0 ? 0 : 2;
 }
 
 export async function launch(location, options, demo) {
@@ -139,13 +162,24 @@ export async function launch(location, options, demo) {
     const report = await step('Checking model configuration and Pi registration', () => inspectDevelopment(location, { project: options.project }));
     if (!report.ready) { printReport(report); return 2; }
     development = report.development;
-    model = report.configuration.model.id;
+    model = options.model;
+    if (model && !report.catalog.configurations.some(configuration => configuration.model.id === model)) {
+      throw new Error(`Warp model ${model} is not available. Run npm run doctor, or choose a model shown by /warp config.`);
+    }
+    if (!model && !options.continuing) {
+      const settings = await readJson(path.join(location.agent, 'settings.json'));
+      if (settings.defaultProvider === 'warp' && settings.defaultModel) {
+        if (!report.catalog.configurations.some(configuration => configuration.model.id === settings.defaultModel)) {
+          throw new Error(`Pi's saved Warp default ${settings.defaultModel} is unavailable. Choose a valid model with npm run dev -- --model <id>.`);
+        }
+      }
+    }
     console.log(report.checks.find(check => check.name === 'Native adapter')?.detail);
   }
   const project = options.project ?? development.project;
   if (!(await stat(project)).isDirectory()) throw new Error(`Project is not a directory: ${project}`);
   const agent = demo ? location.demoAgent : location.agent;
-  console.log(`${demo ? 'DEMO — deterministic test runtime; no model inference' : 'Warp native development'}\nMode: ${options.safeMode ? 'safe — offline, tools and discovery disabled; only the provider extension loaded' : 'standard Pi — online startup, tools, skills and resource discovery enabled'}\nModel: warp/${model}\nBackend: ${demo ? 'test-only' : 'Warp/CUDA files verified; model loads on first prompt'}\nProject: ${project}\nPi configuration: ${agent}`);
+  console.log(`${demo ? 'DEMO — deterministic test runtime; no model inference' : 'Warp native development'}\nMode: ${options.safeMode ? 'safe — offline, tools and discovery disabled; only the provider extension loaded' : 'standard Pi — online startup, tools, skills and resource discovery enabled'}\nModel: ${model ? 'warp/' + model : 'Pi saved default / resumed session'}\nBackend: ${demo ? 'test-only' : 'Warp/CUDA files verified; model loads on first prompt'}\nProject: ${project}\nPi configuration: ${agent}`);
   if (demo) console.log('Try: Say hello; read message.txt; change Hello to Hi in greeting.js; write a long response.');
   if (!process.stdin.isTTY || !process.stdout.isTTY) throw new Error('Interactive Pi needs a terminal. Run this command in your terminal, or use npm run test:e2e for headless checks.');
   const mode = { safeMode: options.safeMode };
@@ -161,7 +195,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (options.command === 'setup') process.exitCode = await setup(location, options);
   else if (options.command === 'doctor') { const report = await inspectDevelopment(location); printReport(report); process.exitCode = report.ready ? 0 : 2; }
   else if (options.command === 'dev' || options.command === 'demo') process.exitCode = await launch(location, options, options.command === 'demo');
-  else throw new Error('Commands: setup [--update-sipp] [--artifact path] [--vram fraction | --context tokens], dev [--project path] [--continue] [--safe-mode], doctor, demo [--project path] [--continue] [--safe-mode]');
+  else throw new Error('Commands: setup [--update-sipp] [--artifact path] [--vram fraction | --context tokens], dev [--project path] [--model id] [--continue] [--safe-mode], doctor, demo [--project path] [--continue] [--safe-mode]');
 } catch (error) {
   console.error(error.message);
   process.exitCode = 2;

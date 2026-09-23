@@ -1,30 +1,68 @@
-import { compact } from '@earendil-works/pi-coding-agent';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import { compact, findCutPoint, sessionEntryToContextMessages } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, SessionBeforeCompactEvent } from '@earendil-works/pi-coding-agent';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import type { WarpModel } from '../runtime/types.js';
 import type { createWarpProvider } from './provider.js';
 
 class SummaryTokenLimit extends Error {}
 
+/** Re-cut retained history through Pi's public boundary logic when switching to a smaller window. */
+export function preparationForModel(event: SessionBeforeCompactEvent, model: WarpModel): SessionBeforeCompactEvent['preparation'] {
+  const original = event.preparation;
+  const keepRecentTokens = Math.min(original.settings.keepRecentTokens, Math.max(1, Math.floor(model.contextWindow / 4)));
+  const headroom = Math.max(1, Math.floor(model.contextWindow / 8));
+  const settings = { ...original.settings,
+    reserveTokens: Math.min(original.settings.reserveTokens, Math.max(1, model.contextWindow - keepRecentTokens - headroom)),
+    keepRecentTokens };
+  const preparation = { ...original, settings, fileOps: { read: new Set(original.fileOps.read), written: new Set(original.fileOps.written), edited: new Set(original.fileOps.edited) } };
+  if (settings.keepRecentTokens === original.settings.keepRecentTokens || !event.branchEntries.some(entry => entry.id === original.firstKeptEntryId)) return preparation;
+  const entries = event.branchEntries;
+  let previousIndex = -1;
+  for (let index = entries.length - 1; index >= 0; index--) if (entries[index]?.type === 'compaction') { previousIndex = index; break; }
+  const previous = entries[previousIndex];
+  let start = previous?.type === 'compaction' ? entries.findIndex(entry => entry.id === previous.firstKeptEntryId) : 0;
+  if (start < 0) start = previousIndex + 1;
+  const cut = findCutPoint(entries, start, entries.length, settings.keepRecentTokens);
+  const kept = entries[cut.firstKeptEntryIndex];
+  if (!kept) return preparation;
+  const messages = (a: number, b: number) => entries.slice(a, b).flatMap(entry => entry.type === 'compaction' ? [] : sessionEntryToContextMessages(entry));
+  preparation.firstKeptEntryId = kept.id;
+  preparation.isSplitTurn = cut.isSplitTurn;
+  preparation.messagesToSummarize = messages(start, cut.isSplitTurn ? cut.turnStartIndex : cut.firstKeptEntryIndex);
+  preparation.turnPrefixMessages = cut.isSplitTurn ? messages(cut.turnStartIndex, cut.firstKeptEntryIndex) : [];
+  for (const message of [...preparation.messagesToSummarize, ...preparation.turnPrefixMessages]) {
+    if (message.role !== 'assistant') continue;
+    for (const block of message.content) {
+      if (block.type !== 'toolCall') continue;
+      const filename = block.arguments.path ?? block.arguments.file_path;
+      if (typeof filename !== 'string') continue;
+      if (block.name === 'read') preparation.fileOps.read.add(filename);
+      if (block.name === 'write') preparation.fileOps.written.add(filename);
+      if (block.name === 'edit') preparation.fileOps.edited.add(filename);
+    }
+  }
+  return preparation;
+}
+
 /** Pi owns boundaries and persistence; this hook owns only Warp's summary policy. */
-export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on'>, model: WarpModel,
+export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on'>, source: WarpModel | ((id: string) => WarpModel | undefined),
   integration: Pick<ReturnType<typeof createWarpProvider>, 'streamCompaction' | 'setCompactionBlocked' | 'isCompactionBlocked'>): void {
   pi.on('session_start', async () => { integration.setCompactionBlocked(false); });
+  const resolve = (id: string) => typeof source === 'function' ? source(id) : source.id === id ? source : undefined;
   pi.on('session_compact', async (_event, ctx) => {
-    if (ctx.model?.provider === 'warp' && ctx.model.id === model.id) integration.setCompactionBlocked(false);
+    if (ctx.model?.provider === 'warp' && resolve(ctx.model.id)) integration.setCompactionBlocked(false);
   });
   pi.on('session_before_compact', async (event, ctx) => {
-    if (ctx.model?.provider !== 'warp' || ctx.model.id !== model.id) return;
+    if (ctx.model?.provider !== 'warp') return;
+    const model = resolve(ctx.model.id);
+    if (!model) return;
     // Pi may check again while settling an aborted run, or before a fresh prompt.
     if (integration.isCompactionBlocked() && event.reason !== 'manual') {
       ctx.abort();
       return { cancel: true };
     }
     try {
-      const preparation = { ...event.preparation, fileOps: {
-        read: new Set(event.preparation.fileOps.read), written: new Set(event.preparation.fileOps.written),
-        edited: new Set(event.preparation.fileOps.edited),
-      } };
+      const preparation = preparationForModel(event, model);
       // Pi does not inherit file lists from hook-produced checkpoints itself.
       const previous = [...event.branchEntries].reverse().find(entry => entry.type === 'compaction');
       const details: unknown = previous?.details;

@@ -22,7 +22,7 @@ the artifact's weight arena, gives Warp the weights plus `vramFraction` (0.75 un
 `--vram` says otherwise) of the memory they leave as its device budget, and loads the
 artifact without stating a window. Warp then serves the largest window whose
 session fits that budget beside the weights - it sizes the session without allocating it -
-and reports it. The result is saved as `contextWindow` in `extensions/warp.json` under
+and reports it. The result is saved on that model's entry in `extensions/warp.json` under
 Pi's agent directory, with the artifact build it was fitted for. `--context` states a
 window instead, and a stated window is never refitted. Startup only reads that file; a
 missing window or a different artifact build is a configuration error that says to run setup.
@@ -53,12 +53,16 @@ threshold allows, so there is nothing left to summarise; below 16K they compact 
 Scale them to the window in Pi's `settings.json`:
 
 ```text
-reserveTokens    = max(contextWindow / 8, maxTokens + 4096)
 keepRecentTokens = contextWindow / 4
+reserveTokens    = min(max(contextWindow / 8, maxTokens + 4096),
+                       contextWindow - keepRecentTokens - contextWindow / 8)
 ```
 
-`compactionSettings()` in `src/provider/models.ts` is that rule. `npm run setup` prints the
-values for the configured artifact and writes them to the development agent's settings.
+`compactionSettings()` in `src/provider/models.ts` computes this initial rule.
+Fresh development agents receive values for the smallest configured window;
+later setup runs preserve Pi settings. Warp also narrows summary boundaries for the
+selected model when a session switches context sizes, keeping at least one eighth of
+the window for a new prompt.
 `reserveTokens` has to cover the output limit plus whatever the next tool result adds,
 because Pi only estimates messages newer than the last response.
 

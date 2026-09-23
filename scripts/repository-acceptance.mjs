@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { root, paths, readJson, writeJson, build, launchArguments, piEnvironment } from './environment.mjs';
+import { root, paths, readJson, writeJson, absoluteArtifactPaths, build, launchArguments, piEnvironment } from './environment.mjs';
 import { ensureSippInstalled } from './install-sipp.mjs';
 import { library } from './doctor.mjs';
 import { PiRpc } from './pi-rpc.mjs';
@@ -17,9 +17,9 @@ export function assessRepositoryAnswer(events, traces, fact, commands) {
   return { passed: Object.values(checks).every(Boolean), checks, text };
 }
 
-export async function runRepositoryAcceptance() {
+export async function runRepositoryAcceptance(modelId) {
   await ensureSippInstalled(); await build();
-  const api = await library(), descriptor = paths().descriptor, config = await api.readConfiguration(descriptor);
+  const api = await library(), descriptor = paths().descriptor, config = await api.readConfiguration(descriptor, modelId);
   const readiness = await api.inspectNativeReadiness(config);
   if (!readiness.ready) throw new Error(readiness.checks.filter(c => !c.ok).map(c => c.detail).join('\n'));
   const output = path.join(root, '.pi-warp/repository-acceptance'); await mkdir(output, { recursive: true });
@@ -37,7 +37,7 @@ export async function runRepositoryAcceptance() {
   for (const test of cases) {
     const id = randomUUID(), traceFile = path.join(root, '.pi-warp/traces', id + '.jsonl');
     const agent = path.join(workspace, id); await writeJson(path.join(agent, 'settings.json'), { packages: [root] });
-    await writeJson(path.join(agent, 'extensions/warp.json'), await readJson(descriptor));
+    await writeJson(path.join(agent, 'extensions/warp.json'), absoluteArtifactPaths(await readJson(descriptor), descriptor));
     const env = { ...piEnvironment(agent), WARP_TRACE_ID: id };
     const rpc = new PiRpc([...launchArguments(config.model.id), '--mode', 'rpc', '--no-session'], { cwd: test.project, env }, 60000);
     const result = { ...test, traceFile, startedAt: new Date().toISOString() };
@@ -70,6 +70,9 @@ export async function runRepositoryAcceptance() {
   return { report, reportFile };
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try { if (!(await runRepositoryAcceptance()).report.passed) process.exitCode = 1; }
+  try {
+    if (process.argv.length > 2 && (process.argv.length !== 4 || process.argv[2] !== '--model' || !process.argv[3])) throw new Error('Usage: npm run test:native:repo -- --model <id>');
+    if (!(await runRepositoryAcceptance(process.argv[3])).report.passed) process.exitCode = 1;
+  }
   catch (error) { console.error(error); process.exitCode = 1; }
 }

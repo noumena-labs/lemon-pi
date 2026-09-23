@@ -1,14 +1,16 @@
 import { blake3 } from '@noble/hashes/blake3.js';
 import { writeFile } from 'node:fs/promises';
-export function umaFixture(overrides: { maximumContext?: number; backend?: string; revision?: string; tools?: boolean; thinking?: boolean; weightBytes?: number } = {}): Buffer {
+export function umaFixture(overrides: { maximumContext?: number; backend?: string; revision?: string; family?: string; build?: string; checkpoint?: string; tools?: boolean; thinking?: boolean; continues?: boolean; sampling?: Record<string, number>; tuning?: Record<string, { minimum: number; maximum: number; default: number }>; tuningImplementations?: Array<Record<string, { minimum: number; maximum: number; default: number }>>; weightBytes?: number } = {}): Buffer {
   const sections = {
-    manifest: { identity: { model_family_id: 'fixture-family', model_revision_id: overrides.revision ?? 'registration-fixture', artifact_build_id: 'fixture-build' } },
+    manifest: { identity: { model_family_id: overrides.family ?? 'fixture-family', model_revision_id: overrides.revision ?? 'registration-fixture', artifact_build_id: overrides.build ?? 'fixture-build', ...(overrides.checkpoint ? { source_checkpoint: { name: overrides.checkpoint, bytes: 4096 } } : {}) } },
     target: { backend: overrides.backend ?? 'cuda' },
     model_interface: { generation: { max_context: overrides.maximumContext ?? 32768 }, serving: {
-      template_kwargs: {}, system_prompt: null, sampling: null,
+      template_kwargs: {}, system_prompt: null, sampling: overrides.sampling ?? null,
       ...(overrides.tools ? { tools: { family: 'hermes' } } : {}),
       ...(overrides.thinking ? { thinking: { open: '<think>', close: '</think>', switchable: true } } : {}),
+      ...(overrides.continues ? { continues: true } : {}),
     } },
+    ...(overrides.tuning || overrides.tuningImplementations ? { execution_space: { sections: { interfaces: { implementations: (overrides.tuningImplementations ?? [overrides.tuning]).map(tuning => ({ tuning })) } } } } : {}),
   };
   let offset = 64;
   const buffers = Object.values(sections).map(value => Buffer.from(JSON.stringify(value)));

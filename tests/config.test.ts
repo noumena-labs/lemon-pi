@@ -6,6 +6,8 @@ import { readConfiguration, compactionSettings, defaultMaxTokens, toPiModel } fr
 import { model } from './fixtures.js';
 import { writeUmaFixture, umaFixture } from './uma-fixture.js';
 
+const writeOne = (filename: string, entry: Record<string, unknown>) => writeFile(filename, JSON.stringify({ version: 2, models: [entry] }));
+
 it('requires real descriptor limits instead of supplying guesses', () => {
   for (const invalid of [0, -1, NaN, Infinity, 2.5]) expect(() => toPiModel({ ...model, contextWindow: invalid })).toThrow('explicit');
   expect(() => toPiModel({ ...model, maxTokens: model.contextWindow + 1 })).toThrow('explicit');
@@ -17,40 +19,40 @@ it('loads local descriptor paths and rejects network sources or incorrect backen
     const file = path.join(dir, 'config.json');
     await writeUmaFixture(path.join(dir, 'model.uma'));
     const config = { artifactPath: 'model.uma', backend: 'cuda', contextWindow: 4096, maxTokens: 256 };
-    await writeFile(file, JSON.stringify(config));
-    expect(await readConfiguration(file)).toMatchObject({ artifactPath: path.join(dir, 'model.uma'), model: { id: 'registration-fixture' } });
+    await writeOne(file, config);
+    expect(await readConfiguration(file)).toMatchObject({ artifactPath: path.join(dir, 'model.uma'), model: { id: 'fixture-family', revision: 'registration-fixture' } });
     for (const artifactPath of ['https://example.com/model.uma', 'file:///model.uma', '\\\\server\\share\\model.uma', '//server/share', 's3:bucket']) {
-      await writeFile(file, JSON.stringify({ ...config, artifactPath }));
+      await writeOne(file, { ...config, artifactPath });
       await expect(readConfiguration(file)).rejects.toThrow('local file');
     }
-    await writeFile(file, JSON.stringify({ ...config, backend: 'cpu' }));
+    await writeOne(file, { ...config, backend: 'cpu' });
     await expect(readConfiguration(file)).rejects.toThrow('cuda');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-it('derives identity from UMA, requires a fitted window, and validates limits, metadata hashes and version', async () => {
+it('derives identity from UMA, requires a window, and validates limits, metadata hashes and version', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-uma-'));
   const config = path.join(dir, 'warp.json'), artifact = path.join(dir, 'model.uma');
   try {
     await writeUmaFixture(artifact);
     // A session is allocated in full for its window, so no window is ever assumed from the artifact maximum.
-    await writeFile(config, JSON.stringify({ artifactPath: artifact, model: 'ignored' }));
+    await writeOne(config, { artifactPath: artifact, model: 'ignored' });
     await expect(readConfiguration(config)).rejects.toThrow('npm run setup');
-    await writeFile(config, JSON.stringify({ artifactPath: artifact, model: 'ignored', contextWindow: 16384 }));
-    expect((await readConfiguration(config)).model).toMatchObject({ id: 'registration-fixture', name: 'fixture-family', contextWindow: 16384, maxTokens: 4096 });
+    await writeOne(config, { artifactPath: artifact, model: 'ignored', contextWindow: 16384 });
+    expect((await readConfiguration(config)).model).toMatchObject({ id: 'fixture-family', revision: 'registration-fixture', name: 'fixture-family', contextWindow: 16384, maxTokens: 4096 });
     const fitted = { artifactPath: artifact, vramFraction: 0.75, contextWindow: 32768, artifactIdentity: (await readConfiguration(config)).metadata.artifactIdentity };
-    await writeFile(config, JSON.stringify(fitted));
+    await writeOne(config, fitted);
     expect(await readConfiguration(config)).toMatchObject({ vramFraction: 0.75, model: { contextWindow: 32768 } });
-    await writeFile(config, JSON.stringify({ ...fitted, artifactIdentity: 'another-build' }));
-    await expect(readConfiguration(config)).rejects.toThrow('different build');
-    await writeFile(config, JSON.stringify({ ...fitted, vramFraction: 1.5 }));
+    await writeOne(config, { ...fitted, artifactIdentity: 'another-build' });
+    expect((await readConfiguration(config)).model.contextWindow).toBe(32768);
+    await writeOne(config, { ...fitted, vramFraction: 1.5 });
     await expect(readConfiguration(config)).rejects.toThrow('vramFraction');
     await writeUmaFixture(artifact, { maximumContext: 7 });
-    await writeFile(config, JSON.stringify({ artifactPath: artifact, contextWindow: 7 }));
+    await writeOne(config, { artifactPath: artifact, contextWindow: 7 });
     expect((await readConfiguration(config)).model).toMatchObject({ contextWindow: 7, maxTokens: 1 });
-    await writeFile(config, JSON.stringify({ artifactPath: artifact, contextWindow: 8 }));
+    await writeOne(config, { artifactPath: artifact, contextWindow: 8 });
     await expect(readConfiguration(config)).rejects.toThrow('exceeds');
-    await writeFile(config, JSON.stringify({ artifactPath: artifact, contextWindow: 7 }));
+    await writeOne(config, { artifactPath: artifact, contextWindow: 7 });
     const corrupt = umaFixture(); corrupt[80] = corrupt[80]! ^ 1; await writeFile(artifact, corrupt);
     await expect(readConfiguration(config)).rejects.toThrow('digest');
     const version = umaFixture(); version.writeUInt16LE(9, 4); await writeFile(artifact, version);
@@ -66,7 +68,7 @@ it('offers tools and reasoning exactly when the artifact sealed their formats', 
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-uma-'));
   const config = path.join(dir, 'warp.json'), artifact = path.join(dir, 'model.uma');
   try {
-    await writeFile(config, JSON.stringify({ artifactPath: artifact, contextWindow: 4096 }));
+    await writeOne(config, { artifactPath: artifact, contextWindow: 4096 });
     await writeUmaFixture(artifact);
     expect((await readConfiguration(config)).model.capabilities).toEqual({ tools: false, thinking: false, thinkingSwitchable: false });
     expect(toPiModel((await readConfiguration(config)).model)).toMatchObject({ reasoning: false });
@@ -96,4 +98,5 @@ it('scales Pi compaction settings to the local window and reserves the output li
   expect(compactionSettings(131072, 16384)).toEqual({ reserveTokens: 20480, keepRecentTokens: 32768 });
   expect(compactionSettings(131072, 2048)).toEqual({ reserveTokens: 16384, keepRecentTokens: 32768 });
   expect(compactionSettings(8192, 1024)).toEqual({ reserveTokens: 5120, keepRecentTokens: 2048 });
+  expect(compactionSettings(4096, 1024)).toEqual({ reserveTokens: 2560, keepRecentTokens: 1024 });
 });

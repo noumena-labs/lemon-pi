@@ -18,6 +18,12 @@ export async function writeJson(filename, value) {
   await mkdir(path.dirname(filename), { recursive: true });
   await writeFile(filename, `${JSON.stringify(value, null, 2)}\n`);
 }
+/** Keep source-relative UMA paths valid when a diagnostic copies config to an isolated agent. */
+export function absoluteArtifactPaths(value, descriptor) {
+  const absolute = entry => entry && typeof entry.artifactPath === 'string'
+    ? { ...entry, artifactPath: path.resolve(path.dirname(descriptor), entry.artifactPath) } : entry;
+  return Array.isArray(value?.models) ? { ...value, models: value.models.map(absolute) } : absolute(value);
+}
 export function checkNode(version = process.versions.node) {
   const [major, minor] = version.split('.').map(Number);
   if (major < 22 || (major === 22 && minor < 19)) throw new Error('Node >=22.19.0 is required.');
@@ -71,6 +77,6 @@ export function launchArguments(model, { continuing = false, rpc = false, noTool
   return [piCli,
     ...(safeMode || offline ? ['--offline'] : []),
     ...(safeMode ? ['--no-approve', '--no-skills', '--no-prompt-templates', '--no-themes', '--no-context-files', '--no-extensions', '-e', extension] : []),
-    '--provider', 'warp', '--model', model,
+    ...(model ? ['--provider', 'warp', '--model', model] : []),
     ...(noTools || safeMode ? ['--no-tools'] : []), ...(continuing ? ['--continue'] : []), ...(rpc ? ['--mode', 'rpc', '--no-session'] : [])];
 }

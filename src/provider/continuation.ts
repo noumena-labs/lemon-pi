@@ -12,11 +12,13 @@ export const continuationMessageType = 'warp-continue';
  * it refuses up front any request whose input and output limit do not fit the window together. So the model
  * is told what happened and given another turn; Pi compacts before that turn if the window needs it.
  */
-export function continueTruncatedResponses(pi: Pick<ExtensionAPI, 'on' | 'sendMessage'>, model: { id: string; maxTokens: number }): void {
+export function continueTruncatedResponses(pi: Pick<ExtensionAPI, 'on' | 'sendMessage'>, source: { id: string; maxTokens: number } | ((id: string) => { id: string; maxTokens: number } | undefined)): void {
   let continued = 0;
+  pi.on('model_select', async () => { continued = 0; });
   pi.on('agent_end', async (event, ctx) => {
     const last = event.messages.at(-1);
-    if (!last || last.role !== 'assistant' || last.provider !== 'warp' || last.model !== model.id
+    const model = last?.role === 'assistant' ? (typeof source === 'function' ? source(last.model) : last.model === source.id ? source : undefined) : undefined;
+    if (!last || last.role !== 'assistant' || last.provider !== 'warp' || !model
       || last.stopReason !== 'length' || last.usage.output < model.maxTokens) { continued = 0; return; }
     if (continued === maxContinuations) {
       continued = 0;

@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { root, paths, readJson, writeJson, build, launchArguments, piEnvironment } from './environment.mjs';
+import { root, paths, readJson, writeJson, absoluteArtifactPaths, build, launchArguments, piEnvironment } from './environment.mjs';
 import { ensureSippInstalled } from './install-sipp.mjs';
 import { library } from './doctor.mjs';
 import { PiRpc } from './pi-rpc.mjs';
@@ -17,7 +17,8 @@ const assert = (value, message) => { if (!value) throw new Error(message); };
 try {
   await ensureSippInstalled(); await build();
   const api = await library(), descriptor = paths().descriptor;
-  const configuration = await api.readConfiguration(descriptor);
+  if (process.argv.length > 2 && (process.argv.length !== 4 || process.argv[2] !== '--model' || !process.argv[3])) throw new Error('Usage: npm run test:native -- --model <id>');
+  const configuration = await api.readConfiguration(descriptor, process.argv[3]);
   const readiness = await api.inspectNativeReadiness(configuration);
   assert(readiness.ready, readiness.checks.filter(c => !c.ok).map(c => c.detail).join('\n'));
   report.configuration = configuration;
@@ -26,7 +27,7 @@ try {
   workspace = await mkdtemp(path.join(output, 'workspace-'));
   const agent = path.join(workspace, 'agent'), project = path.join(workspace, 'project');
   await mkdir(project); await writeJson(path.join(agent, 'settings.json'), { packages: [root] });
-  await writeJson(path.join(agent, 'extensions/warp.json'), await readJson(descriptor));
+  await writeJson(path.join(agent, 'extensions/warp.json'), absoluteArtifactPaths(await readJson(descriptor), descriptor));
   const marker = randomUUID(); await writeFile(path.join(project, 'marker.txt'), marker);
   await writeFile(path.join(project, 'sample.js'), 'export const answer = 7;\n');
   const skill = path.join(agent, 'skills/native-fixture'); await mkdir(skill, { recursive: true });
@@ -119,5 +120,5 @@ finally {
 // Ordinary repository questions are a separate gate; transport controls cannot replace it.
 try {
   const { runRepositoryAcceptance } = await import('./repository-acceptance.mjs');
-  if (!(await runRepositoryAcceptance()).report.passed) process.exitCode = 1;
+  if (!(await runRepositoryAcceptance(process.argv[3])).report.passed) process.exitCode = 1;
 } catch (error) { console.error(error); process.exitCode = 1; }
