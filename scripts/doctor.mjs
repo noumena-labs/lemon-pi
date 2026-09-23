@@ -23,7 +23,9 @@ export async function probeRegistration(agent, model, project) {
     await writeJson(path.join(tempRoot, 'settings.json'), await readJson(path.join(agent, 'settings.json')));
     const descriptor = path.join(agent, 'extensions', 'warp.json');
     await writeJson(path.join(tempRoot, 'extensions', 'warp.json'), absoluteArtifactPaths(await readJson(descriptor), descriptor));
-    rpc = new PiRpc([...launchArguments(model, { rpc: true, noTools: true, offline: true }), '--no-approve'], { cwd: project, env: piEnvironment(tempRoot, { offline: true }) });
+    // Windows may delay Pi's first startup immediately after replacing the vendored package.
+    // This probe does not run inference; allow package discovery to finish before failing setup.
+    rpc = new PiRpc([...launchArguments(model, { rpc: true, noTools: true, offline: true }), '--no-approve'], { cwd: project, env: piEnvironment(tempRoot, { offline: true }) }, 120000);
     const state = await rpc.command('get_state');
     if (state.model?.provider !== 'warp' || state.model?.id !== model) throw new Error('Pi did not select the requested Warp model');
     const commands = await rpc.command('get_commands');

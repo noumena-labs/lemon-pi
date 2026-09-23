@@ -27,6 +27,16 @@ it('cancels edits without writes, rejects invalid settings, and reloads changed 
     expect(notify).toHaveBeenLastCalledWith(expect.stringContaining('/warp info'), 'info');
     await handler('info', ctx);
     expect(notify).toHaveBeenLastCalledWith(expect.stringContaining('Configuration:'), 'info');
+    integration.integration.state.last = { model: 'fixture-family', engine: 'Warp', backend: 'cuda',
+      profileMatched: false, mode: 'generic', startedAt: 0, status: 'stop', durationMs: 3500,
+      firstTokenMs: 110, wallTokensPerSecond: 72, nativeStats: { inputTokens: 73, outputTokens: 256,
+        cacheHits: 0, prefillTokens: 73, ttftMs: 90, decodeTokensPerSecond: 78, decodeWindows: 25 } };
+    await handler('info', ctx);
+    expect(notify.mock.lastCall?.[0]).toContain('First token: 110.0 ms');
+    expect(notify.mock.lastCall?.[0]).toContain('Native first token: 90.0 ms');
+    expect(notify.mock.lastCall?.[0]).toContain('Pi wall after first token: 72.0 tok/s');
+    expect(notify.mock.lastCall?.[0]).toContain('Native decode: 78.0 tok/s');
+    expect(notify.mock.lastCall?.[0]).toContain('Native tokens/window: 10.24');
     expect(completions('con').map(item => item.value)).toContain('config');
     select.mockResolvedValueOnce(undefined);
     await handler('config', ctx); expect(await readFile(filename, 'utf8')).toBe(source);

@@ -31,6 +31,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
       let controller: AbortController | undefined;
       let terminal = false;
       let nativeStarted = false;
+      let firstTokenAt: number | undefined;
       let ownsLease = false;
       let rejectFailure: (error: unknown) => void = () => {};
       const fail = new Promise<never>((_, reject) => { rejectFailure = reject; });
@@ -85,6 +86,10 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
             diagnosticTrace('runtime-event', event, traceId);
             if (terminal || signal.aborted) return;
             try {
+              if (metrics && firstTokenAt === undefined && (event.type === 'tool-start' || event.type === 'tool-call' || ((event.type === 'text' || event.type === 'thinking' || event.type === 'tool-delta') && event.delta))) {
+                firstTokenAt = performance.now();
+                metrics.firstTokenMs = firstTokenAt - started;
+              }
               content.accept(event);
               if (metrics && event.type === 'text' && event.delta && metrics.firstTextMs === undefined) metrics.firstTextMs = performance.now() - started;
               if (metrics && (event.type === 'tool-start' || event.type === 'tool-call') && metrics.firstToolCallMs === undefined) metrics.firstToolCallMs = performance.now() - started;
@@ -112,6 +117,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         output.usage.totalTokens = result.usage?.totalTokens ?? output.usage.input + output.usage.cacheRead + output.usage.output;
         output.stopReason = result.stopReason;
         metrics.usage = result.usage;
+        metrics.nativeStats = result.nativeStats;
         metrics.status = result.stopReason;
         terminal = true;
         events.push({ type: 'done', reason: result.stopReason, message: output });
@@ -140,7 +146,15 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         controller?.signal.removeEventListener('abort', aborted);
         if (ownsLease && !nativeStarted) busy = false;
         if (active === controller) active = undefined;
-        if (metrics) { metrics.durationMs = performance.now() - started; state.finish(metrics); }
+        if (metrics) {
+          const finished = performance.now();
+          metrics.durationMs = finished - started;
+          const outputTokens = metrics.usage?.outputTokens ?? 0;
+          if (firstTokenAt !== undefined && finished > firstTokenAt && outputTokens > 0) {
+            metrics.wallTokensPerSecond = outputTokens * 1000 / (finished - firstTokenAt);
+          }
+          state.finish(metrics);
+        }
         events.end();
       }
     })();

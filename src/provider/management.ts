@@ -96,6 +96,11 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
           ...readiness.checks.map(check => `${check.ok ? 'OK' : 'BLOCKED'} ${check.name}: ${check.detail}`),
           config ? `Context: ${ctx.getContextUsage()?.tokens ?? 'unknown'} / ${config.model.contextWindow}; output: ${config.model.maxTokens}` : '',
           metrics ? `Last generation: ${metrics.model}, ${metrics.status}, ${Math.round(metrics.durationMs ?? 0)} ms` : '',
+          metrics?.firstTokenMs !== undefined ? `First token: ${metrics.firstTokenMs.toFixed(1)} ms (Pi request wall)` : '',
+          metrics?.nativeStats?.ttftMs !== undefined ? `Native first token: ${metrics.nativeStats.ttftMs.toFixed(1)} ms` : '',
+          metrics?.wallTokensPerSecond !== undefined ? `Pi wall after first token: ${metrics.wallTokensPerSecond.toFixed(1)} tok/s` : '',
+          metrics?.nativeStats?.decodeTokensPerSecond !== undefined ? `Native decode: ${metrics.nativeStats.decodeTokensPerSecond.toFixed(1)} tok/s` : '',
+          metrics?.nativeStats?.decodeWindows ? `Native tokens/window: ${(metrics.nativeStats.outputTokens / metrics.nativeStats.decodeWindows).toFixed(2)}` : '',
           ...catalog.errors.map(error => `${error.id}: ${error.message}`),
           `Models:\n${service.models()}`].filter(Boolean).join('\n'), 'info');
         return;

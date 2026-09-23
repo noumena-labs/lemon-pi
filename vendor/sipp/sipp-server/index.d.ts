@@ -417,6 +417,7 @@ export interface ModelLifecycleError extends Error {
 export interface RequestStats {
   inputTokens: number
   outputTokens: number
+  decodeWindows?: number
   cacheMode: string
   cacheSource: string
   cacheHits: number

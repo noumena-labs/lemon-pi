@@ -6,7 +6,7 @@ import { root, runNode, exists } from './environment.mjs';
 import { packageDirectories, verifyVendor } from '../src/runtime/vendor.js';
 
 export const sippSource = path.resolve(root, '../Sipp-Internal');
-export async function vendorSipp({ stage = true, source = sippSource } = {}) {
+export async function vendorSipp({ stage = true, inPlace = false, source = sippSource } = {}) {
 const staging = path.join(source, '.build/artifacts/npm');
 const destination = path.join(root, 'vendor/sipp');
 // The upstream script replaces only its sipp-server staging directories here.
@@ -32,11 +32,27 @@ try {
   await writeFile(path.join(temporary, 'manifest.json'), JSON.stringify({ schema: 1, sourceRevision: git('rev-parse', 'HEAD'), sourceDirty: Boolean(git('status', '--porcelain')), sourceStateRecordedAt: new Date().toISOString(), importMode: stage ? 'restaged' : 'existing-staged-packages', provenanceNote: 'Source checkout state recorded at import; not proof of binary build revision.', platform: 'win32-x64-msvc', backend: 'cuda', versions }, null, 2) + '\n');
   await verifyVendor(temporary);
   const previous = await exists(destination);
-  if (previous) await rename(destination, backup);
-  try { await rename(temporary, destination); }
-  catch (error) {
-    if (previous) try { await rename(backup, destination); } catch { keepBackup = true; throw new Error(`Replacement failed; previous build preserved at ${backup}`, { cause: error }); }
-    throw error;
+  if (inPlace && previous) {
+    // Windows file watchers can deny renaming a package directory even when its files remain
+    // writable. Keep a complete rollback copy until the in-place replacement validates.
+    await cp(destination, backup, { recursive: true });
+    keepBackup = true;
+    try {
+      for (const directory of packageDirectories) await cp(path.join(temporary, directory), path.join(destination, directory), { recursive: true, force: true });
+      await cp(path.join(temporary, 'manifest.json'), path.join(destination, 'manifest.json'), { force: true });
+      await verifyVendor(destination);
+    } catch (error) {
+      try { await cp(backup, destination, { recursive: true, force: true }); keepBackup = false; }
+      catch { throw new Error(`In-place replacement failed; previous build preserved at ${backup}`, { cause: error }); }
+      throw error;
+    }
+  } else {
+    if (previous) await rename(destination, backup);
+    try { await rename(temporary, destination); }
+    catch (error) {
+      if (previous) try { await rename(backup, destination); } catch { keepBackup = true; throw new Error(`Replacement failed; previous build preserved at ${backup}`, { cause: error }); }
+      throw error;
+    }
   }
   const lockPath = path.join(root, 'package-lock.json');
   const lock = JSON.parse(await readFile(lockPath, 'utf8'));
@@ -46,6 +62,7 @@ try {
   }
   await writeFile(lockPath + '.tmp', JSON.stringify(lock, null, 2) + '\n');
   await rename(lockPath + '.tmp', lockPath);
+  keepBackup = false;
   console.log('Vendored Sipp validated and replaced. Next setup/dev refreshes installed copies. No compilation, commit or push performed.');
 } finally {
   for (const target of [temporary, backup]) {
@@ -57,6 +74,6 @@ try {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv.slice(2).some(arg => arg !== '--staged')) throw new Error('Usage: npm run vendor:sipp -- [--staged]');
-  await vendorSipp({ stage: !process.argv.includes('--staged') });
+  if (process.argv.slice(2).some(arg => arg !== '--staged' && arg !== '--in-place')) throw new Error('Usage: npm run vendor:sipp -- [--staged] [--in-place]');
+  await vendorSipp({ stage: !process.argv.includes('--staged'), inPlace: process.argv.includes('--in-place') });
 }

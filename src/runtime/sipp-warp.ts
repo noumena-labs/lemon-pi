@@ -10,6 +10,10 @@ async function loadNative(): Promise<SippModule> {
   const module = await import('@sipphq/sipp-server');
   return ('default' in module ? module.default : module) as SippModule;
 }
+function explainLoadError(error: unknown): unknown {
+  if (!(error instanceof Error) || !/artifact_build_id [a-f0-9]{64} does not match the sealed content identity [a-f0-9]{64}/i.test(error.message)) return error;
+  return new Error(`${error.message}\nThe UMA's manifest and sealed contents disagree. Rebake the UMA with a Forge CLI built from the same Sipp source as this runtime, then retry. Changing warp.json or refitting context cannot repair the UMA.`, { cause: error });
+}
 /** Pi's history, in the shape Sipp renders through the artifact's own chat template. */
 function toSippMessages(request: WarpRequest): ChatMessage[] {
   const messages: ChatMessage[] = request.systemPrompt === undefined ? [] : [{ role: 'system', content: request.systemPrompt }];
@@ -69,13 +73,18 @@ export class SippWarpRuntime implements WarpRuntime {
     this.client = client;
     try {
       const model = await client.models.add([configuration.artifactPath]); this.guard(signal);
-      const endpoint = await client.add(this.endpointId, native.Endpoint.local(model, { runtime: { context: { n_ctx: configuration.model.contextWindow } } }));
+      // The full f16 KV window already occupies nearly all of a 24 GiB card. A settled-state
+      // pool cut matched short-prompt decode from ~75 to 15-40 tok/s in the 124,928-context
+      // comparison; live continuation remains available without that pool.
+      const endpoint = await client.add(this.endpointId, native.Endpoint.local(model, { runtime: {
+        context: { n_ctx: configuration.model.contextWindow }, warp: { kv_cache_bytes: 0 },
+      } }));
       this.guard(signal);
       this.endpoint = endpoint;
     } catch (error) {
       await client.remove(this.endpointId).catch(() => {});
       this.client = undefined;
-      throw error;
+      throw explainLoadError(error);
     }
   }
   generate(request: WarpRequest, options: Parameters<WarpRuntime['generate']>[1]): Promise<WarpResult> {
@@ -123,9 +132,10 @@ export class SippWarpRuntime implements WarpRuntime {
       if (final.text.length > text.length) onEvent({ type: 'text', delta: final.text.slice(text.length) });
       for (const call of calls) onEvent({ type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments });
       const usage = { ...final.usage, cacheReadTokens: final.localStats?.cacheHits };
-      if (final.finishReason === 'tool_use') return { stopReason: 'toolUse', usage };
+      const nativeStats = final.localStats;
+      if (final.finishReason === 'tool_use') return { stopReason: 'toolUse', usage, nativeStats };
       if (final.finishReason !== 'stop' && final.finishReason !== 'length') throw new Error(`Unexpected Sipp finish reason: ${final.finishReason}`);
-      return { stopReason: final.finishReason, usage };
+      return { stopReason: final.finishReason, usage, nativeStats };
     } catch (error) {
       this.run?.cancel('caller_cancelled');
       throw error;

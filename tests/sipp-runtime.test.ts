@@ -28,11 +28,22 @@ it('propagates native incomplete-generation failures without emitting a successf
 it('uses the shipped loading/chat API, preserves history, reconciles final text, reuses and releases resources', async () => {
   const h = harness(), onEvent = vi.fn(), signal = new AbortController().signal;
   expect(await h.runtime.generate(request, { signal, onEvent })).toEqual({ stopReason: 'stop', usage: { outputTokens: 2 } });
-  expect(h.local).toHaveBeenCalledWith({ id: 'managed' }, { runtime: { context: { n_ctx: 8192 } } });
+  expect(h.local).toHaveBeenCalledWith({ id: 'managed' }, { runtime: { context: { n_ctx: 8192 }, warp: { kv_cache_bytes: 0 } } });
   expect(h.chat).toHaveBeenCalledWith(expect.objectContaining({ messages: [{ role: 'system', content: 'system' }, { role: 'user', content: 'hello' }, { role: 'assistant', content: 'hi' }, { role: 'user', content: 'again' }] }));
   expect(onEvent.mock.calls.map(call => call[0].delta).join('')).toBe('hello!');
   await h.runtime.generate(request, { signal, onEvent }); expect(h.load).toHaveBeenCalledTimes(1);
   await h.runtime.dispose(); await h.runtime.dispose(); expect(h.remove).toHaveBeenCalledTimes(1);
+});
+it('passes native per-request decode and window measurements to the provider', async () => {
+  const h = harness();
+  const localStats = { inputTokens: 12, outputTokens: 2, cacheHits: 0, prefillTokens: 12,
+    ttftMs: 80, e2eMs: 120, decodeTokensPerSecond: 50, decodeWindows: 1 };
+  h.chat.mockImplementationOnce(() => ({ cancel: h.cancel,
+    response: Promise.resolve({ text: 'hello', thinking: '', toolCalls: [], finishReason: 'stop', usage: { outputTokens: 2 }, localStats }),
+    tokens: (async function* () { yield { kind: 'text', text: 'hello' }; })() }));
+  const result = await h.runtime.generate(request, { signal: new AbortController().signal, onEvent: vi.fn() });
+  expect(result.nativeStats).toEqual(localStats);
+  await h.runtime.dispose();
 });
 it('rejects unsupported tools/backend, missing finish status and load failures', async () => {
   const options = { signal: new AbortController().signal, onEvent: vi.fn() };
@@ -47,6 +58,15 @@ it('rejects unsupported tools/backend, missing finish status and load failures',
   await expect(h.runtime.generate(request, options)).rejects.toThrow('finish reason');
   expect(h.remove).not.toHaveBeenCalled();
   await h.runtime.dispose(); expect(h.remove).toHaveBeenCalledTimes(1);
+});
+it('explains a native UMA seal mismatch without suggesting catalog changes', async () => {
+  const h = harness(), options = { signal: new AbortController().signal, onEvent: vi.fn() };
+  const declared = '5fcb94af48d39234c178e354ed0689004f6912897de05f2cb93776689edd7a4a';
+  const actual = 'ed6795f4e19f51bef3056e378656d9e5b81b1af97126b2fcd8f6ae795ef15d17';
+  h.addModel.mockRejectedValueOnce(new Error(`loading fixture.uma: artifact_build_id ${declared} does not match the sealed content identity ${actual}`));
+  await expect(h.runtime.generate(request, options)).rejects.toThrow('Rebake the UMA with a Forge CLI built from the same Sipp source');
+  expect(h.remove).toHaveBeenCalledTimes(1);
+  await h.runtime.dispose();
 });
 it('handles abort before loading, while loading and during generation without late deltas', async () => {
   const h = harness(), onEvent = vi.fn(), controller = new AbortController();

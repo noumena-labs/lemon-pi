@@ -31,6 +31,17 @@ describe('Pi stream contract', () => {
     expect(state.current).toBeUndefined();
     expect(state.last).toMatchObject({ mode: 'generic', status: 'stop', usage: { inputTokens: 12, outputTokens: 3 } });
   });
+  it('keeps native decode speed distinct from Pi request wall speed', async () => {
+    const nativeStats = { inputTokens: 8, outputTokens: 4, cacheHits: 0, prefillTokens: 8,
+      ttftMs: 20, e2eMs: 80, decodeTokensPerSecond: 70, decodeWindows: 1 };
+    const runtime = new FakeRuntime([{ type: 'thinking', delta: 'plan' }, { type: 'delay', ms: 10 }, { type: 'text', delta: 'answer' }],
+      { stopReason: 'stop', usage: { inputTokens: 8, outputTokens: 4 }, nativeStats });
+    const { state, run } = setup(runtime);
+    await collect(run());
+    expect(state.last?.nativeStats).toEqual(nativeStats);
+    expect(state.last?.firstTokenMs).toBeTypeOf('number');
+    expect(state.last?.wallTokensPerSecond).toBeGreaterThan(0);
+  });
   it('preserves streamed JSON, completed calls and tool-result round trip', async () => {
     const runtime = new FakeRuntime([{ type: 'tool-start', id: 'c1', name: 'read' }, { type: 'tool-delta', id: 'c1', delta: '{"path":' }, { type: 'tool-delta', id: 'c1', delta: '"hello.txt"}' }, { type: 'tool-end', id: 'c1' }], { stopReason: 'toolUse' });
     const { provider } = setup(runtime);

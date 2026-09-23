@@ -49,9 +49,22 @@ export interface WarpUsage {
   cacheReadTokens?: number;
 }
 
+/** Native measurements are separate from Pi's observable request wall time. */
+export interface WarpNativeStats {
+  inputTokens: number;
+  outputTokens: number;
+  cacheHits: number;
+  prefillTokens: number;
+  ttftMs?: number;
+  e2eMs?: number;
+  decodeTokensPerSecond?: number;
+  decodeWindows?: number;
+}
+
 export interface WarpResult {
   stopReason: 'stop' | 'length' | 'toolUse';
   usage?: WarpUsage;
+  nativeStats?: WarpNativeStats;
 }
 
 export interface WarpRuntime {

@@ -9,6 +9,12 @@ import { PiRpc } from './pi-rpc.mjs';
 
 const output = path.join(root, '.pi-warp/native-acceptance');
 await mkdir(output, { recursive: true });
+const args = process.argv.slice(2);
+const skipRepository = args.includes('--skip-repository');
+const modelArgs = args.filter(arg => arg !== '--skip-repository');
+if (modelArgs.length > 0 && (modelArgs.length !== 2 || modelArgs[0] !== '--model' || !modelArgs[1])) {
+  throw new Error('Usage: npm run test:native -- [--model <id>] [--skip-repository]');
+}
 const runId = new Date().toISOString().replaceAll(':', '-');
 const reportFile = path.join(output, runId + '.json');
 const report = { startedAt: new Date().toISOString(), scenarios: [], thinkingObserved: false };
@@ -17,8 +23,7 @@ const assert = (value, message) => { if (!value) throw new Error(message); };
 try {
   await ensureSippInstalled(); await build();
   const api = await library(), descriptor = paths().descriptor;
-  if (process.argv.length > 2 && (process.argv.length !== 4 || process.argv[2] !== '--model' || !process.argv[3])) throw new Error('Usage: npm run test:native -- --model <id>');
-  const configuration = await api.readConfiguration(descriptor, process.argv[3]);
+  const configuration = await api.readConfiguration(descriptor, modelArgs[1]);
   const readiness = await api.inspectNativeReadiness(configuration);
   assert(readiness.ready, readiness.checks.filter(c => !c.ok).map(c => c.detail).join('\n'));
   report.configuration = configuration;
@@ -32,7 +37,8 @@ try {
   await writeFile(path.join(project, 'sample.js'), 'export const answer = 7;\n');
   const skill = path.join(agent, 'skills/native-fixture'); await mkdir(skill, { recursive: true });
   await writeFile(path.join(skill, 'SKILL.md'), '---\nname: native-fixture\ndescription: Read the native acceptance fixture\n---\nUse the read tool to read marker.txt, then report its exact contents.\n');
-  const start = (session) => new PiRpc([...launchArguments(configuration.model.id), '--mode', 'rpc', ...(session ? ['--session', session] : [])], { cwd: project, env: piEnvironment(agent) }, 60000);
+  // A cold CUDA load with the full context can exceed two minutes before the first Pi event.
+  const start = (session) => new PiRpc([...launchArguments(configuration.model.id), '--mode', 'rpc', ...(session ? ['--session', session] : [])], { cwd: project, env: piEnvironment(agent) }, 300000);
   rpc = start();
   report.initialState = await rpc.command('get_state');
   await rpc.command('set_auto_retry', { enabled: false });
@@ -118,7 +124,7 @@ finally {
 }
 
 // Ordinary repository questions are a separate gate; transport controls cannot replace it.
-try {
+if (!skipRepository) try {
   const { runRepositoryAcceptance } = await import('./repository-acceptance.mjs');
-  if (!(await runRepositoryAcceptance(process.argv[3])).report.passed) process.exitCode = 1;
+  if (!(await runRepositoryAcceptance(modelArgs[1])).report.passed) process.exitCode = 1;
 } catch (error) { console.error(error); process.exitCode = 1; }

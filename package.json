@@ -44,6 +44,7 @@
     "warp": "npm run build --silent && node scripts/warp-cli.mjs --agent-dir .pi-warp/agent",
     "dev": "node scripts/development.mjs dev",
     "doctor": "node scripts/development.mjs doctor",
+    "bench:inference": "node scripts/bench-inference.mjs",
     "demo": "node scripts/development.mjs demo",
     "test:e2e": "vitest run tests/development.test.mjs tests/development-e2e.test.mjs tests/development-rpc.test.mjs",
     "typecheck": "tsc --noEmit",

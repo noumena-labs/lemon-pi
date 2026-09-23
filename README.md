@@ -56,8 +56,13 @@ revision of [pi-turn-metrics](https://github.com/leon-zym/pi-turn-metrics) and
 Setup and normal `npm run dev` synchronize these entries into `.pi-warp/agent/settings.json`,
 preserving unrelated packages and personal settings. Pi downloads missing packages on
 the first normal launch, which requires network access; later launches reuse them.
-The footer shows TTFT, tok/s and model/tool timings after completed responses;
-`/context` inspects prompts, tools and messages. Thinking is visible by default
+The footer shows TTFT, tok/s and model/tool timings after completed responses.
+Its tok/s is a session-wide average of output tokens divided by wall time from
+the first streamed chunk to each assistant message's end. `/warp info` shows the last
+request's Pi wall rate and Sipp's native decode rate separately; these use
+different timing boundaries and can differ on short or tool-heavy turns.
+`/context` inspects prompts, tools and messages.
+Thinking is visible by default
 (Ctrl+T toggles it); an existing visibility preference is preserved.
 These are development tools, not Warp provider dependencies. The demo and safe mode
 do not load them. Downloads, model paths, credentials and sessions remain gitignored.
@@ -86,6 +91,7 @@ explicitly, even for a greeting; rebake it, or use safe mode for text chat.
 | `npm run dev -- --continue` | Resume the latest session for that project |
 | `npm run warp -- help` | Show shell model/configuration commands for `.pi-warp/agent` |
 | `npm run doctor` | Read-only package, metadata, completeness and discovery checks |
+| `npm run bench:inference` | Compare Sipp Node streaming and non-streaming inference at 4,096 and 124,928 context |
 | `npm run demo` | Explicit scripted runtime with real Pi tools; separate sessions |
 | `npm run test:e2e` | Deterministic stock-Pi loading and tool-flow tests |
 | `npm run test:native` | Opt-in real CUDA read/edit/skill/thinking/cancellation acceptance |
@@ -97,6 +103,21 @@ explicitly, even for a greeting; rebake it, or use safe mode for text chat.
 copies even if package versions did not change. It never imports from a sibling
 checkout automatically. Static readiness does not prove a GPU can execute the
 artifact: Pi loads it once on its first prompt and surfaces native failures.
+
+The benchmark uses the configured UMA, keeps model registration and endpoint load
+out of its inference rates, and writes shared Forge prompt files under ignored
+`.pi-warp/bench-prompts/`. It defaults to a short prompt, 256 output tokens,
+one warmup and five measured rounds at both context sizes. It uses Pi's
+`warp.kv_cache_bytes = 0` policy: the full f16 KV window remains available
+and live conversation continuation still reuses its resident prefix, while
+settled branches are not copied into an additional GPU state pool. Use
+`--pool-bytes auto` to measure Sipp's automatic pool policy. Run
+`npm run bench:inference -- --cases all` to add roughly 6k and 14k prompt-token
+cases. The script prints the exact `forge bench inference` command for each
+case; pass `--forge <path-to-forge-executable>` to run Forge and verify the
+generated text with its CUDA runner. `--native <path-to-node-binding>` tests a
+staged binding before vendoring it. Each case requires exactly 256 generated
+tokens; an early stop fails the comparison rather than inflating its rate.
 Bare `/warp` shows the four commands. `/warp info` reports readiness and
 current/last-request metrics. `/warp config` lists models; `/warp config <id>`
 shows that model's settings and UMA options. In terminal Pi, `add`, `remove`,
@@ -239,6 +260,14 @@ Warp allocates nothing for output, so a higher limit costs no GPU memory, only r
 input may not use. Relative artifact paths
 resolve against the file's directory. URL/UNC sources are rejected.
 
+If Sipp reports `artifact_build_id ... does not match the sealed content identity ...`,
+the UMA file itself is inconsistent: its manifest claims a different build from
+the sealed metadata. Editing `artifactIdentity` in `warp.json`, reloading, or
+refitting context does not fix it. Rebuild/install Forge from the same Sipp
+source as the runtime, then run `forge bake --target cuda` in the model's Forge
+workspace and retry the load. If a fresh bake still fails, report the two IDs
+to the Sipp engineers as a bake/reader identity mismatch.
+
 `/warp config <id>` shows every numeric deployment tuning domain
 declared by the UMA: default, minimum, maximum, configured value, and whether
 it is fixed. Select an option in the Pi menu or run `/warp config <id> <name>`
@@ -267,6 +296,11 @@ With the already-built sibling `../Sipp-Internal` available:
 npm run vendor:sipp
 npm run setup
 ```
+
+If Windows denies the vendor directory rename while its files are writable,
+`npm run vendor:sipp -- --staged --in-place` copies the already staged packages
+with a rollback copy and validates the result. Normal setup/dev refreshes the
+installed copies.
 
 This invokes Sipp's existing Node packaging script, copies the complete staged
 wrapper and Windows CUDA package, rewrites its platform dependency to a relative
