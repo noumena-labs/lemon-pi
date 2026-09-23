@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "sourceRevision": "494e2c646aad193b09865fb2694867073d5f1005",
+  "sourceRevision": "d697a6c6914b06a0875e66f72caaddaaf7972670",
   "sourceDirty": true,
-  "sourceStateRecordedAt": "2026-09-23T07:16:21.192Z",
+  "sourceStateRecordedAt": "2026-09-23T17:46:56.297Z",
   "importMode": "existing-staged-packages",
   "provenanceNote": "Source checkout state recorded at import; not proof of binary build revision.",
   "platform": "win32-x64-msvc",
