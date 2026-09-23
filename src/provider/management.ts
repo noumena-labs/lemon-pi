@@ -134,10 +134,11 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
       }
       if (action === 'Set startup default') { ctx.ui.notify(await run(['config', id, 'default'], ctx), 'info'); return; }
       const option = action.startsWith('UMA: ') ? action.slice(5) : action;
+      ctx.ui.notify(await service.describeOption(id, option), 'info');
+      if (action.startsWith('UMA: ')) return;
       const initial = option === 'context' ? String(entry.contextWindow ?? '') : option === 'vram' ? String(entry.vramFraction ?? 0.75)
-        : option === 'max-tokens' ? String(entry.maxTokens ?? 'auto') : option === 'path' ? entry.artifactPath
-          : String(metadata?.tuningDomains[option]?.default ?? '');
-      const value = await ctx.ui.input(`Set ${option} (${action.startsWith('UMA: ') ? 'UMA; current Sipp build cannot apply overrides' : 'Sipp'})`, initial);
+        : option === 'max-tokens' ? String(entry.maxTokens ?? 'auto') : entry.artifactPath;
+      const value = await ctx.ui.input(`Set ${option}`, initial);
       if (value === undefined) return;
       ctx.ui.notify(await run(['config', id, 'set', option, value], ctx), 'info');
     } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), 'error'); }

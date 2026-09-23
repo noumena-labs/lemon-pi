@@ -37,6 +37,7 @@ it('shows discoverable help and completes IDs, flags, and declared tunables', as
   expect(completeWarpArgument(`add "${artifact}" --`, service).map(item => item.label)).toContain('--vram');
   expect(completeWarpArgument('config qwen38-fixture set kv', service)).toEqual([{ value: 'config qwen38-fixture set kv_format', label: 'kv_format' }]);
   expect(completeWarpArgument('config qwen38-fixture set ', service).map(item => item.label)).toContain('max-tokens');
+  expect(completeWarpArgument('config qwen38-fixture kv', service).map(item => item.label)).toContain('kv_format');
   const details = await executeWarpCommand(['config', 'qwen38-fixture'], service, { cwd: dir });
   expect(details).toContain('checkpoint-1');
   expect(details).toContain('continuation: true');
@@ -46,12 +47,18 @@ it('shows discoverable help and completes IDs, flags, and declared tunables', as
   expect(details).toContain('Sipp settings:');
   expect(details).toContain('UMA metadata:');
   expect(details).toContain('config qwen38-fixture set <name> <value>');
+  expect(details).toContain('Purpose and value labels are not provided by this UMA.');
+  expect(await executeWarpCommand(['config', 'qwen38-fixture', 'kv_format'], service, { cwd: dir })).toContain('This UMA declares the numeric domain but provides no description or value labels.');
+  expect(await executeWarpCommand(['config', 'qwen38-fixture', 'vram'], service, { cwd: dir })).toContain('Fraction of GPU memory left after model weights');
   expect(await service.tune('qwen38-fixture')).not.toContain('0=f16 KV');
   const known = path.join(dir, 'known.uma');
   await writeUmaFixture(known, { family: 'qwen38-27b-gsq-rco-iq3s-mtp', build: 'known-build',
     tuning: { kv_format: { minimum: 0, maximum: 1, default: 0 } } });
   await service.add(known, dir, { context: 2048 });
-  expect(await service.tune('qwen38-27b-gsq-rco-iq3s-mtp')).toContain('0=f16 KV; 1=q8_0 KV');
+  const kv = await executeWarpCommand(['config', 'qwen38-27b-gsq-rco-iq3s-mtp', 'kv_format'], service, { cwd: dir });
+  expect(kv).toContain('0 — f16: 16-bit floating-point K and V');
+  expect(kv).toContain('1 — ggml q8_0: blocks of 32 signed 8-bit values');
+  expect(kv).toContain('not embedded in the UMA');
   const setDefault = vi.fn(async () => {});
   expect(await executeWarpCommand(['config', 'qwen38-fixture', 'default'], service, { cwd: dir, setDefault })).toContain('warp/qwen38-fixture');
   expect(setDefault).toHaveBeenCalledWith('qwen38-fixture');

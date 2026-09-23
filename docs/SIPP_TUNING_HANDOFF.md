@@ -29,3 +29,40 @@ is available, pi-warp can replace its current unsupported-runtime gate,
 pass each catalog entry's `tuning` to fit/load, validate explicit windows by
 native load before saving, and run the opt-in CUDA comparison for Qwen3.8
 `kv_format=0` and `kv_format=1`.
+
+## Developer-facing option metadata needed from UMA/Sipp
+
+The current digest-checked `execution_space.sections.interfaces.implementations[].tuning`
+record exposes each option's name, integer `minimum`, `maximum`, and `default`.
+It does **not** expose a description, unit, or labels for individual values.
+For example, the available Qwen3 UMA records `window` as only a numeric domain.
+The Qwen3.8 Forge source explains that `kv_format=0` is f16 K/V and `1` is
+ggml `q8_0` K/V, but those comments are not sealed into the UMA. Pi-warp has a
+source-verified Qwen3.8 explanation for now; it cannot safely explain arbitrary
+packages from numeric domains alone.
+
+Please define a versioned, digest-checked UMA metadata contract for each tuning
+option with:
+
+- A short display label and plain-language description of what changes.
+- Unit and kind: count, bytes, fraction, or enumerated integer. For enums,
+  provide every valid value's label and meaning (for example, `0: f16 K/V`,
+  `1: ggml q8_0 K/V`), rather than only the numeric interval.
+- The package default, allowed domain or explicit value set, and whether an
+  option is fixed/read-only for this build.
+- Operational effects and tradeoffs: GPU memory/context capacity, speed, and
+  any possible output-quality difference. Where effects depend on hardware,
+  say so rather than promising a fixed gain.
+- When the option takes effect (model load versus request), backend support,
+  and any dependencies between options. Qwen3.8's `window`/`mtp_rows` relationship
+  is an example that should be expressible as a constraint.
+- A stable association between these descriptions and the implementation whose
+  domain Sipp actually selected. If implementations disagree, surface the
+  selected effective domain or an explicit conflict rather than merging them.
+
+Please also expose through the Node runtime the **effective** selected values
+and chosen implementation after load/fit, plus a feature signal for this
+descriptive metadata. That lets `/warp config` distinguish a saved override from
+the value Sipp is executing, and identify unsupported options before offering
+an edit. The UMA should be the portable source of option meaning; Sipp should
+report which of those options the current backend can apply.

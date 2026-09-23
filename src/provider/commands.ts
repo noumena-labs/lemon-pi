@@ -3,6 +3,7 @@ import { readCatalog, saveCatalog, newEntry, type CatalogDocument, type CatalogE
 import { assertLocalArtifactPath, defaultMaxTokens, parseConfiguration, unsupportedTuning, validateTuning } from './models.js';
 import { readUmaMetadata } from '../runtime/uma.js';
 import { defaultVramFraction, fitContext } from '../runtime/fitting.js';
+import { sippOptionDescriptions, tuningGuidance, tuningSummary } from './config-options.js';
 
 export const warpUsage = `Warp — local UMA models
   /warp info              Status and model readiness
@@ -133,7 +134,37 @@ export class WarpCatalogService {
       throw new Error(unsupportedTuning);
     }
     const domains = Object.entries(metadata.tuningDomains).sort(([a], [b]) => a.localeCompare(b));
-    return domains.length ? domains.map(([name, domain]) => `${name}: ${domain.minimum}..${domain.maximum}, default ${domain.default}, configured ${entry.tuning?.[name] ?? '(artifact default)'}${domain.minimum === domain.maximum ? ' [fixed]' : ''}${name === 'kv_format' && metadata.family === 'qwen38-27b-gsq-rco-iq3s-mtp' ? ' (0=f16 KV; 1=q8_0 KV)' : ''}`).join('\n') : 'This UMA declares no deployment tunables.';
+    return domains.length ? domains.map(([name, domain]) => `${name}: ${domain.minimum}..${domain.maximum}, default ${domain.default}, configured ${entry.tuning?.[name] ?? '(artifact default)'}${domain.minimum === domain.maximum ? ' [fixed]' : ''}\n    ${tuningSummary(metadata, name)}`).join('\n') : 'This UMA declares no deployment tunables.';
+  }
+  async describeOption(id: string, name: string): Promise<string> {
+    const entry = this.current.document.models[this.index(id)]!;
+    const metadata = await readUmaMetadata(this.artifact(entry));
+    const command = `/warp config ${entry.id ?? id}`;
+    if (name in sippOptionDescriptions) {
+      const current = name === 'context' ? `${entry.contextWindow ?? 'not fitted'} tokens (UMA maximum ${metadata.maximumContext})`
+        : name === 'vram' ? entry.vramFraction === undefined ? 'explicit context; GPU fitting is off' : `${entry.vramFraction} of free-after-weights GPU memory`
+          : name === 'max-tokens' ? entry.maxTokens === undefined ? `auto (${entry.contextWindow ? defaultMaxTokens(entry.contextWindow) : 'context not fitted'})` : String(entry.maxTokens)
+            : entry.artifactPath;
+      const allowed = name === 'context' ? `Allowed: 1..${metadata.maximumContext} tokens.`
+        : name === 'vram' ? 'Allowed: a fraction above 0 and at most 1.'
+          : name === 'max-tokens' ? `Allowed: auto or 1..${entry.contextWindow ?? metadata.maximumContext} tokens.`
+            : 'Allowed: an existing local UMA path.';
+      return [`${name} — Sipp setting`, sippOptionDescriptions[name], `Current: ${current}.`, allowed,
+        `Change: ${command} set ${name} <value>`, ...(name === 'path' ? [] : [`Reset: ${command} reset ${name}`])].join('\n');
+    }
+    const domain = metadata.tuningDomains[name];
+    if (!domain) throw new Error(`Unknown config option ${name}; run ${command} to list options`);
+    const guidance = tuningGuidance(metadata, name);
+    const values = guidance?.values ? Object.entries(guidance.values)
+      .filter(([value]) => Number(value) >= domain.minimum && Number(value) <= domain.maximum)
+      .map(([value, description]) => `  ${value} — ${description}`) : [];
+    return [`${name} — UMA deployment tuning`,
+      guidance?.description ?? 'This UMA declares the numeric domain but provides no description or value labels.',
+      `Current: ${entry.tuning?.[name] ?? domain.default}${entry.tuning?.[name] === undefined ? ' (artifact default)' : ''}.`,
+      `Allowed: ${domain.minimum}..${domain.maximum}; default ${domain.default}${domain.minimum === domain.maximum ? '; fixed' : ''}.`,
+      ...(values.length ? ['Values:', ...values] : []),
+      ...(guidance ? ['Explanation source: known Qwen3.8 CUDA package source; not embedded in the UMA.'] : []),
+      'This Sipp build cannot apply tuning overrides; changing this option is unavailable.'].join('\n');
   }
   models() { return this.current.document.models.map((entry, index) => {
     const config = this.current.configurations.find(value => value.model.id === entry.id);
@@ -148,9 +179,10 @@ export class WarpCatalogService {
     const config = this.current.configurations.find(value => value.model.id === displayId);
     return [`${displayId}${config ? ' [ready]' : ' [needs attention]'}`, `Artifact: ${entry.artifactPath}`,
       'Sipp settings:',
-      `  context: ${entry.contextWindow ?? 'not fitted'} (UMA maximum ${metadata.maximumContext})`,
-      `  vram: ${entry.vramFraction === undefined ? 'explicit context' : `${entry.vramFraction} of free-after-weights GPU memory`}`,
-      `  max-tokens: ${config?.model.maxTokens ?? entry.maxTokens ?? (entry.contextWindow ? `auto (${defaultMaxTokens(entry.contextWindow)})` : 'auto')}`,
+      `  context: ${entry.contextWindow ?? 'not fitted'} (UMA maximum ${metadata.maximumContext}) — conversation token window`,
+      `  vram: ${entry.vramFraction === undefined ? 'explicit context' : `${entry.vramFraction} of free-after-weights GPU memory`} — automatic context fitting`,
+      `  max-tokens: ${config?.model.maxTokens ?? entry.maxTokens ?? (entry.contextWindow ? `auto (${defaultMaxTokens(entry.contextWindow)})` : 'auto')} — response token limit`,
+      '  path: local UMA file shown above',
       'UMA metadata:',
       `  family: ${metadata.family}; checkpoint: ${metadata.sourceCheckpoint ?? 'not declared'}`,
       `  revision: ${metadata.modelRevision}; build: ${metadata.artifactIdentity}`,
@@ -158,6 +190,7 @@ export class WarpCatalogService {
       `  sampling defaults (read-only; Warp is greedy): ${JSON.stringify(metadata.samplingDefaults ?? {})}`,
       `  tunables (this Sipp build cannot apply overrides):\n${await this.tune(id)}`,
       ...this.current.errors.filter(error => error.index === index).map(error => `BLOCKED: ${error.message}`),
+      `Details: /warp config ${displayId} <name>`,
       `Change: /warp config ${displayId} set <name> <value>`,
       `Reset: /warp config ${displayId} reset <name>`,
       `Startup default: /warp config ${displayId} default`].join('\n');
@@ -197,6 +230,7 @@ export async function executeWarpCommand(words: string[], service: WarpCatalogSe
       await env.setDefault(id);
       return `Pi startup default: warp/${id}.`;
     }
+    if (args.length === 2) return service.describeOption(args[0]!, args[1]!);
     const [id, operation, name, value] = args;
     if (operation === 'set' && args.length === 4) {
       let changes: ModelChanges;
@@ -220,7 +254,7 @@ export async function executeWarpCommand(words: string[], service: WarpCatalogSe
       if (name === 'path') throw new Error('path has no default; use /warp config <id> set path <local.uma>');
       return service.tune(id!, { name: name! });
     }
-    throw new Error('Usage: /warp config <id> [set <option> <value> | reset <option> | default]');
+    throw new Error('Usage: /warp config <id> [<option> | set <option> <value> | reset <option> | default]');
   }
   if (command === 'remove') {
     if (args.length !== 1) throw new Error('Usage: /warp remove <id>');
@@ -240,7 +274,7 @@ export function completeWarpArgument(prefix: string, service: WarpCatalogService
   if (!command) choices = ['info', 'add', 'remove', 'config'];
   else if (command === 'remove' && parts.length === 1) choices = ids;
   else if (command === 'config' && parts.length === 1) choices = [...ids, 'reload'];
-  else if (command === 'config' && parts.length === 2) choices = ['set', 'reset', 'default'];
+  else if (command === 'config' && parts.length === 2) choices = ['set', 'reset', 'default', ...Object.keys(sippOptionDescriptions), ...Object.keys(service.catalog.configurations.find(config => config.model.id === parts[1])?.metadata.tuningDomains ?? {})];
   else if (command === 'config' && parts.length === 3 && ['set', 'reset'].includes(parts[2]!)) {
     choices = ['context', 'vram', 'max-tokens', 'path', ...Object.keys(service.catalog.configurations.find(config => config.model.id === parts[1])?.metadata.tuningDomains ?? {})];
   }

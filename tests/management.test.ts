@@ -13,7 +13,7 @@ it('cancels edits without writes, rejects invalid settings, and reloads changed 
   const filename = path.join(dir, 'warp.json');
   let integration: ReturnType<typeof registerWarpCatalog> | undefined;
   try {
-    await writeUmaFixture(path.join(dir, 'one.uma'));
+    await writeUmaFixture(path.join(dir, 'one.uma'), { tuning: { kv_format: { minimum: 0, maximum: 1, default: 0 } } });
     const source = JSON.stringify({ version: 2, models: [{ artifactPath: 'one.uma', contextWindow: 8192 }] });
     await writeFile(filename, source);
     let handler!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
@@ -30,6 +30,11 @@ it('cancels edits without writes, rejects invalid settings, and reloads changed 
     expect(completions('con').map(item => item.value)).toContain('config');
     select.mockResolvedValueOnce(undefined);
     await handler('config', ctx); expect(await readFile(filename, 'utf8')).toBe(source);
+    select.mockResolvedValueOnce('1. fixture-family').mockResolvedValueOnce('UMA: kv_format');
+    await handler('config', ctx);
+    expect(notify).toHaveBeenLastCalledWith(expect.stringContaining('provides no description or value labels'), 'info');
+    expect(input).not.toHaveBeenCalled();
+    expect(await readFile(filename, 'utf8')).toBe(source);
     select.mockResolvedValueOnce('1. fixture-family').mockResolvedValueOnce('max-tokens');
     input.mockResolvedValueOnce('999999');
     await handler('config', ctx); expect(await readFile(filename, 'utf8')).toBe(source);
@@ -62,5 +67,26 @@ it('cancels edits without writes, rejects invalid settings, and reloads changed 
     await handler('remove', ctx);
     expect((await readCatalog(filename)).configurations.map(config => config.model.id)).toEqual(['fixture-family']);
     expect(await readFile(second)).toBeDefined();
+  } finally { await integration?.integration.dispose(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('shows the Qwen KV formats when that UMA option is selected', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-option-help-'));
+  const filename = path.join(dir, 'warp.json');
+  let integration: ReturnType<typeof registerWarpCatalog> | undefined;
+  try {
+    await writeUmaFixture(path.join(dir, 'qwen.uma'), { family: 'qwen38-27b-gsq-rco-iq3s-mtp',
+      tuning: { kv_format: { minimum: 0, maximum: 1, default: 0 } } });
+    await writeFile(filename, JSON.stringify({ version: 2, models: [{ artifactPath: 'qwen.uma', contextWindow: 8192 }] }));
+    let handler!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+    const pi = { on: vi.fn(), registerProvider: vi.fn(), registerCommand: (_name: string, command: { handler: typeof handler }) => { handler = command.handler; } } as unknown as ExtensionAPI;
+    integration = registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: () => new FakeRuntime() });
+    const input = vi.fn(), notify = vi.fn();
+    const select = vi.fn().mockResolvedValueOnce('1. qwen38-27b-gsq-rco-iq3s-mtp').mockResolvedValueOnce('UMA: kv_format');
+    const ctx = { cwd: dir, hasUI: true, isIdle: () => true, ui: { select, input, notify } } as unknown as ExtensionCommandContext;
+    await handler('config', ctx);
+    expect(notify).toHaveBeenLastCalledWith(expect.stringContaining('1 — ggml q8_0'), 'info');
+    expect(notify.mock.lastCall?.[0]).toContain('0 — f16');
+    expect(input).not.toHaveBeenCalled();
   } finally { await integration?.integration.dispose(); await rm(dir, { recursive: true, force: true }); }
 });

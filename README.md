@@ -117,6 +117,7 @@ info                         Runtime status and model readiness
 add <path> [--context N | --vram F] [--max-tokens N]
 remove <id>                  Remove a catalog entry, keeping its UMA
 config [id]                  List models or show one model's configuration
+config <id> <name>           Explain one setting and its allowed values
 config <id> set <name> <value>
 config <id> reset <name>
 config <id> default          Set Pi's startup model
@@ -240,9 +241,14 @@ resolve against the file's directory. URL/UNC sources are rejected.
 
 `/warp config <id>` shows every numeric deployment tuning domain
 declared by the UMA: default, minimum, maximum, configured value, and whether
-it is fixed. For the known Qwen3.8 artifact, `kv_format=0` selects f16 KV and
-`kv_format=1` selects KV8 (`q8_0`). Other names are shown without guessing
-their meaning. The artifact's tools, thinking, continuation support, and
+it is fixed. Select an option in the Pi menu or run `/warp config <id> <name>`
+to see what it does and its allowed values. Sipp settings explain their units
+and defaults. For the known Qwen3.8 CUDA package, source-verified guidance
+explains its dispatch controls and shows `kv_format=0` as f16 K/V versus
+`kv_format=1` as ggml `q8_0` K/V. The current UMA tuning record contains
+numeric domains but no descriptions or value labels; other packages are
+marked as undocumented rather than assigned guessed meanings. The artifact's
+tools, thinking, continuation support, and
 sampling defaults appear separately; sampling is read-only because this Warp
 backend currently uses greedy decoding. Existing entries omit `tuning`; a
 future supported entry will store overrides as `"tuning": { "kv_format": 1 }`.
