@@ -9,7 +9,8 @@ import { packageDirectories, verifyVendor } from '../../src/runtime/vendor.js';
  */
 export async function ensureSippInstalled(base = root) {
   const vendor = path.join(base, 'vendor/sipp');
-  await verifyVendor(vendor);
+  const vendorManifest = await verifyVendor(vendor);
+  const directories = packageDirectories(vendorManifest);
   const scope = path.join(base, 'node_modules/@sipphq');
   const manifest = path.join(vendor, 'manifest.json'), installedManifest = path.join(scope, 'pi-warp-sipp-manifest.json');
   if (await exists(installedManifest) && await readFile(installedManifest, 'utf8') === await readFile(manifest, 'utf8')) { await verifyVendor(vendor, scope); return false; }
@@ -18,9 +19,9 @@ export async function ensureSippInstalled(base = root) {
   const moved = [], installed = [];
   let keepBackup = false;
   try {
-    for (const name of packageDirectories) await cp(path.join(vendor, name), path.join(staging, name), { recursive: true });
+    for (const name of directories) await cp(path.join(vendor, name), path.join(staging, name), { recursive: true });
     await verifyVendor(vendor, staging);
-    for (const name of packageDirectories) {
+    for (const name of directories) {
       const target = path.join(scope, name);
       if (await exists(target)) { await rename(target, path.join(staging, name + '-previous')); moved.push(name); }
       await rename(path.join(staging, name), target); installed.push(name);

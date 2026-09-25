@@ -485,13 +485,13 @@ export interface WarpDeviceBudget {
 /**
  * Return the device budget a UMA model loaded with `runtime` would get now: the stated
  * `warp.device_memory_bytes`, or Warp's own budget for `placement.main_gpu` capped at its free
- * memory less `residency.gpu_memory_safety_margin_bytes`. Only the cuda backend exports it.
+ * memory less `residency.gpu_memory_safety_margin_bytes`. CUDA and Metal export it.
  */
 export declare function warpDeviceBudget(runtime?: NativeRuntimeConfig | undefined | null): WarpDeviceBudget
 
 /**
  * Return what this build's Warp engine supports beyond loading and generating UMA models: empty
- * without a Warp engine (only the cuda backend carries one). `deployment-tuning` means
+ * without a Warp engine. `deployment-tuning` means
  * `runtime.warp.tuning` reaches the engine; `device-budget` means `warpDeviceBudget()` exists.
  */
 export declare function warpFeatures(): Array<string>

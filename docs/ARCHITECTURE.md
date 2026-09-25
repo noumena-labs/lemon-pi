@@ -5,7 +5,7 @@ Stock Pi (TUI, agent loop, prompts, conversation, tools)
   -> pi-warp provider (conversion, streaming, compaction policy, metrics)
   -> WarpRuntimeCoordinator (one resident model; serializes generation, release and fitting)
   -> SippWarpRuntime (lazy UMA loading, chat with tools and reasoning, cancellation, cleanup)
-  -> repository-vendored Sipp Node / Windows CUDA binding
+  -> repository-vendored Sipp Node / Windows CUDA or macOS Metal binding
   -> Warp engine / local UMA
 ```
 
@@ -41,15 +41,15 @@ and removes the native endpoint. Loaded resources are reused between requests.
 ## Repository-vendored runtime
 
 `vendor:sipp` invokes the upstream staging script, never a compiler. It copies
-complete packages into temporary repository-local staging, rewrites the platform
-dependency to a relative file path, validates, and replaces the old vendor directory
+complete packages into temporary repository-local staging, rewrites platform
+dependencies to relative file paths, validates, and replaces the old vendor directory
 with rollback on swap failure. The manifest records source revision/dirty status,
-import time, versions and platform/backend. LFS handles
+import time, versions and targets. LFS handles
 native binaries; model weights are never included.
 
 npm installs copies using relative file dependencies. The installed copy keeps the
 manifest of the import it came from; setup/dev compare it with the vendored manifest
-and atomically replace the two owned packages when it differs, which covers
+and atomically replace the owned packages when it differs, which covers
 unchanged-version updates. Validation is completeness, matching versions and an
 unmaterialized-LFS-pointer check. Nothing is hashed: it runs on every Pi start, and
 the native library alone is over 150 MB. npm archives

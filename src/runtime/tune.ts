@@ -1,7 +1,7 @@
 import os from 'node:os';
 import path from 'node:path';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
-import type { UmaTuningDomain } from './uma.js';
+import { readUmaMetadata, type UmaTuningDomain } from './uma.js';
 import { sippHome } from './paths.js';
 import { assertWarpSupports, createClient, gpuInfo, loadSipp, warpRuntimeConfig, type WarpLoadSettings } from './sipp.js';
 
@@ -41,8 +41,10 @@ const median = (values: number[]) => { const sorted = [...values].sort((a, b) =>
  * load is sized by Sipp with the candidate's tuning applied, so no candidate can exceed the device budget.
  */
 export async function measureTuning(artifactPath: string, contextWindow: number, load: WarpLoadSettings, candidates: Record<string, number>[], options: TuneOptions = {}): Promise<TuneTrial[]> {
-  const sipp = await loadSipp();
-  if (sipp.getActiveBackend() !== 'cuda') throw new Error('Sipp backend mismatch: CUDA required');
+  const { backend } = await readUmaMetadata(artifactPath);
+  if (backend !== 'cuda' && backend !== 'metal') throw new Error(`Unsupported UMA backend: ${backend}`);
+  const sipp = await loadSipp(backend);
+  if (sipp.getActiveBackend() !== backend) throw new Error(`Sipp backend mismatch: ${backend} required`);
   const rounds = options.rounds ?? 3, maxTokens = Math.min(options.maxTokens ?? 256, contextWindow - 64);
   const client = createClient(sipp);
   const model = await client.models.add([artifactPath]);

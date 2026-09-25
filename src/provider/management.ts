@@ -265,7 +265,7 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     }
     const blocked = readiness.checks.filter(check => !check.ok && (config || check.name !== 'Model file'));
     const manifest = readiness.manifest;
-    lines.push(blocked.length ? 'Blocked:' : `Runtime · Sipp ${manifest?.versions?.['sipp-server'] ?? '?'}${manifest?.sourceRevision ? ` (${manifest.sourceRevision.slice(0, 7)}${manifest.sourceDirty ? ', dirty tree' : ''})` : ''} · Windows x64 CUDA · ready`,
+    lines.push(blocked.length ? 'Blocked:' : `Runtime · Sipp ${manifest?.versions?.['sipp-server'] ?? '?'}${manifest?.sourceRevision ? ` (${manifest.sourceRevision.slice(0, 7)}${manifest.sourceDirty ? ', dirty tree' : ''})` : ''} · ${readiness.checks.find(check => check.name === 'Platform')?.detail ?? 'platform unknown'} · ready`,
       ...blocked.map(check => `  ${check.name}: ${check.detail}`));
     const trace = traceProblem();
     if (trace) lines.push(trace);

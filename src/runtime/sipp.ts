@@ -4,9 +4,9 @@ import { sippStoreDir } from './paths.js';
 
 export type SippNative = typeof import('@sipphq/sipp-server');
 
-/** Load the vendored CUDA binding; the backend is pinned rather than probed. */
-export async function loadSipp(): Promise<SippNative> {
-  process.env.SIPP_NODE_BACKEND = 'cuda';
+/** Load the vendored binding for the artifact's backend. */
+export async function loadSipp(backend: 'cuda' | 'metal' = process.platform === 'darwin' ? 'metal' : 'cuda'): Promise<SippNative> {
+  process.env.SIPP_NODE_BACKEND = backend;
   delete process.env.NAPI_RS_NATIVE_LIBRARY_PATH;
   const module = await import('@sipphq/sipp-server');
   return ('default' in module ? module.default : module) as SippNative;
@@ -72,7 +72,7 @@ export interface WarpLoadSettings {
   kvCacheBytes?: number | 'auto';
   /** Absent, Sipp budgets 1 GiB of host memory. */
   hostMemoryBytes?: number;
-  /** CUDA device ordinal; absent means 0. */
+  /** Device ordinal; absent means 0. */
   gpu?: number;
   /** Values for the UMA's declared tuning domains; a name left out takes the UMA default. */
   tuning?: Record<string, number>;

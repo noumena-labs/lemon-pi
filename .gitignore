@@ -9,3 +9,4 @@ warp.local.json
 
 *.uma
 vendor/.sipp-staging-*/
+.DS_Store

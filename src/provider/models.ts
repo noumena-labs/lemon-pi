@@ -28,7 +28,7 @@ function tuningShape(value: unknown): Record<string, number> {
 }
 
 /** `vramFraction` is set when setup fitted the window to the GPU, absent when the window was stated. */
-export interface WarpConfiguration { artifactPath: string; backend: 'cuda'; model: WarpModel; metadata: UmaMetadata; vramFraction?: number; load?: WarpLoadSettings }
+export interface WarpConfiguration { artifactPath: string; backend: 'cuda' | 'metal'; model: WarpModel; metadata: UmaMetadata; vramFraction?: number; load?: WarpLoadSettings }
 
 /**
  * What a loaded endpoint depends on. Configurations with equal keys share one resident model, so a new ID or
@@ -103,11 +103,12 @@ export async function parseConfiguration(value: unknown, filename: string): Prom
   if (!value || typeof value !== 'object') throw new Error('Warp configuration must be a JSON object');
   const config = value as Record<string, unknown>;
   assertLocalArtifactPath(config.artifactPath);
-  if (config.backend !== undefined && config.backend !== 'cuda') throw new Error('The initial Warp target requires backend: cuda');
+  if (config.backend !== undefined && config.backend !== 'cuda' && config.backend !== 'metal') throw new Error('Warp requires backend: cuda or metal');
   const artifactPath = path.resolve(path.dirname(filename), config.artifactPath);
   const metadata = await readUmaMetadata(artifactPath);
   validateTuning(config.tuning, metadata);
-  if (metadata.backend !== 'cuda') throw new Error(`Unsupported UMA backend: ${metadata.backend}; this build requires cuda`);
+  if (metadata.backend !== 'cuda' && metadata.backend !== 'metal') throw new Error(`Unsupported UMA backend: ${metadata.backend}; this build requires cuda or metal`);
+  if (config.backend !== undefined && config.backend !== metadata.backend) throw new Error(`Configured backend ${config.backend} does not match UMA target ${metadata.backend}`);
   // A Warp session is allocated in full for its window, so the window is fitted to the GPU by setup, never assumed here.
   if (config.contextWindow === undefined) throw new Error('contextWindow is not set; fit it with /warp config vram 0.75, or state it with /warp config context <tokens>');
   if (config.vramFraction !== undefined && (typeof config.vramFraction !== 'number' || !(config.vramFraction > 0 && config.vramFraction <= 1))) throw new Error('vramFraction must be a number above 0 and at most 1');
@@ -119,6 +120,6 @@ export async function parseConfiguration(value: unknown, filename: string): Prom
   toPiModel(model);
   if (contextWindow > metadata.maximumContext) throw new Error('contextWindow exceeds UMA maximum context');
   const load = loadSettings(config);
-  return { artifactPath, backend: 'cuda', model, metadata, ...(config.vramFraction === undefined ? {} : { vramFraction: config.vramFraction as number }),
+  return { artifactPath, backend: metadata.backend, model, metadata, ...(config.vramFraction === undefined ? {} : { vramFraction: config.vramFraction as number }),
     ...(Object.keys(load).length ? { load } : {}) };
 }

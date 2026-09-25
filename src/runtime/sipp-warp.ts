@@ -5,7 +5,7 @@ import { inspectNativeReadiness } from './readiness.js';
 import { assertWarpSupports, createClient, loadSipp, warpRuntimeConfig, type SippNative } from './sipp.js';
 import { diagnosticTrace } from '../telemetry/trace.js';
 export type SippModule = Pick<SippNative, 'SippClient' | 'Endpoint' | 'getActiveBackend'> & Parameters<typeof assertWarpSupports>[0];
-const loadNative: () => Promise<SippModule> = loadSipp;
+const loadNative: (backend: WarpConfiguration['backend']) => Promise<SippModule> = loadSipp;
 function explainLoadError(error: unknown): unknown {
   if (!(error instanceof Error) || !/artifact_build_id [a-f0-9]{64} does not match the sealed content identity [a-f0-9]{64}/i.test(error.message)) return error;
   return new Error(`${error.message}\nThe UMA's manifest and sealed contents disagree. Rebake the UMA with a Forge CLI built from the same Sipp source as this runtime, then retry. Changing warp.json or refitting context cannot repair the UMA.`, { cause: error });
@@ -24,7 +24,7 @@ function toSippMessages(request: WarpRequest): ChatMessage[] {
   return messages;
 }
 export class SippWarpRuntime implements WarpRuntime {
-  readonly identity = { engine: 'Warp', backend: 'cuda' };
+  readonly identity: { engine: string; backend: string };
   private client?: SippClient;
   private endpoint?: EndpointRef;
   private run?: SippTextRun;
@@ -33,7 +33,9 @@ export class SippWarpRuntime implements WarpRuntime {
   private readonly endpointId = 'pi-warp';
   /** Wall time of the completed artifact registration and endpoint load. */
   loadMs?: number;
-  constructor(private configuration?: WarpConfiguration, private readonly load = loadNative) {}
+  constructor(private configuration?: WarpConfiguration, private readonly load = loadNative) {
+    this.identity = { engine: 'Warp', backend: configuration?.backend ?? 'cuda' };
+  }
   rebind(model: WarpModel): void {
     if (!this.configuration || model.contextWindow !== this.configuration.model.contextWindow) throw new Error('A rebound Warp model must keep its loaded window');
     this.configuration = { ...this.configuration, model };
@@ -76,8 +78,8 @@ export class SippWarpRuntime implements WarpRuntime {
       if (!readiness.ready) throw new Error(readiness.checks.filter(check => !check.ok).map(check => check.detail).join('\n'));
     }
     this.guard(signal);
-    const native = await this.load(); this.guard(signal);
-    if (native.getActiveBackend() !== 'cuda') throw new Error('Sipp backend mismatch: CUDA required');
+    const native = await this.load(configuration.backend); this.guard(signal);
+    if (native.getActiveBackend() !== configuration.backend) throw new Error(`Sipp backend mismatch: ${configuration.backend} required`);
     assertWarpSupports(native, configuration.load);
     const client = createClient(native);
     this.client = client;
