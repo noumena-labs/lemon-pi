@@ -1,68 +1,49 @@
-# Sipp handoff: UMA deployment tuning for the Node endpoint
+# Sipp handoff: UMA deployment tuning
 
-Pi-warp can read and validate the numeric tuning domains sealed into a UMA's
-digest-checked `execution_space` section. The currently vendored Sipp Node
-endpoint has no tuning field, so pi-warp rejects `config <id> set/reset <UMA option>` and
-catalog entries with nonempty `tuning` rather than loading artifact defaults
-while claiming an override is active.
+## Delivered (Sipp-Internal working tree on 500d996, vendored here)
 
-Please add `runtime.warp.tuning?: Record<string, u64>` to the Node endpoint
-contract, carry it through Sipp's native configuration and Warp `LoadSpec`, and
-call `EngineConfig::tuning` before both model loading and context fitting.
-Omitted keys must use the UMA defaults. Unknown keys, values outside the
-artifact's declared domain, conflicting declarations, and values unsupported
-by the selected backend must return explicit errors. A tuning property must
-never be accepted and ignored.
+- `runtime.warp.tuning?: Record<string, number>` reaches Warp's `EngineConfig::tuning` through the
+  Rust config, the binding DTO (whole numbers from 0 to 2^53 - 1, refused otherwise), napi and the
+  Python binding. The engine fits the window with it and refuses an undeclared name
+  (`FORGE-R0160`) or a value outside the declared domain (`FORGE-R0131`) at load.
+- `warpFeatures()` on the Node module reports `deployment-tuning` and `device-budget`; builds
+  without the Warp engine report none. Pi-warp refuses saved tuning on a build that lacks
+  `deployment-tuning` instead of loading defaults.
+- `warpDeviceBudget(runtime?)` reports the device budget a load with that runtime config gets now
+  (Warp's reserve, capped at free memory less the residency margin). Pi-warp fits windows inside it,
+  so a fitted window is one a load serves.
 
-`prepareChat` must report the context window produced with the selected
-tuning. The same tuning map must be used for an initial VRAM fit, a later
-load, and a refit. Please expose an explicit, queryable runtime feature or
-version signal, for example a `warpDeploymentTuning` capability on the Node
-module, so pi-warp can reject older vendored builds before attempting an
-override. Feature detection by merely passing an extra JavaScript property
-is unsafe because the current bridge may ignore it.
+Covered by `sipp-binding-dto` and `engine::warp::device` unit tests, the GPU-gated
+`sipp-warp` `generates` and `sipp-rs` `uma_through_the_client` cases, and `lib/node/tests/uma.test.mjs`.
 
-Acceptance on the Sipp side should cover omission/defaults, fixed and ranged
-domains, unknown/out-of-range values, fitting versus explicit-context loads,
-and model disposal before another tuned load. Once a build with this contract
-is available, pi-warp can replace its current unsupported-runtime gate,
-pass each catalog entry's `tuning` to fit/load, validate explicit windows by
-native load before saving, and run the opt-in CUDA comparison for Qwen3.8
-`kv_format=0` and `kv_format=1`.
+## Still requested
 
-## Developer-facing option metadata needed from UMA/Sipp
+**Option metadata in the UMA.** The digest-checked
+`execution_space.sections.interfaces.implementations[].tuning` record carries each option's name and
+integer `minimum`, `maximum` and `default`, nothing else. Pi-warp explains `window` itself (the engine
+reads it as the decode positions per submission) and has source-verified Qwen3.8 explanations
+(`kv_format` 0 = f16, 1 = q8_0), but cannot explain other packages' options. Please add optional
+sealed keys per option: a label and description, unit and kind (count, bytes, enumerated), value
+labels for enums, whether it is lossy (can change output), when it applies (load or turn), and
+constraints between options (Qwen3.8's `window` and `mtp_rows`). `realize.rs` reads keys with
+`spec.get`, so this can be additive.
 
-The current digest-checked `execution_space.sections.interfaces.implementations[].tuning`
-record exposes each option's name, integer `minimum`, `maximum`, and `default`.
-It does **not** expose a description, unit, or labels for individual values.
-For example, the available Qwen3 UMA records `window` as only a numeric domain.
-The Qwen3.8 Forge source explains that `kv_format=0` is f16 K/V and `1` is
-ggml `q8_0` K/V, but those comments are not sealed into the UMA. Pi-warp has a
-source-verified Qwen3.8 explanation for now; it cannot safely explain arbitrary
-packages from numeric domains alone.
+**Effective values.** The engine clamps a value above a probe's `probe_max` silently. Reporting the
+values actually in effect after load (and the selected implementation) through the Node runtime
+would let `/warp config` show what Warp runs rather than what was saved.
 
-Please define a versioned, digest-checked UMA metadata contract for each tuning
-option with:
+**Per-turn overrides (optional).** `TurnSpec::tunables` exists in the engine but Sipp does not expose
+it. `/warp config tune` therefore reloads the model once per candidate, which costs minutes on a
+large model. Per-turn overrides would help only for options that do not change what a session
+allocates; the engine leaves sizing those to the caller, so they need the metadata above first.
 
-- A short display label and plain-language description of what changes.
-- Unit and kind: count, bytes, fraction, or enumerated integer. For enums,
-  provide every valid value's label and meaning (for example, `0: f16 K/V`,
-  `1: ggml q8_0 K/V`), rather than only the numeric interval.
-- The package default, allowed domain or explicit value set, and whether an
-  option is fixed/read-only for this build.
-- Operational effects and tradeoffs: GPU memory/context capacity, speed, and
-  any possible output-quality difference. Where effects depend on hardware,
-  say so rather than promising a fixed gain.
-- When the option takes effect (model load versus request), backend support,
-  and any dependencies between options. Qwen3.8's `window`/`mtp_rows` relationship
-  is an example that should be expressible as a constraint.
-- A stable association between these descriptions and the implementation whose
-  domain Sipp actually selected. If implementations disagree, surface the
-  selected effective domain or an explicit conflict rather than merging them.
+## Found while verifying (pre-existing at 500d996, unrelated to tuning)
 
-Please also expose through the Node runtime the **effective** selected values
-and chosen implementation after load/fit, plus a feature signal for this
-descriptive metadata. That lets `/warp config` distinguish a saved override from
-the value Sipp is executing, and identify unsupported options before offering
-an edit. The UMA should be the portable source of option meaning; Sipp should
-report which of those options the current backend can apply.
+With `lfm2-q4km-cuda.uma` on an RTX 3090, `cargo test -p sipp-warp --test generates -- --ignored`:
+
+- `a_turn_that_ends_inside_a_window_is_continued`, `a_short_turn_continues_a_long_one`,
+  `a_conversation_survives_a_side_request_in_the_pool` and `a_fork_keeps_the_branch_it_left` fail
+  with "the second turn started over" (no cache hit) on HEAD as well. These use raw text input;
+  chat continuation through Pi does reuse the prefix (a follow-up turn reads ~2,000 cached tokens).
+- `an_unstated_window_is_fitted_to_the_device_budget` ran for over ten minutes in the debug build
+  before the watchdog stopped it.

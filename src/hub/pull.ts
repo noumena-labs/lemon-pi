@@ -1,0 +1,75 @@
+import { stat } from 'node:fs/promises';
+import type { UmaMetadata } from '../runtime/uma.js';
+import type { GpuInfo } from '../runtime/sipp.js';
+import { deviceMarginBytes } from '../runtime/sipp.js';
+import { listUmaFiles, parseRepoSpec, resolveRevision, resolveUrl, searchModels, defaultOrg, type UmaFile } from './hf-api.js';
+import { readRemoteUmaMetadata } from './remote-uma.js';
+import { downloadFile, type DownloadProgress } from './download.js';
+import { modelPath, readSidecar } from './models-dir.js';
+
+const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
+
+export interface PullCandidate { repo: string; revision: string; file: UmaFile; url: string; target: string }
+export interface FitVerdict { level: 'ok' | 'warn' | 'refuse'; message: string }
+
+/** Resolves `org/repo[/file.uma]` at a revision to its pinned commit and the `.uma` files there. */
+export async function resolvePull(spec: string, options: { revision?: string; modelsDir: string; signal?: AbortSignal }) {
+  const { repo, file } = parseRepoSpec(spec);
+  const revision = await resolveRevision(repo, options.revision, options.signal);
+  const files = await listUmaFiles(repo, revision, options.signal);
+  if (!files.length) throw new Error(`${repo} has no .uma files at ${options.revision ?? 'main'}`);
+  const chosen = file === undefined ? files.length === 1 ? files[0] : undefined : files.find(entry => entry.path === file);
+  if (file !== undefined && !chosen) throw new Error(`${repo} has no ${file}; it has ${files.map(entry => entry.path).join(', ')}`);
+  const candidate = (entry: UmaFile): PullCandidate => ({ repo, revision, file: entry, url: resolveUrl(repo, revision, entry.path), target: modelPath(options.modelsDir, repo, entry.path) });
+  return { repo, revision, files, candidate, chosen: chosen && candidate(chosen) };
+}
+
+/** Whether an artifact's weights can load on this GPU, judged from sealed metadata before any download. */
+export function fitVerdict(metadata: UmaMetadata, gpu: GpuInfo | undefined): FitVerdict {
+  if (metadata.backend !== 'cuda') return { level: 'refuse', message: `The artifact targets ${metadata.backend}; this build runs CUDA only.` };
+  if (!gpu) return { level: 'warn', message: `Weights ${gib(metadata.weightBytes)}; the GPU was not checked.` };
+  // Warp keeps a reserve free beside a session: what the free memory is above the budget a load gets now.
+  const reserve = Math.max(deviceMarginBytes, gpu.freeBytes - gpu.budgetBytes);
+  if (metadata.weightBytes >= gpu.totalBytes - reserve) return { level: 'refuse', message: `Weights ${gib(metadata.weightBytes)} do not fit ${gpu.description} (${gib(gpu.totalBytes)}, of which Warp keeps ${gib(reserve)} free).` };
+  if (metadata.weightBytes >= gpu.budgetBytes) return { level: 'warn', message: `Weights ${gib(metadata.weightBytes)}; Warp can use only ${gib(gpu.budgetBytes)} of ${gpu.description} now. Unload other models or close GPU applications before fitting.` };
+  return { level: 'ok', message: `Weights ${gib(metadata.weightBytes)} of ${gib(gpu.totalBytes)} on ${gpu.description}; the rest is fitted to a context window (the UMA allows up to ${metadata.maximumContext} tokens).` };
+}
+
+export function describeCandidate(candidate: PullCandidate, metadata: UmaMetadata, verdict: FitVerdict): string {
+  return [`${candidate.repo}/${candidate.file.path} @ ${candidate.revision.slice(0, 12)}`,
+    `  ${metadata.family}; revision ${metadata.modelRevision}; build ${metadata.artifactIdentity.slice(0, 16)}`,
+    `  tools: ${metadata.tools}; thinking: ${metadata.thinking}${metadata.thinkingSwitchable ? ' (switchable)' : ''}; max context ${metadata.maximumContext}`,
+    ...(Object.keys(metadata.tuningDomains).length ? [`  tunables: ${Object.keys(metadata.tuningDomains).sort().join(', ')}`] : []),
+    `  file ${gib(candidate.file.size)} -> ${candidate.target}`,
+    `  ${verdict.level === 'ok' ? 'Fits' : verdict.level === 'warn' ? 'Check' : 'Refused'}: ${verdict.message}`].join('\n');
+}
+
+/** Reads the candidate's sealed metadata with range requests: a few megabytes, never the weights. */
+export function previewCandidate(candidate: PullCandidate, signal?: AbortSignal): Promise<UmaMetadata> {
+  return readRemoteUmaMetadata(candidate.url, candidate.file.size, signal);
+}
+
+/** Downloads the candidate unless an identical copy is already in place. */
+export async function pullCandidate(candidate: PullCandidate, options: { signal?: AbortSignal; onProgress?(progress: DownloadProgress): void } = {}): Promise<{ path: string; reused: boolean }> {
+  const existing = await stat(candidate.target).catch(() => undefined);
+  const source = await readSidecar(candidate.target).catch(() => undefined);
+  if (existing?.size === candidate.file.size && source?.sha256 && (!candidate.file.sha256 || source.sha256 === candidate.file.sha256)) return { path: candidate.target, reused: true };
+  const path = await downloadFile({ url: candidate.url, target: candidate.target, size: candidate.file.size, ...(candidate.file.sha256 ? { sha256: candidate.file.sha256 } : {}),
+    source: { repo: candidate.repo, revision: candidate.revision, file: candidate.file.path }, ...options });
+  return { path, reused: false };
+}
+
+export function formatProgress(progress: DownloadProgress, label: string): string {
+  const percent = progress.total ? Math.floor(progress.received * 100 / progress.total) : 0;
+  const remaining = progress.bytesPerSecond > 0 ? Math.round((progress.total - progress.received) / progress.bytesPerSecond) : undefined;
+  const eta = remaining === undefined ? '' : ` · ${remaining >= 60 ? `${Math.floor(remaining / 60)}m${String(remaining % 60).padStart(2, '0')}s` : `${remaining}s`} left`;
+  return `${label}: ${progress.phase === 'verifying' ? 'verifying partial ' : ''}${(progress.received / 2 ** 30).toFixed(2)}/${(progress.total / 2 ** 30).toFixed(2)} GiB ${percent}% · ${(progress.bytesPerSecond / 2 ** 20).toFixed(0)} MiB/s${eta}`;
+}
+
+/** The `/warp hub` listing: public repositories in the default organization that hold `.uma` files. */
+export async function hubText(options: { query?: string; signal?: AbortSignal }): Promise<string> {
+  const repos = await searchModels({ ...(options.query ? { search: options.query } : {}), ...(options.signal ? { signal: options.signal } : {}) });
+  if (!repos.length) return `No public .uma repositories in ${defaultOrg}${options.query ? ` matching "${options.query}"` : ''}.`;
+  return [`.uma repositories in ${defaultOrg}${options.query ? ` matching "${options.query}"` : ''}:`, ...repos.map(repo => `  ${repo.id}: ${repo.files.join(', ')}`),
+    'Download one with /warp hub <org/repo>[/<file.uma>]; then set it up and use it with /warp models.'].join('\n');
+}

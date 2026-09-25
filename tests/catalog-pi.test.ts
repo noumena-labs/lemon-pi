@@ -3,8 +3,8 @@ import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { it, expect } from 'vitest';
 import { SessionManager } from '@earendil-works/pi-coding-agent';
-import { PiRpc } from '../scripts/pi-rpc.mjs';
-import { launchArguments, piEnvironment } from '../scripts/environment.mjs';
+import { PiRpc } from '../scripts/lib/pi-rpc.mjs';
+import { launchArguments, piEnvironment } from '../scripts/lib/env.mjs';
 import { writeUmaFixture } from './uma-fixture.js';
 import { assistant } from './fixtures.js';
 

@@ -179,3 +179,20 @@ it('preserves nested schemas and multiple calls, and explicitly marks failed too
   expect(onEvent.mock.calls.map(call => call[0])).toEqual(calls.map(call => ({ type: 'tool-call', ...call })));
   await h.runtime.dispose();
 });
+it('registers through the shared model store, warms once, and rebinds without reloading', async () => {
+  const h = harness();
+  const constructed: unknown[] = [];
+  const Base = h.native.SippClient as unknown as new () => object;
+  (h.native as { SippClient: unknown }).SippClient = class extends Base { constructor(options?: unknown) { super(); constructed.push(options); } };
+  const signal = new AbortController().signal;
+  await h.runtime.warm(signal);
+  await h.runtime.warm(signal);
+  expect(h.add).toHaveBeenCalledTimes(1);
+  expect(constructed).toEqual([{ storageRoot: expect.stringContaining('pi-warp-test-sipp') }]);
+  expect(h.runtime.loadMs).toBeGreaterThanOrEqual(0);
+  h.runtime.rebind({ ...configuration.model, id: 'renamed', maxTokens: 1024 });
+  await h.runtime.generate({ ...request, model: 'renamed', maxTokens: 1024 }, { signal, onEvent: vi.fn() });
+  expect(h.add).toHaveBeenCalledTimes(1);
+  expect(() => h.runtime.rebind({ ...configuration.model, contextWindow: 4096 })).toThrow('keep its loaded window');
+  await h.runtime.dispose();
+});

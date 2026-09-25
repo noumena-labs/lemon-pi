@@ -1,0 +1,172 @@
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { readCatalog } from '../src/provider/catalog.js';
+import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
+import { WarpCatalogService, executeWarpCommand } from '../src/provider/commands.js';
+import { registerWarpCatalog } from '../src/provider/management.js';
+import { FakeRuntime } from './fake-runtime.js';
+import { parseRepoSpec, searchModels } from '../src/hub/hf-api.js';
+import { readRemoteUmaMetadata } from '../src/hub/remote-uma.js';
+import { downloadFile } from '../src/hub/download.js';
+import { partialPath } from '../src/hub/models-dir.js';
+import { readUmaMetadata } from '../src/runtime/uma.js';
+import { umaFixture } from './uma-fixture.js';
+import { fixtureRevision, startHubFixture, type HubFixture } from './hf-server.js';
+
+let hub: HubFixture, dir: string;
+const small = umaFixture({ family: 'tiny-model', tools: true, weightBytes: 64 * 1024 });
+const large = umaFixture({ family: 'large-model', weightBytes: 8 * 2 ** 20 });
+const other = umaFixture({ family: 'tiny-model', build: 'q8-build', weightBytes: 32 * 1024 });
+const gpu = { ordinal: 0, description: 'Fixture GPU', totalBytes: 24 * 2 ** 30, freeBytes: 23 * 2 ** 30, budgetBytes: 19 * 2 ** 30 };
+
+beforeEach(async () => {
+  dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-hub-'));
+  hub = await startHubFixture({
+    'noumenalabs/tiny-uma': { 'tiny-cuda.uma': small },
+    'noumenalabs/large-uma': { 'large-cuda.uma': large },
+    'noumenalabs/variants-uma': { 'f16/tiny-f16-cuda.uma': small, 'q8/tiny-q8-cuda.uma': other },
+    'noumenalabs/gguf-only': {},
+  });
+  vi.stubEnv('HF_ENDPOINT', hub.url);
+  vi.stubEnv('SIPP_MODELS_DIR', path.join(dir, 'models'));
+});
+afterEach(async () => { vi.unstubAllEnvs(); await hub.close(); await rm(dir, { recursive: true, force: true }); });
+
+async function service(fit = vi.fn(async () => ({ gpu: 'Fixture GPU', totalBytes: 1, weightBytes: 1, deviceBytes: 1, contextWindow: 4096 }))) {
+  const filename = path.join(dir, 'agent/extensions/warp.json');
+  return { fit, filename, service: new WarpCatalogService(filename, await readCatalog(filename), { fit }) };
+}
+
+it('parses repository specs and lists only repositories with .uma files', async () => {
+  expect(parseRepoSpec('noumenalabs/tiny-uma')).toEqual({ repo: 'noumenalabs/tiny-uma' });
+  expect(parseRepoSpec('hf://noumenalabs/variants-uma/q8/tiny-q8-cuda.uma')).toEqual({ repo: 'noumenalabs/variants-uma', file: 'q8/tiny-q8-cuda.uma' });
+  expect(() => parseRepoSpec('noumenalabs')).toThrow('Expected');
+  expect(() => parseRepoSpec('noumenalabs/tiny-uma/../escape.uma')).toThrow('Not a repository');
+  expect((await searchModels()).map(repo => repo.id).sort()).toEqual(['noumenalabs/large-uma', 'noumenalabs/tiny-uma', 'noumenalabs/variants-uma']);
+  const { service: catalog } = await service();
+  expect(await executeWarpCommand(['hub', 'tiny'], catalog, { cwd: dir })).toContain('noumenalabs/tiny-uma: tiny-cuda.uma');
+  expect(await executeWarpCommand(['hub'], catalog, { cwd: dir })).toContain('Download one with /warp hub <org/repo>');
+});
+
+it('previews sealed metadata with range requests, reading a small fraction of the artifact', async () => {
+  const url = `${hub.url}/noumenalabs/large-uma/resolve/${fixtureRevision}/large-cuda.uma`;
+  const local = path.join(dir, 'large.uma');
+  await writeFile(local, large);
+  expect(await readRemoteUmaMetadata(url, large.length)).toEqual(await readUmaMetadata(local));
+  expect(hub.served()).toBeLessThan(64 * 1024);
+  hub.faults.ignoreRange = true;
+  await expect(readRemoteUmaMetadata(url, large.length)).rejects.toThrow('must support byte ranges');
+});
+
+it('downloads, resumes a dropped transfer, restarts when ranges are ignored, and rejects corrupt bytes', async () => {
+  const url = `${hub.url}/noumenalabs/large-uma/resolve/${fixtureRevision}/large-cuda.uma`;
+  const target = path.join(dir, 'models/large.uma');
+  const { createHash } = await import('node:crypto');
+  const sha256 = createHash('sha256').update(large).digest('hex');
+  const options = { url, target, size: large.length, sha256, source: { repo: 'noumenalabs/large-uma', revision: fixtureRevision, file: 'large-cuda.uma' } };
+  hub.faults.dropAfter = 2 ** 20;
+  await expect(downloadFile(options)).rejects.toThrow();
+  const kept = (await stat(partialPath(target))).size;
+  expect(kept).toBeGreaterThan(0); expect(kept).toBeLessThanOrEqual(2 ** 20);
+  delete hub.faults.dropAfter;
+  const phases = new Set<string>();
+  await downloadFile({ ...options, onProgress: progress => { phases.add(progress.phase); } });
+  expect(phases).toEqual(new Set(['verifying', 'downloading']));
+  expect(Buffer.compare(await readFile(target), large)).toBe(0);
+  expect(JSON.parse(await readFile(`${target}.json`, 'utf8'))).toMatchObject({ repo: 'noumenalabs/large-uma', sha256, size: large.length });
+  // A server that ignores Range on resume sends everything again; the partial is replaced, not appended.
+  const second = path.join(dir, 'models/second.uma');
+  await writeFile(partialPath(second), large.subarray(0, 1000));
+  hub.faults.ignoreRange = true;
+  await downloadFile({ ...options, target: second });
+  expect(Buffer.compare(await readFile(second), large)).toBe(0);
+  delete hub.faults.ignoreRange;
+  hub.faults.corrupt = true;
+  const third = path.join(dir, 'models/third.uma');
+  await expect(downloadFile({ ...options, target: third })).rejects.toThrow('does not match its published sha256');
+  await expect(stat(partialPath(third))).rejects.toThrow();
+});
+
+it('keeps a cancelled partial and refuses a concurrent transfer of the same file', async () => {
+  const url = `${hub.url}/noumenalabs/large-uma/resolve/${fixtureRevision}/large-cuda.uma`;
+  const target = path.join(dir, 'models/large.uma');
+  const controller = new AbortController();
+  const options = { url, target, size: large.length, source: { repo: 'noumenalabs/large-uma', revision: fixtureRevision, file: 'large-cuda.uma' } };
+  hub.faults.throttleMs = 5;
+  let holding!: () => void;
+  const locked = new Promise<void>(resolve => { holding = resolve; });
+  const first = downloadFile({ ...options, signal: controller.signal, onProgress: progress => { holding(); if (progress.received > 2 ** 20) controller.abort(); } });
+  // Progress means the first transfer holds the lock.
+  await locked;
+  await expect(downloadFile(options)).rejects.toThrow('already being downloaded');
+  await expect(first).rejects.toThrow();
+  expect((await stat(partialPath(target))).size).toBeGreaterThan(0);
+  delete hub.faults.throttleMs;
+  await downloadFile(options);
+  expect(Buffer.compare(await readFile(target), large)).toBe(0);
+});
+
+it('downloads into the shared models folder without setting the model up, then offers it in /warp models', async () => {
+  const { service: catalog, fit } = await service();
+  const confirm = vi.fn(async (_message: string) => true);
+  const result = await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir, hub: { confirm, gpu: async () => gpu } });
+  const target = path.join(dir, 'models/noumenalabs/tiny-uma/tiny-cuda.uma');
+  expect(result).toBe(`Downloaded and verified tiny-cuda.uma (0.00 GiB) to ${path.dirname(target)}. Set it up and use it with /warp models.`);
+  expect(confirm.mock.calls[0]![0]).toContain('Fits: Weights');
+  expect(fit).not.toHaveBeenCalled();
+  expect(catalog.catalog.document.models).toEqual([]);
+  expect(await executeWarpCommand(['models'], catalog, { cwd: dir })).toMatch(/1 {3}tiny-cuda\.uma\s+0\.00 GiB · from noumenalabs\/tiny-uma/);
+  const select = vi.fn(async () => {});
+  await executeWarpCommand(['models', 'tiny-cuda'], catalog, { cwd: dir, select });
+  expect(fit).toHaveBeenCalledWith(target, 0.75, {});
+  expect(await catalog.details('tiny-model')).toContain(`From: noumenalabs/tiny-uma/tiny-cuda.uma @ ${fixtureRevision.slice(0, 12)} (sha256 verified)`);
+  const served = hub.served();
+  expect(await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir })).toContain('Already downloaded tiny-cuda.uma');
+  expect(hub.served() - served).toBeLessThan(small.length);
+});
+
+it('asks for a variant, honors a declined confirmation, and refuses weights the GPU cannot hold', async () => {
+  const { service: catalog } = await service();
+  await expect(executeWarpCommand(['hub', 'noumenalabs/variants-uma'], catalog, { cwd: dir })).rejects.toThrow('q8/tiny-q8-cuda.uma');
+  const choose = vi.fn(async (files: { path: string }[]) => files.find(file => file.path.startsWith('q8/')) as never);
+  expect(await executeWarpCommand(['hub', 'noumenalabs/variants-uma', '--revision', 'main'], catalog, { cwd: dir, hub: { choose } })).toContain('Downloaded and verified tiny-q8-cuda.uma');
+  expect(await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir, hub: { confirm: async () => false } })).toContain('nothing was downloaded');
+  const tinyGpu = { ...gpu, totalBytes: 4 * 2 ** 20, freeBytes: 4 * 2 ** 20, budgetBytes: 2 ** 20 };
+  await expect(executeWarpCommand(['hub', 'noumenalabs/large-uma'], catalog, { cwd: dir, hub: { gpu: async () => tinyGpu } })).rejects.toThrow('Refused');
+  await expect(executeWarpCommand(['hub', 'noumenalabs/tiny-uma', '--bogus'], catalog, { cwd: dir })).rejects.toThrow('Usage: /warp hub');
+  await expect(executeWarpCommand(['hub', 'cancel'], catalog, { cwd: dir })).rejects.toThrow('press Ctrl+C');
+  hub.faults.rateLimit = true;
+  await expect(executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir })).rejects.toThrow('rate limit');
+  await expect(executeWarpCommand(['hub'], catalog, { cwd: dir })).rejects.toThrow('rate limit');
+  hub.faults.rateLimit = false;
+  await expect(executeWarpCommand(['hub', 'noumenalabs/missing'], catalog, { cwd: dir })).rejects.toThrow();
+});
+
+it('downloads in the background inside Pi and cancels on request, keeping the partial', async () => {
+  const filename = path.join(dir, 'agent/extensions/warp.json');
+  let handler!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
+  const pi = { on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<void>) => { handlers.set(name, fn); }, registerProvider: vi.fn(), setModel: vi.fn(async () => true),
+    registerCommand: (_name: string, command: { handler: typeof handler }) => { handler = command.handler; } } as unknown as ExtensionAPI;
+  registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: () => new FakeRuntime() });
+  const notify = vi.fn(), setStatus = vi.fn();
+  const ctx = { cwd: dir, hasUI: false, mode: 'rpc', isIdle: () => true, ui: { notify, setStatus } } as unknown as ExtensionCommandContext;
+  const settled = (text: string) => vi.waitFor(() => expect(notify.mock.calls.map(call => String(call[0])).some(message => message.includes(text))).toBe(true), { timeout: 10_000 });
+  await handler('hub cancel', ctx);
+  expect(notify).toHaveBeenLastCalledWith('No Warp download is running.', 'info');
+  await handler('hub noumenalabs/tiny-uma', ctx);
+  expect(notify.mock.calls[1]![0]).toContain('Downloading noumenalabs/tiny-uma.');
+  await settled('Downloaded and verified tiny-cuda.uma');
+  expect((await readCatalog(filename)).document.models).toEqual([]);
+  hub.faults.throttleMs = 20;
+  await handler('hub noumenalabs/large-uma', ctx);
+  await vi.waitFor(() => expect(setStatus.mock.calls.some(call => call[0] === 'warp-download' && String(call[1]).includes('downloading noumenalabs/large-uma'))).toBe(true), { timeout: 10_000 });
+  await handler('hub noumenalabs/tiny-uma', ctx);
+  expect(notify).toHaveBeenLastCalledWith('Warp is already downloading noumenalabs/large-uma; /warp hub cancel stops it.', 'error');
+  await handler('hub cancel', ctx);
+  await settled('Download of noumenalabs/large-uma cancelled. The partial download is kept');
+  expect((await stat(partialPath(path.join(dir, 'models/noumenalabs/large-uma/large-cuda.uma')))).size).toBeGreaterThan(0);
+  await handlers.get('session_shutdown')!({ type: 'session_shutdown', reason: 'quit' }, ctx);
+});

@@ -37,7 +37,7 @@ it('derives identity from UMA, requires a window, and validates limits, metadata
     await writeUmaFixture(artifact);
     // A session is allocated in full for its window, so no window is ever assumed from the artifact maximum.
     await writeOne(config, { artifactPath: artifact, model: 'ignored' });
-    await expect(readConfiguration(config)).rejects.toThrow('npm run setup');
+    await expect(readConfiguration(config)).rejects.toThrow('contextWindow is not set');
     await writeOne(config, { artifactPath: artifact, model: 'ignored', contextWindow: 16384 });
     expect((await readConfiguration(config)).model).toMatchObject({ id: 'fixture-family', revision: 'registration-fixture', name: 'fixture-family', contextWindow: 16384, maxTokens: 4096 });
     const fitted = { artifactPath: artifact, vramFraction: 0.75, contextWindow: 32768, artifactIdentity: (await readConfiguration(config)).metadata.artifactIdentity };

@@ -1,16 +1,16 @@
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
-import { registerWarpExtension } from '../src/provider/extension.js';
+import { readCatalog } from '../src/provider/catalog.js';
+import { registerWarpCatalog } from '../src/provider/management.js';
 import { toPiModel } from '../src/provider/models.js';
 import { FakeRuntime } from './fake-runtime.js';
+import { writeUmaFixture } from './uma-fixture.js';
 
 it('stock Pi stops a growing read loop on summary failure and resumes after manual compaction', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'warp-compaction-'));
-  const model = { id: 'compaction-fixture', contextWindow: 19456, maxTokens: 4864,
-    capabilities: { tools: true, thinking: true, thinkingSwitchable: true } };
   const runtime = new FakeRuntime();
   const checkpoint = 'Verified source finding; continue reviewing pending work. '.repeat(80);
   let failSummary = true, normalCalls = 0, summaryCalls = 0, splitSeen = false;
@@ -29,11 +29,17 @@ it('stock Pi stops a growing read loop on summary failure and resumes after manu
     }
     return generate(request, options);
   };
+  const filename = path.join(directory, 'agent/extensions/warp.json');
+  await mkdir(path.dirname(filename), { recursive: true });
+  await writeUmaFixture(path.join(directory, 'model.uma'), { tools: true, thinking: true });
+  await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'compaction-fixture', artifactPath: '../../model.uma', contextWindow: 19456, maxTokens: 4864 }] }));
+  const catalog = await readCatalog(filename);
+  const model = catalog.configurations[0]!.model;
   const settings = SettingsManager.inMemory({ compaction: { enabled: true, reserveTokens: 8960, keepRecentTokens: 2000 }, retry: { enabled: false } });
   const loader = new DefaultResourceLoader({ cwd: directory, agentDir: directory, settingsManager: settings,
     noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
     extensionFactories: [pi => {
-      registerWarpExtension(pi, { model, runtime, readiness: { ready: true, checks: [] } });
+      registerWarpCatalog(pi, filename, catalog, undefined, { runtimeFactory: () => runtime });
       pi.on('session_before_compact', async event => { splitSeen ||= event.preparation.isSplitTurn; });
     }] });
   let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | undefined;

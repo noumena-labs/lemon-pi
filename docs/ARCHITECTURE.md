@@ -2,9 +2,9 @@
 
 ```text
 Stock Pi (TUI, agent loop, prompts, conversation, tools)
-  -> pi-warp provider (conversion, streaming, profiles, metrics)
-  -> WarpRuntime boundary
-  -> SippWarpRuntime (lazy UMA loading, text chat, cancellation, cleanup)
+  -> pi-warp provider (conversion, streaming, compaction policy, metrics)
+  -> WarpRuntimeCoordinator (one resident model; serializes generation, release and fitting)
+  -> SippWarpRuntime (lazy UMA loading, chat with tools and reasoning, cancellation, cleanup)
   -> repository-vendored Sipp Node / Windows CUDA binding
   -> Warp engine / local UMA
 ```
@@ -60,20 +60,29 @@ Test-only code is excluded from package contents.
 
 Configuration is `extensions/warp.json` under Pi's agent directory, the convention Pi's own
 extensions follow; Pi has no per-extension settings. The version-2 catalog holds separate
-artifact paths, context and output limits, and fitted build identities for each model.
-Legacy single-artifact files remain readable and migrate on the first explicit save.
+artifact paths and context and output limits for each model; it accepts version 2 only.
 The metadata reader validates the UMA header/schema, bounded table
 and metadata ranges, non-overlap, required fields and BLAKE3 section digests. It reads
-manifest, target and model_interface, never the weight arena. Pi's readable model ID comes
+manifest, target, model_interface and execution_space (for tuning domains), never the weight arena. Pi's readable model ID comes
 from the UMA family; a build suffix distinguishes collisions. Revision and build hashes
 remain internal identities. A coordinator serializes requests, endpoint release, and GPU
 fitting so one artifact is resident at a time. CUDA is required.
 
 A Warp session is allocated in full for its window, so no window is derived at startup.
 Setup takes the weight arena's length from the artifact's table plus vramFraction (0.75 by
-default) of what it leaves of the GPU's total memory, which Sipp reports in
-`backendObservabilityJson`, as `warp.device_memory_bytes`, registers the artifact with no
-`n_ctx`, and reads the window Warp chose from `prepareChat`. Warp sizes a session without
+default) of what it leaves of the GPU's total memory, capped at the budget Sipp gives a load now
+(`warpDeviceBudget`: free memory less the reserve Warp keeps beside a session, a sixth of an
+evictable WDDM card), as `warp.device_memory_bytes`, registers the artifact with no `n_ctx`, and
+reads the window Warp chose from `prepareChat`. Fitting and loading build their Sipp runtime
+options with one function, `warpRuntimeConfig` in `src/runtime/sipp.ts`, including the entry's
+UMA tuning (`warp.tuning`), which Warp fits the window with; tuning is part of the load key, and
+a build without `deployment-tuning` in `warpFeatures()` refuses it. A load states the window and
+leaves the device budget to Sipp: what the window leaves goes to longer prefill submissions.
+`config tune` measures decode windows in the same maintenance slot fitting uses, one load per
+candidate, and saves results per UMA build and GPU under `~/.sipp/tuning`.
+The prefix-state pool is off (`warp.kv_cache_bytes: 0`): at 124,928 positions on a 24 GiB card
+Sipp's automatic pool cut short-prompt decode from ~75 to 15-40 tok/s, and live continuation
+reuses the resident prefix without it. Warp sizes a session without
 allocating it, so only the weights are loaded to ask. At run time the saved window is stated
 as `n_ctx`, which Warp serves or refuses at load; it is never shrunk. A missing window or a different artifact build is a configuration
 error. Output defaults to min(16384, max(1, floor(context / 4))): a
@@ -85,25 +94,29 @@ Pi prompt verifies installed provenance, pins the CUDA loader, registers the UMA
 and supplies the same context to Sipp as Pi. Loading and device errors propagate
 as stream errors. No fallback runtime or model download is used.
 
+## Sipp API in use
+
+- `new SippClient()`, `client.models.add([umaPath])`, `Endpoint.local(model, { runtime })` and
+  `client.add(id, endpoint)`; `client.remove(id)` releases the endpoint.
+- `client.chat({ endpoint, messages, tools, reasoning, options: { maxTokens, temperature }, emitTokens: true })`.
+  `run.tokens` yields `text`/`thinking` batches; `run.response` carries final text, thinking,
+  `toolCalls`, `finishReason` (`stop`, `length`, `tool_use`), usage and `localStats`.
+- `run.cancel('caller_cancelled')` cancels. `getActiveBackend()` verifies CUDA after pinning
+  `SIPP_NODE_BACKEND=cuda`; inherited native-path overrides are cleared before loading.
+- Sipp routes `SourceFormat::Uma` to the Warp engine. Warp decodes greedily and refuses sampling
+  overrides, stop strings, grammars and media rather than ignoring them.
+
 ## Developer environment
 
-Small Node scripts bootstrap missing locked dependencies before TypeScript is
-needed. `.pi-warp/` stores the descriptor, dedicated Pi configuration, sessions,
-and persistent playground. Setup creates starter files exclusively when absent.
-Package registration uses Pi settings, and discovery is checked using an isolated
-copy of those settings. Dev inherits terminal I/O, uses normal online startup and
-resource discovery, selects Warp/model explicitly, and supports project selection/resume.
-Safe mode disables tools, discovery and startup networking, loads only the provider,
-and disables telemetry. Diagnostic probes remain offline independently of dev mode.
+Small Node scripts bootstrap missing locked dependencies before TypeScript is needed.
+`.pi-warp/` stores the dedicated Pi agent directory (settings, catalog, sessions) and development
+reports. Package registration uses Pi settings; doctor checks discovery using an isolated copy of
+them and sends no inference prompt. Dev inherits terminal I/O, uses normal online startup and
+resource discovery, and supports project selection and resume. Safe mode disables tools, discovery
+and startup networking, loads only the provider, and disables telemetry.
 
-The private demo package has separate settings/sessions and deterministic fixture
-inference. It executes stock Pi read/edit tools and is never selected automatically.
-Doctor's RPC probe does not send an inference prompt or mutate persistent state.
+## Metrics
 
-## Profiles and metrics
-
-Profile matching is pure and compatibility-only: every request executes generic
-Warp. Metrics retain only current/last request timing, identity, profile match and
-available counts, with no prompt/output telemetry. Unknown counts remain absent
-internally and use Pi-required numeric zero defaults at the boundary. Native chat
-readiness and future structured tool readiness are distinct.
+Metrics keep only the current and last request's timing, identity and counts, with no prompt or
+output content. Unknown counts stay absent internally and become Pi's required numeric zeros at the
+boundary.

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { it, expect, vi } from 'vitest';
@@ -8,95 +8,227 @@ import { registerWarpCatalog } from '../src/provider/management.js';
 import { writeUmaFixture } from './uma-fixture.js';
 import { FakeRuntime } from './fake-runtime.js';
 
-it('cancels edits without writes, rejects invalid settings, and reloads changed artifacts', async () => {
+type Handler = (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+type Completions = (prefix: string) => Promise<Array<{ value: string; label: string; description?: string }> | null>;
+
+/** Pi's dialogs, scripted: each select picks the row starting with the next queued label; an empty queue is Esc. */
+function scriptedUi() {
+  const picks: string[] = [], inputs: string[] = [], confirms: boolean[] = [];
+  const menus: Array<{ title: string; options: string[] }> = [];
+  const notify = vi.fn(), setStatus = vi.fn();
+  const ui = {
+    select: vi.fn(async (title: string, options: string[]) => {
+      menus.push({ title, options });
+      const wanted = picks.shift();
+      if (wanted === undefined) return undefined;
+      const found = options.find(option => option.startsWith(wanted));
+      if (!found) throw new Error(`No "${wanted}" in ${title}: ${options.join(' | ')}`);
+      return found;
+    }),
+    input: vi.fn(async () => inputs.shift()),
+    confirm: vi.fn(async () => confirms.length ? confirms.shift()! : true),
+    notify, setStatus,
+  };
+  const messages = () => notify.mock.calls.map(call => String(call[0]));
+  const footer = () => setStatus.mock.calls.filter(call => call[0] === 'warp').at(-1)?.[1];
+  return { ui, picks, inputs, confirms, menus, notify, messages, footer, last: () => String(notify.mock.lastCall?.[0]), level: () => notify.mock.lastCall?.[1] };
+}
+
+/** Registers Warp against scripted dialogs; `pi.setModel` switches the context's model the way Pi does. */
+async function registered(dir: string, filename: string, options: { fit?: ReturnType<typeof vi.fn> } = {}) {
+  let handler!: Handler, completions!: Completions;
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
+  const script = scriptedUi();
+  const ctx = { cwd: dir, hasUI: true, mode: 'tui', isIdle: () => true, getContextUsage: () => ({ tokens: 1200 }), ui: script.ui } as unknown as ExtensionCommandContext;
+  const setModel = vi.fn(async (model: { id: string }) => { Object.assign(ctx, { model: { provider: 'warp', id: model.id } }); return true; });
+  const pi = { on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<void>) => { handlers.set(name, fn); }, registerProvider: vi.fn(), setModel,
+    registerCommand: (_name: string, command: { handler: Handler; getArgumentCompletions: Completions }) => { handler = command.handler; completions = command.getArgumentCompletions; } } as unknown as ExtensionAPI;
+  // A fake endpoint that records a load time when it is warmed, as the Sipp runtime does.
+  const factory = () => { const runtime = new FakeRuntime() as FakeRuntime & { loadMs?: number }; runtime.warm = async () => { runtime.loadMs = 1500; }; return runtime; };
+  const integration = registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: factory, ...(options.fit ? { fit: options.fit as never } : {}) });
+  return { pi, setModel, handler, completions, handlers, integration, script, ctx, shutdown: () => handlers.get('session_shutdown')!({ type: 'session_shutdown', reason: 'quit' }, ctx) };
+}
+
+it('names the selected model everywhere and configures it without an ID', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-management-'));
-  const filename = path.join(dir, 'warp.json');
-  let integration: ReturnType<typeof registerWarpCatalog> | undefined;
+  const filename = path.join(dir, 'agent/extensions/warp.json');
+  vi.stubEnv('SIPP_MODELS_DIR', path.join(dir, 'models'));
+  let shutdown: (() => Promise<void>) | undefined;
   try {
+    await mkdir(path.dirname(filename), { recursive: true });
     await writeUmaFixture(path.join(dir, 'one.uma'), { tuning: { kv_format: { minimum: 0, maximum: 1, default: 0 } } });
-    const source = JSON.stringify({ version: 2, models: [{ artifactPath: 'one.uma', contextWindow: 8192 }] });
+    const source = JSON.stringify({ version: 2, models: [{ artifactPath: '../../one.uma', contextWindow: 8192 }] });
     await writeFile(filename, source);
-    let handler!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
-    let completions!: (prefix: string) => Array<{ value: string }>;
-    const pi = { on: vi.fn(), registerProvider: vi.fn(), setModel: vi.fn(async () => true), registerCommand: (_name: string, command: { handler: typeof handler; getArgumentCompletions: typeof completions }) => { handler = command.handler; completions = command.getArgumentCompletions; } } as unknown as ExtensionAPI;
+    const downloaded = path.join(dir, 'models/noumenalabs/tiny-uma/tiny.uma');
+    await mkdir(path.dirname(downloaded), { recursive: true });
+    await writeUmaFixture(downloaded, { family: 'tiny-model', build: 'tiny-build' });
     const fit = vi.fn(async () => ({ gpu: 'fixture GPU', totalBytes: 1000, weightBytes: 100, deviceBytes: 500, contextWindow: 2048 }));
-    integration = registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: () => new FakeRuntime(), fit });
-    const select = vi.fn(), input = vi.fn(), notify = vi.fn();
-    const ctx = { cwd: dir, hasUI: true, isIdle: () => true, ui: { select, input, notify, confirm: vi.fn(async () => true) } } as unknown as ExtensionCommandContext;
+    const warp = await registered(dir, filename, { fit });
+    shutdown = warp.shutdown;
+    const { handler, script, ctx } = warp;
+    // No Warp model selected: the menu says so, and config asks for a model first, then opens its page.
+    script.picks.push('config', '  fixture-family');
     await handler('', ctx);
-    expect(notify).toHaveBeenLastCalledWith(expect.stringContaining('/warp info'), 'info');
-    await handler('info', ctx);
-    expect(notify).toHaveBeenLastCalledWith(expect.stringContaining('Configuration:'), 'info');
-    integration.integration.state.last = { model: 'fixture-family', engine: 'Warp', backend: 'cuda',
-      profileMatched: false, mode: 'generic', startedAt: 0, status: 'stop', durationMs: 3500,
-      firstTokenMs: 110, wallTokensPerSecond: 72, nativeStats: { inputTokens: 73, outputTokens: 256,
-        cacheHits: 0, prefillTokens: 73, ttftMs: 90, decodeTokensPerSecond: 78, decodeWindows: 25 } };
-    await handler('info', ctx);
-    expect(notify.mock.lastCall?.[0]).toContain('First token: 110.0 ms');
-    expect(notify.mock.lastCall?.[0]).toContain('Native first token: 90.0 ms');
-    expect(notify.mock.lastCall?.[0]).toContain('Pi wall after first token: 72.0 tok/s');
-    expect(notify.mock.lastCall?.[0]).toContain('Native decode: 78.0 tok/s');
-    expect(notify.mock.lastCall?.[0]).toContain('Native tokens/window: 10.24');
-    expect(completions('con').map(item => item.value)).toContain('config');
-    select.mockResolvedValueOnce(undefined);
-    await handler('config', ctx); expect(await readFile(filename, 'utf8')).toBe(source);
-    select.mockResolvedValueOnce('1. fixture-family').mockResolvedValueOnce('UMA: kv_format');
+    expect(script.menus[0]!.title).toBe('Warp · no Warp model selected (Pi is using no model)');
+    expect(script.menus[0]!.options.map(option => option.split(/\s+/)[0])).toEqual(['models', 'hub', 'config', 'info', 'prefs', 'help']);
+    expect(script.messages()).toContain('Pi is using no model, not a Warp model — pick a Warp model to configure.');
+    expect(script.menus[1]!.title).toBe('Models · Pi is using no model');
+    expect(script.menus[1]!.options.map(option => option.trim().split(/\s+/)[0])).toEqual(['fixture-family', 'tiny.uma', 'Add', 'Remove']);
+    expect(warp.setModel).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'fixture-family' }));
+    expect(script.messages()).toContain('Using fixture-family.');
+    expect(script.menus[2]!.title).toBe('Settings · fixture-family (one.uma) · selected · not loaded');
+    expect(script.footer()).toBe('Warp · fixture-family · not loaded');
+    // The page explains a setting, refuses a bad value without writing, and saves a good one for the selected model.
+    script.picks.push('max-tokens', 'Enter a limit'); script.inputs.push('999999');
     await handler('config', ctx);
-    expect(notify).toHaveBeenLastCalledWith(expect.stringContaining('provides no description or value labels'), 'info');
-    expect(input).not.toHaveBeenCalled();
+    expect(script.menus.at(-1)!.title).toBe('fixture-family · max-tokens: 2,048 (auto)');
+    expect(script.messages().some(text => text.startsWith('max-tokens — longest single response, reasoning included'))).toBe(true);
+    expect(script.level()).toBe('error');
     expect(await readFile(filename, 'utf8')).toBe(source);
-    select.mockResolvedValueOnce('1. fixture-family').mockResolvedValueOnce('max-tokens');
-    input.mockResolvedValueOnce('999999');
-    await handler('config', ctx); expect(await readFile(filename, 'utf8')).toBe(source);
-    expect(notify).toHaveBeenLastCalledWith(expect.stringContaining('limits'), 'error');
-    select.mockResolvedValueOnce('1. fixture-family').mockResolvedValueOnce('max-tokens'); input.mockResolvedValueOnce('1234');
+    script.picks.push('max-tokens', 'Enter a limit'); script.inputs.push('1234');
     await handler('config', ctx);
-    expect((await readCatalog(filename)).configurations[0]?.model.maxTokens).toBe(1234);
-    expect(integration.runtime.modelFor('fixture-family')?.maxTokens).toBe(1234);
-    select.mockClear(); input.mockClear();
-    await handler('config fixture-family set max-tokens 1000', ctx);
-    expect(select).not.toHaveBeenCalled(); expect(input).not.toHaveBeenCalled();
-    expect((await readCatalog(filename)).configurations[0]?.model.maxTokens).toBe(1000);
-    await writeUmaFixture(path.join(dir, 'one.uma'), { build: 'rebuilt' });
-    // A recorded build identity is informational; a changed artifact remains selectable.
-    const catalog = JSON.parse(await readFile(filename, 'utf8')); catalog.models[0].artifactIdentity = 'old-build';
-    await writeFile(filename, JSON.stringify(catalog)); await handler('config reload', ctx);
-    expect(integration.runtime.modelFor('fixture-family')?.contextWindow).toBe(8192);
-    select.mockResolvedValueOnce('1. fixture-family').mockResolvedValueOnce('context');
-    input.mockResolvedValueOnce('4096');
+    expect(script.messages()).toContain('Saved fixture-family: max-tokens 1,234; context 8,192 tokens (stated).');
+    expect(script.menus.at(-1)!.title).toMatch(/^Settings · fixture-family/);
+    expect(warp.integration.runtime.modelFor('fixture-family')?.maxTokens).toBe(1234);
+    script.ui.select.mockClear();
+    await handler('config max-tokens 1000', ctx);
+    expect(script.ui.select).not.toHaveBeenCalled();
+    expect(script.last()).toBe('Saved fixture-family: max-tokens 1,000; context 8,192 tokens (stated).');
+    // A declared tunable is explained, offered within its UMA domain, and loaded with.
+    script.picks.push('kv_format', '1');
     await handler('config', ctx);
-    expect((await readCatalog(filename)).configurations[0]?.metadata.artifactIdentity).toBe('rebuilt');
-    expect(integration.runtime.modelFor('fixture-family')?.contextWindow).toBe(4096);
-    const second = path.join(dir, 'second.uma');
-    await writeUmaFixture(second, { build: 'second-build', revision: 'second-revision' });
-    input.mockResolvedValueOnce(second);
-    await handler('add', ctx);
-    expect(fit).toHaveBeenCalledWith(second, 0.75);
-    expect((await readCatalog(filename)).configurations.map(config => config.model.id)).toEqual(['fixture-family', 'fixture-family-second-b']);
-    select.mockResolvedValueOnce('2. fixture-family-second-b');
-    await handler('remove', ctx);
-    expect((await readCatalog(filename)).configurations.map(config => config.model.id)).toEqual(['fixture-family']);
-    expect(await readFile(second)).toBeDefined();
-  } finally { await integration?.integration.dispose(); await rm(dir, { recursive: true, force: true }); }
+    expect(script.messages().some(text => text.startsWith('kv_format — UMA tuning'))).toBe(true);
+    expect(script.menus.at(-2)!.options).toEqual(['0 — UMA default', '1']);
+    expect(script.messages()).toContain('Saved fixture-family: kv_format 1; UMA default 0; context 8,192 tokens (stated).');
+    expect(warp.integration.runtime.configurationFor('fixture-family')?.load).toEqual({ tuning: { kv_format: 1 } });
+    script.picks.push('kv_format', '0 — UMA default');
+    await handler('config', ctx);
+    expect(script.messages()).toContain('Reset fixture-family: kv_format 0 (UMA default); context 8,192 tokens (stated).');
+    expect(await readFile(filename, 'utf8')).not.toContain('tuning');
+    // The menu, info and footer name the model in use.
+    await handler('', ctx);
+    expect(script.menus.at(-1)!.title).toBe('Warp · using fixture-family (not loaded)');
+    expect(script.menus.at(-1)!.options.find(option => option.startsWith('config'))).toContain('Settings for fixture-family');
+    await handler('info', ctx);
+    expect(script.last()).toContain('Warp · using fixture-family · one.uma');
+    expect(script.last()).toContain('Context      1,200 of 8,192 tokens used · responses up to 1,000 tokens');
+    // Selecting a downloaded file sets it up (fit) and switches Pi to it.
+    script.picks.push('  tiny.uma', 'Fit it to the GPU');
+    await handler('models', ctx);
+    expect(script.menus.find(menu => menu.title === 'Models · Pi is using fixture-family')!.options[0]).toMatch(/^● fixture-family/);
+    expect(fit).toHaveBeenCalledWith(downloaded, 0.75, {});
+    expect(script.messages()).toContain('Set up tiny-model: context 2,048 tokens (fitted from vram 0.75). Using tiny-model.');
+    expect(script.footer()).toBe('Warp · tiny-model · not loaded');
+    // Load and unload act on the selected model and move the footer with them.
+    await handler('config load', ctx);
+    expect(script.last()).toBe('tiny-model is loaded (load 1.5 s).');
+    expect(script.footer()).toBe('Warp · tiny-model · loaded');
+    await handler('config unload', ctx);
+    expect(script.last()).toBe('Unloaded tiny-model; its GPU memory is free. The next prompt loads it again.');
+    expect(script.footer()).toBe('Warp · tiny-model · not loaded');
+    // A hand edit to warp.json is picked up by the next /warp command.
+    const edited = JSON.parse(await readFile(filename, 'utf8'));
+    edited.models.find((entry: { id: string }) => entry.id === 'tiny-model').maxTokens = 777;
+    await writeFile(filename, JSON.stringify(edited));
+    await handler('config max-tokens', ctx);
+    expect(script.last()).toContain('Now: 777.');
+    // Removing asks which model and confirms; the file stays.
+    script.picks.push('  Remove a model', '  fixture-family');
+    await handler('models', ctx);
+    expect(script.last()).toBe('Removed fixture-family from Warp; one.uma was kept.');
+    expect((await readCatalog(filename)).configurations.map(config => config.model.id)).toEqual(['tiny-model']);
+    // Preferences are global and say so.
+    script.picks.push('prefs', 'preload', 'off');
+    await handler('', ctx);
+    expect(script.menus.find(menu => menu.title === 'Warp preferences (all models)')).toBeDefined();
+    expect(script.last()).toBe('Preload: off — on the first prompt only.');
+    await handler('frobnicate', ctx);
+    expect(script.last()).toContain('Unknown /warp command "frobnicate"');
+  } finally { await shutdown?.(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
 });
 
-it('shows the Qwen KV formats when that UMA option is selected', async () => {
+it('explains Qwen KV formats on the settings page, and completes /warp after Tab', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-option-help-'));
   const filename = path.join(dir, 'warp.json');
-  let integration: ReturnType<typeof registerWarpCatalog> | undefined;
+  let shutdown: (() => Promise<void>) | undefined;
   try {
     await writeUmaFixture(path.join(dir, 'qwen.uma'), { family: 'qwen38-27b-gsq-rco-iq3s-mtp',
       tuning: { kv_format: { minimum: 0, maximum: 1, default: 0 } } });
     await writeFile(filename, JSON.stringify({ version: 2, models: [{ artifactPath: 'qwen.uma', contextWindow: 8192 }] }));
-    let handler!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
-    const pi = { on: vi.fn(), registerProvider: vi.fn(), registerCommand: (_name: string, command: { handler: typeof handler }) => { handler = command.handler; } } as unknown as ExtensionAPI;
-    integration = registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: () => new FakeRuntime() });
-    const input = vi.fn(), notify = vi.fn();
-    const select = vi.fn().mockResolvedValueOnce('1. qwen38-27b-gsq-rco-iq3s-mtp').mockResolvedValueOnce('UMA: kv_format');
-    const ctx = { cwd: dir, hasUI: true, isIdle: () => true, ui: { select, input, notify } } as unknown as ExtensionCommandContext;
-    await handler('config', ctx);
-    expect(notify).toHaveBeenLastCalledWith(expect.stringContaining('1 — ggml q8_0'), 'info');
-    expect(notify.mock.lastCall?.[0]).toContain('0 — f16');
-    expect(input).not.toHaveBeenCalled();
-  } finally { await integration?.integration.dispose(); await rm(dir, { recursive: true, force: true }); }
+    const warp = await registered(dir, filename);
+    shutdown = warp.shutdown;
+    Object.assign(warp.ctx, { model: { provider: 'warp', id: 'qwen38-27b-gsq-rco-iq3s-mtp' } });
+    warp.script.picks.push('kv_format');
+    await warp.handler('config', warp.ctx);
+    const help = warp.script.messages().find(text => text.startsWith('kv_format'))!;
+    expect(help).toContain('1 — ggml q8_0');
+    expect(help).toContain('0 — f16');
+    expect(warp.script.ui.input).not.toHaveBeenCalled();
+    // Tab after `/warp ` asks Pi's provider for files; the Warp wrapper answers with subcommands instead.
+    let wrap!: (current: unknown) => { getSuggestions: (...args: unknown[]) => Promise<{ items: { value: string }[]; prefix: string } | null>; shouldTriggerFileCompletion(...args: unknown[]): boolean };
+    const addAutocompleteProvider = vi.fn(factory => { wrap = factory; });
+    await warp.handlers.get('session_start')!({ type: 'session_start' }, { ...warp.ctx, ui: { ...warp.ctx.ui, addAutocompleteProvider } });
+    const current = { getSuggestions: vi.fn(async () => ({ items: [{ value: 'file.txt', label: 'file.txt' }], prefix: '' })), applyCompletion: vi.fn(), shouldTriggerFileCompletion: () => false };
+    const provider = wrap(current);
+    const signal = new AbortController().signal;
+    const tab = await provider.getSuggestions(['/warp '], 0, 6, { force: true, signal });
+    expect(tab!.prefix).toBe('');
+    expect(tab!.items.map(item => item.value)).toEqual(['models ', 'hub ', 'config ', 'info', 'prefs ', 'help']);
+    expect(provider.shouldTriggerFileCompletion(['/warp '], 0, 6)).toBe(true);
+    expect((await provider.getSuggestions(['/warp models q'], 0, 14, { force: true, signal }))!.items.map(item => item.value)).toEqual(['models qwen38-27b-gsq-rco-iq3s-mtp']);
+    expect((await warp.completions('config kv'))!.map(item => item.value)).toEqual(['config kv-cache-bytes ', 'config kv_format ']);
+    await provider.getSuggestions(['read @fi'], 0, 8, { force: true, signal });
+    expect(current.getSuggestions).toHaveBeenCalledTimes(1);
+  } finally { await shutdown?.(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('keeps the loaded model across a replaced session and releases it at quit', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-residency-'));
+  const filename = path.join(dir, 'agent/extensions/warp.json');
+  try {
+    await mkdir(path.dirname(filename), { recursive: true });
+    await writeUmaFixture(path.join(dir, 'one.uma'));
+    await writeFile(filename, JSON.stringify({ version: 2, models: [{ artifactPath: '../../one.uma', contextWindow: 8192 }] }));
+    const loads: FakeRuntime[] = [];
+    const factory = () => { const runtime = new FakeRuntime([{ type: 'text', delta: 'hi' }]); loads.push(runtime); return runtime; };
+    const session = async () => {
+      const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
+      const pi = { on: (name: string, handler: (event: unknown, ctx: unknown) => Promise<void>) => { handlers.set(name, handler); }, registerProvider: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI;
+      const registered = registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: factory });
+      const [model] = registered.integration.provider.getModels();
+      expect((await registered.integration.provider.streamSimple(model!, { messages: [{ role: 'user', content: 'hello', timestamp: 1 }] }).result()).stopReason).toBe('stop');
+      return { registered, shutdown: (reason: string) => handlers.get('session_shutdown')!({ type: 'session_shutdown', reason }, {}) };
+    };
+    const first = await session();
+    await first.shutdown('new');
+    const second = await session();
+    expect(second.registered.runtime).toBe(first.registered.runtime);
+    expect(loads).toHaveLength(1);
+    expect(loads[0]!.disposed).toBe(false);
+    await second.shutdown('quit');
+    expect(loads[0]!.disposed).toBe(true);
+    const third = await session();
+    expect(third.registered.runtime).not.toBe(first.registered.runtime);
+    expect(loads).toHaveLength(2);
+    await third.shutdown('quit');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+it('rejects invalid catalog settings and saves preload and models-dir changes', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-settings-'));
+  const filename = path.join(dir, 'warp.json');
+  try {
+    await writeFile(filename, JSON.stringify({ version: 2, settings: { preload: 'sometimes' }, models: [] }));
+    await expect(readCatalog(filename)).rejects.toThrow('settings.preload');
+    await writeFile(filename, JSON.stringify({ version: 2, models: [] }));
+    const { WarpCatalogService, executeWarpCommand } = await import('../src/provider/commands.js');
+    const service = new WarpCatalogService(filename, await readCatalog(filename));
+    expect(await executeWarpCommand(['prefs'], service, { cwd: dir })).toContain('preload     tui');
+    await executeWarpCommand(['prefs', 'preload', 'off'], service, { cwd: dir });
+    await executeWarpCommand(['prefs', 'models-dir', 'models'], service, { cwd: dir });
+    expect(JSON.parse(await readFile(filename, 'utf8')).settings).toEqual({ preload: 'off', modelsDir: path.resolve('models') });
+    await expect(executeWarpCommand(['prefs', 'preload', 'maybe'], service, { cwd: dir })).rejects.toThrow('settings.preload');
+    await executeWarpCommand(['prefs', 'preload', 'reset'], service, { cwd: dir });
+    expect(JSON.parse(await readFile(filename, 'utf8')).settings).toEqual({ modelsDir: path.resolve('models') });
+  } finally { await rm(dir, { recursive: true, force: true }); }
 });

@@ -1,6 +1,0 @@
-{
-  "name": "pi-warp-development-demo",
-  "private": true,
-  "type": "module",
-  "pi": { "extensions": ["./extension.ts"] }
-}

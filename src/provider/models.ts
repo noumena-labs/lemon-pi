@@ -2,27 +2,57 @@ import path from 'node:path';
 import type { Model } from '@earendil-works/pi-ai';
 import type { WarpModel } from '../runtime/types.js';
 import { readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
+import type { WarpLoadSettings } from '../runtime/sipp.js';
 
-export const unsupportedTuning = 'This Sipp build cannot apply UMA deployment tuning. Ask the Sipp engineers for runtime.warp.tuning support, then update the vendored build; no configuration was changed';
 export function assertLocalArtifactPath(value: unknown): asserts value is string {
   if (typeof value !== 'string' || !value || (/^[a-z][a-z\d+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) || value.startsWith('\\\\') || value.startsWith('//')) {
     throw new Error('artifactPath must identify a local file, not a URL or network share');
   }
 }
+/** Checks a catalog entry's tuning against the domains its UMA declares; Warp refuses anything else at load. */
 export function validateTuning(value: unknown, metadata: UmaMetadata): Record<string, number> {
-  if (value === undefined) return {};
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('tuning must be an object of unsigned integer values');
-  const tuning = value as Record<string, unknown>;
+  const tuning = tuningShape(value);
   for (const [name, setting] of Object.entries(tuning)) {
     const domain = metadata.tuningDomains[name];
-    if (!domain) throw new Error(`UMA does not declare tuning ${name}`);
-    if (!Number.isSafeInteger(setting) || (setting as number) < domain.minimum || (setting as number) > domain.maximum) throw new Error(`${name} must be an integer from ${domain.minimum} to ${domain.maximum}`);
+    if (!domain) throw new Error(`This UMA declares no tuning ${name}${Object.keys(metadata.tuningDomains).length ? `; it declares ${Object.keys(metadata.tuningDomains).sort().join(', ')}` : ''}`);
+    if (setting < domain.minimum || setting > domain.maximum) throw new Error(`${name} must be an integer from ${domain.minimum} to ${domain.maximum}`);
   }
-  return tuning as Record<string, number>;
+  return tuning;
+}
+function tuningShape(value: unknown): Record<string, number> {
+  if (value === undefined) return {};
+  if (!value || typeof value !== 'object' || Array.isArray(value) || Object.values(value).some(setting => !Number.isSafeInteger(setting) || (setting as number) < 0)) {
+    throw new Error('tuning must be an object of unsigned integer values');
+  }
+  return value as Record<string, number>;
 }
 
 /** `vramFraction` is set when setup fitted the window to the GPU, absent when the window was stated. */
-export interface WarpConfiguration { artifactPath: string; backend: 'cuda'; model: WarpModel; metadata: UmaMetadata; vramFraction?: number }
+export interface WarpConfiguration { artifactPath: string; backend: 'cuda'; model: WarpModel; metadata: UmaMetadata; vramFraction?: number; load?: WarpLoadSettings }
+
+/**
+ * What a loaded endpoint depends on. Configurations with equal keys share one resident model, so a new ID or
+ * output limit rebinds it instead of reloading the weights and session.
+ */
+export function loadKey(configuration: WarpConfiguration): string {
+  const artifact = path.resolve(configuration.artifactPath);
+  const load = configuration.load ?? {};
+  const tuning = Object.entries(load.tuning ?? {}).sort(([a], [b]) => a.localeCompare(b));
+  return JSON.stringify([process.platform === 'win32' ? artifact.toLowerCase() : artifact, configuration.metadata.artifactIdentity, configuration.model.contextWindow,
+    load.kvCacheBytes ?? 0, load.hostMemoryBytes ?? null, load.gpu ?? 0, tuning]);
+}
+
+/** Validates the per-model load settings of a catalog entry. */
+export function loadSettings(config: Record<string, unknown>): WarpLoadSettings {
+  const { kvCacheBytes, hostMemoryBytes, gpu } = config;
+  const tuning = tuningShape(config.tuning);
+  if (kvCacheBytes !== undefined && kvCacheBytes !== 'auto' && !(Number.isSafeInteger(kvCacheBytes) && (kvCacheBytes as number) >= 0)) throw new Error('kvCacheBytes must be auto or an unsigned byte count');
+  if (hostMemoryBytes !== undefined && !(Number.isSafeInteger(hostMemoryBytes) && (hostMemoryBytes as number) > 0)) throw new Error('hostMemoryBytes must be a positive byte count');
+  if (gpu !== undefined && !(Number.isSafeInteger(gpu) && (gpu as number) >= 0)) throw new Error('gpu must be a CUDA device ordinal');
+  return { ...(kvCacheBytes === undefined ? {} : { kvCacheBytes: kvCacheBytes as number | 'auto' }),
+    ...(hostMemoryBytes === undefined ? {} : { hostMemoryBytes: hostMemoryBytes as number }), ...(gpu === undefined ? {} : { gpu: gpu as number }),
+    ...(Object.keys(tuning).length ? { tuning } : {}) };
+}
 
 export function toPiModel(model: WarpModel): Model<'warp-local'> {
   if (!model.id || !Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0 || !Number.isSafeInteger(model.maxTokens) || model.maxTokens <= 0 || model.maxTokens > model.contextWindow) {
@@ -76,11 +106,10 @@ export async function parseConfiguration(value: unknown, filename: string): Prom
   if (config.backend !== undefined && config.backend !== 'cuda') throw new Error('The initial Warp target requires backend: cuda');
   const artifactPath = path.resolve(path.dirname(filename), config.artifactPath);
   const metadata = await readUmaMetadata(artifactPath);
-  const tuning = validateTuning(config.tuning, metadata);
-  if (Object.keys(tuning).length) throw new Error(unsupportedTuning);
+  validateTuning(config.tuning, metadata);
   if (metadata.backend !== 'cuda') throw new Error(`Unsupported UMA backend: ${metadata.backend}; this build requires cuda`);
   // A Warp session is allocated in full for its window, so the window is fitted to the GPU by setup, never assumed here.
-  if (config.contextWindow === undefined) throw new Error('contextWindow is not set; use /warp config <id> set vram 0.75 or npm run setup');
+  if (config.contextWindow === undefined) throw new Error('contextWindow is not set; fit it with /warp config vram 0.75, or state it with /warp config context <tokens>');
   if (config.vramFraction !== undefined && (typeof config.vramFraction !== 'number' || !(config.vramFraction > 0 && config.vramFraction <= 1))) throw new Error('vramFraction must be a number above 0 and at most 1');
   const contextWindow = config.contextWindow as number;
   if (config.id !== undefined && (typeof config.id !== 'string' || !/^[a-z0-9][a-z0-9._-]*$/.test(config.id))) throw new Error('Invalid readable model id');
@@ -89,5 +118,7 @@ export async function parseConfiguration(value: unknown, filename: string): Prom
     capabilities: { tools: metadata.tools, thinking: metadata.thinking, thinkingSwitchable: metadata.thinkingSwitchable } };
   toPiModel(model);
   if (contextWindow > metadata.maximumContext) throw new Error('contextWindow exceeds UMA maximum context');
-  return { artifactPath, backend: 'cuda', model, metadata, ...(config.vramFraction === undefined ? {} : { vramFraction: config.vramFraction as number }) };
+  const load = loadSettings(config);
+  return { artifactPath, backend: 'cuda', model, metadata, ...(config.vramFraction === undefined ? {} : { vramFraction: config.vramFraction as number }),
+    ...(Object.keys(load).length ? { load } : {}) };
 }

@@ -1,13 +1,18 @@
-import type { WarpConfiguration } from '../provider/models.js';
+import { loadKey, type WarpConfiguration } from '../provider/models.js';
 import type { WarpRuntime, WarpRequest, WarpModel } from './types.js';
 import { SippWarpRuntime } from './sipp-warp.js';
 
-/** One lease covers generation, unloading and fitting, including delayed cancellation cleanup. */
+/**
+ * One lease covers generation, preloading, unloading and fitting, including delayed cancellation cleanup.
+ * The resident model is identified by its load key, so catalog edits that do not change what is loaded
+ * (an ID, an output limit, an unchanged reload) keep it instead of paying another load.
+ */
 export class WarpRuntimeCoordinator implements WarpRuntime {
   readonly identity = { engine: 'Warp', backend: 'cuda' };
   readonly capabilities = { tools: false, thinking: false };
   private configurations = new Map<string, WarpConfiguration>();
-  private resident?: { configuration: WarpConfiguration; runtime: WarpRuntime };
+  private resident?: { key: string; id: string; runtime: WarpRuntime };
+  private preloading?: { key: string; id: string; controller: AbortController };
   private tail: Promise<unknown> = Promise.resolve();
   private disposed = false;
   private releaseError?: unknown;
@@ -17,12 +22,36 @@ export class WarpRuntimeCoordinator implements WarpRuntime {
   private setConfigurations(configurations: WarpConfiguration[]) {
     this.configurations = new Map(configurations.map(config => [config.model.id, config]));
   }
+  get isDisposed() { return this.disposed; }
   configurationFor(id: string) { return this.configurations.get(id); }
   modelFor(id: string): WarpModel | undefined { return this.configurationFor(id)?.model; }
-  private exclusive<T>(action: () => Promise<T>): Promise<T> {
-    const result = this.tail.then(action);
+  /** The model whose endpoint is loaded, and how long its load took once it has completed. */
+  get residentModel(): { id: string; loadMs?: number } | undefined {
+    return this.resident && { id: this.resident.id, loadMs: (this.resident.runtime as { loadMs?: number }).loadMs };
+  }
+  /** The model a preload is loading now. */
+  get loadingModel(): string | undefined { return this.preloading?.id; }
+  isResident(id: string): boolean {
+    const configuration = this.configurationFor(id);
+    return !!configuration && this.resident?.key === loadKey(configuration);
+  }
+  /**
+   * Runs `action` after every earlier lease item. A caller whose signal aborts while it is still waiting
+   * is released at once and its action is skipped; a started action handles the signal itself.
+   */
+  private exclusive<T>(action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    let started = false;
+    const result = this.tail.then(() => { started = true; signal?.throwIfAborted(); return action(); });
     this.tail = result.catch(() => {});
-    return result;
+    if (!signal) return result;
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => { if (!started) reject(signal.reason instanceof Error ? signal.reason : new Error('Warp generation aborted')); };
+      signal.addEventListener('abort', onAbort, { once: true });
+      result.then(value => { signal.removeEventListener('abort', onAbort); resolve(value); }, error => { signal.removeEventListener('abort', onAbort); reject(error); });
+    });
+  }
+  private cancelPreload(unlessKey?: string) {
+    if (this.preloading && this.preloading.key !== unlessKey) this.preloading.controller.abort();
   }
   private async unload() {
     if (this.releaseError) throw this.releaseError;
@@ -32,29 +61,85 @@ export class WarpRuntimeCoordinator implements WarpRuntime {
     catch (error) { this.releaseError = error; throw error; }
     this.resident = undefined;
   }
+  private residentFor(configuration: WarpConfiguration): WarpRuntime | undefined {
+    return this.resident?.key === loadKey(configuration) ? this.resident.runtime : undefined;
+  }
+  private async ensureResident(configuration: WarpConfiguration, signal: AbortSignal): Promise<WarpRuntime> {
+    const existing = this.residentFor(configuration);
+    if (existing) return existing;
+    await this.unload();
+    signal.throwIfAborted();
+    const runtime = this.factory(configuration);
+    this.resident = { key: loadKey(configuration), id: configuration.model.id, runtime };
+    return runtime;
+  }
   generate(request: WarpRequest, options: Parameters<WarpRuntime['generate']>[1]) {
+    const configuration = this.configurationFor(request.model);
+    // A request for another model must not wait out a preload it would discard.
+    this.cancelPreload(configuration && loadKey(configuration));
     return this.exclusive(async () => {
       if (this.disposed) throw new Error('Warp runtime is disposed');
       options.signal.throwIfAborted();
-      const configuration = this.configurationFor(request.model);
-      if (!configuration) throw new Error(`Warp model ${request.model} is unavailable; use /warp config`);
-      if (this.resident?.configuration !== configuration) {
-        await this.unload();
-        options.signal.throwIfAborted();
-        this.resident = { configuration, runtime: this.factory(configuration) };
-      }
-      return this.resident.runtime.generate({ ...request, model: configuration.model.id }, options);
+      const current = this.configurationFor(request.model);
+      if (!current) throw new Error(`Warp model ${request.model} is unavailable; use /warp config`);
+      const runtime = await this.ensureResident(current, options.signal);
+      return runtime.generate({ ...request, model: current.model.id }, options);
+    }, options.signal);
+  }
+  /**
+   * Loads a model before its first request. Resolves false when the preload was skipped or cancelled;
+   * a request for the same model waits behind it instead of loading twice.
+   */
+  preload(id: string): Promise<boolean> {
+    const configuration = this.configurationFor(id);
+    if (!configuration || this.disposed) return Promise.resolve(false);
+    const key = loadKey(configuration);
+    if (this.preloading?.key === key) return Promise.resolve(true);
+    this.cancelPreload();
+    const controller = new AbortController();
+    const entry = { key, id, controller };
+    this.preloading = entry;
+    return this.exclusive(async () => {
+      try {
+        if (this.disposed || controller.signal.aborted || this.configurationFor(id) !== configuration) return false;
+        const runtime = await this.ensureResident(configuration, controller.signal);
+        await runtime.warm?.(controller.signal);
+        return true;
+      } catch (error) {
+        if (controller.signal.aborted) return false;
+        throw error;
+      } finally { if (this.preloading === entry) this.preloading = undefined; }
     });
   }
+  /**
+   * Adopts a new catalog. When no model is loaded, or a configuration keeps the loaded one's key, it applies
+   * at once and the resident model is rebound; otherwise it waits its turn to unload first.
+   */
   async update(configurations: WarpConfiguration[]) {
-    await this.exclusive(async () => { if (this.disposed) throw new Error('Warp runtime is disposed'); await this.unload(); this.setConfigurations(configurations); });
+    if (this.disposed) throw new Error('Warp runtime is disposed');
+    const keys = new Set(configurations.map(loadKey));
+    if (this.preloading && !keys.has(this.preloading.key)) this.cancelPreload();
+    const resident = this.resident;
+    const keep = resident && configurations.find(config => loadKey(config) === resident.key);
+    if (!resident || keep) {
+      if (resident && keep) { resident.runtime.rebind?.(keep.model); resident.id = keep.model.id; }
+      this.setConfigurations(configurations);
+      return;
+    }
+    await this.exclusive(async () => {
+      if (this.disposed) throw new Error('Warp runtime is disposed');
+      await this.unload();
+      this.setConfigurations(configurations);
+    });
   }
   async maintenance<T>(action: () => Promise<T>): Promise<T> {
+    this.cancelPreload();
     return this.exclusive(async () => { if (this.disposed) throw new Error('Warp runtime is disposed'); await this.unload(); return action(); });
   }
-  async release() { await this.exclusive(() => this.unload()); }
+  async release() { this.cancelPreload(); await this.exclusive(() => this.unload()); }
   async dispose() {
     this.disposed = true;
+    this.cancelPreload();
     // The stream layer aborts the active request before calling this method.
     // The queue must settle before its endpoint is released.
     await this.exclusive(() => this.unload());

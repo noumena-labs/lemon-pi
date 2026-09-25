@@ -1,15 +1,11 @@
 import type { SippClient, EndpointRef, SippTextRun, ChatMessage } from '@sipphq/sipp-server';
 import type { WarpConfiguration } from '../provider/models.js';
-import type { WarpCapabilities, WarpRuntime, WarpRequest, WarpResult } from './types.js';
+import type { WarpCapabilities, WarpModel, WarpRuntime, WarpRequest, WarpResult, WarpUsage } from './types.js';
 import { inspectNativeReadiness } from './readiness.js';
+import { assertWarpSupports, createClient, loadSipp, warpRuntimeConfig, type SippNative } from './sipp.js';
 import { diagnosticTrace } from '../telemetry/trace.js';
-export type SippModule = Pick<typeof import('@sipphq/sipp-server'), 'SippClient' | 'Endpoint' | 'getActiveBackend'>;
-async function loadNative(): Promise<SippModule> {
-  process.env.SIPP_NODE_BACKEND = 'cuda';
-  delete process.env.NAPI_RS_NATIVE_LIBRARY_PATH;
-  const module = await import('@sipphq/sipp-server');
-  return ('default' in module ? module.default : module) as SippModule;
-}
+export type SippModule = Pick<SippNative, 'SippClient' | 'Endpoint' | 'getActiveBackend'> & Parameters<typeof assertWarpSupports>[0];
+const loadNative: () => Promise<SippModule> = loadSipp;
 function explainLoadError(error: unknown): unknown {
   if (!(error instanceof Error) || !/artifact_build_id [a-f0-9]{64} does not match the sealed content identity [a-f0-9]{64}/i.test(error.message)) return error;
   return new Error(`${error.message}\nThe UMA's manifest and sealed contents disagree. Rebake the UMA with a Forge CLI built from the same Sipp source as this runtime, then retry. Changing warp.json or refitting context cannot repair the UMA.`, { cause: error });
@@ -35,14 +31,20 @@ export class SippWarpRuntime implements WarpRuntime {
   private pending?: Promise<WarpResult>;
   private disposed = false;
   private readonly endpointId = 'pi-warp';
-  constructor(private readonly configuration?: WarpConfiguration, private readonly load = loadNative) {}
+  /** Wall time of the completed artifact registration and endpoint load. */
+  loadMs?: number;
+  constructor(private configuration?: WarpConfiguration, private readonly load = loadNative) {}
+  rebind(model: WarpModel): void {
+    if (!this.configuration || model.contextWindow !== this.configuration.model.contextWindow) throw new Error('A rebound Warp model must keep its loaded window');
+    this.configuration = { ...this.configuration, model };
+  }
   /** What the configured artifact sealed; nothing without one. */
   get capabilities(): WarpCapabilities {
     return this.configuration?.model.capabilities ?? { tools: false, thinking: false };
   }
   private validateRequest(request: WarpRequest): void {
     const configuration = this.configuration;
-    if (!configuration) throw new Error('Configure a local UMA with npm run setup -- --artifact <path>');
+    if (!configuration) throw new Error('No Warp model is configured; pick or add one with /warp models, or download one with /warp hub');
     if (request.model !== configuration.model.id) throw new Error('Requested model does not match UMA identity');
     if (request.toolChoice !== undefined && request.toolChoice !== 'auto' && request.toolChoice !== 'none') throw new Error('Unsupported tool choice: Sipp supports auto and none only');
     if (request.tools.length && !this.capabilities.tools) throw new Error('This UMA artifact declares no tool-call family; structured tools are unavailable');
@@ -58,10 +60,17 @@ export class SippWarpRuntime implements WarpRuntime {
     signal.throwIfAborted();
     if (this.disposed) throw new Error('Warp runtime is disposed');
   }
+  async warm(signal: AbortSignal): Promise<void> {
+    if (!this.configuration) throw new Error('No Warp model is configured; pick or add one with /warp models, or download one with /warp hub');
+    if (this.pending) return;
+    this.guard(signal);
+    await this.initialize(signal);
+  }
   /** Loads the artifact once. The endpoint outlives failed and aborted requests; only dispose releases it. */
   private async initialize(signal: AbortSignal): Promise<void> {
     if (this.endpoint) return;
     const configuration = this.configuration!;
+    const started = performance.now();
     if (this.load === loadNative) {
       const readiness = await inspectNativeReadiness(configuration);
       if (!readiness.ready) throw new Error(readiness.checks.filter(check => !check.ok).map(check => check.detail).join('\n'));
@@ -69,18 +78,18 @@ export class SippWarpRuntime implements WarpRuntime {
     this.guard(signal);
     const native = await this.load(); this.guard(signal);
     if (native.getActiveBackend() !== 'cuda') throw new Error('Sipp backend mismatch: CUDA required');
-    const client = new native.SippClient();
+    assertWarpSupports(native, configuration.load);
+    const client = createClient(native);
     this.client = client;
     try {
       const model = await client.models.add([configuration.artifactPath]); this.guard(signal);
-      // The full f16 KV window already occupies nearly all of a 24 GiB card. A settled-state
-      // pool cut matched short-prompt decode from ~75 to 15-40 tok/s in the 124,928-context
-      // comparison; live continuation remains available without that pool.
-      const endpoint = await client.add(this.endpointId, native.Endpoint.local(model, { runtime: {
-        context: { n_ctx: configuration.model.contextWindow }, warp: { kv_cache_bytes: 0 },
-      } }));
+      // Loading leaves the device budget to Sipp (free memory less the reserve Warp keeps): with the window
+      // stated, Warp spends what the window leaves on longer prefill submissions.
+      const endpoint = await client.add(this.endpointId, native.Endpoint.local(model, {
+        runtime: warpRuntimeConfig({ ...configuration.load, contextWindow: configuration.model.contextWindow }) }));
       this.guard(signal);
       this.endpoint = endpoint;
+      this.loadMs = performance.now() - started;
     } catch (error) {
       await client.remove(this.endpointId).catch(() => {});
       this.client = undefined;
@@ -131,7 +140,9 @@ export class SippWarpRuntime implements WarpRuntime {
       if ((final.thinking ?? '').length > thinking.length) onEvent({ type: 'thinking', delta: final.thinking.slice(thinking.length) });
       if (final.text.length > text.length) onEvent({ type: 'text', delta: final.text.slice(text.length) });
       for (const call of calls) onEvent({ type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments });
-      const usage = { ...final.usage, cacheReadTokens: final.localStats?.cacheHits };
+      const usage: WarpUsage = { inputTokens: final.usage?.inputTokens, outputTokens: final.usage?.outputTokens,
+        totalTokens: final.usage?.totalTokens, cacheReadTokens: final.localStats?.cacheHits };
+      for (const key of Object.keys(usage) as (keyof WarpUsage)[]) if (usage[key] === undefined) delete usage[key];
       const nativeStats = final.localStats;
       if (final.finishReason === 'tool_use') return { stopReason: 'toolUse', usage, nativeStats };
       if (final.finishReason !== 'stop' && final.finishReason !== 'length') throw new Error(`Unexpected Sipp finish reason: ${final.finishReason}`);

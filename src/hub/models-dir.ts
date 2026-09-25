@@ -1,0 +1,45 @@
+import { readdir, readFile, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { assertFilePath } from './hf-api.js';
+
+/** Provenance written beside each pulled artifact as `<file>.uma.json`. */
+export interface PulledModel { repo: string; revision: string; file: string; sha256?: string; size: number; downloadedAt: string }
+export interface LocalModel { path: string; size: number; source?: PulledModel; partial: boolean }
+
+/** `<modelsDir>/<org>/<repo>/<file>`: readable by people and by other Sipp tools. */
+export function modelPath(modelsDir: string, repo: string, file: string): string {
+  assertFilePath(file);
+  const target = path.resolve(modelsDir, ...repo.split('/'), ...file.split('/'));
+  if (!target.startsWith(path.resolve(modelsDir) + path.sep)) throw new Error(`Refusing a path outside ${modelsDir}: ${file}`);
+  return target;
+}
+
+export const sidecarPath = (artifact: string) => `${artifact}.json`;
+export const partialPath = (artifact: string) => `${artifact}.partial`;
+
+export async function readSidecar(artifact: string): Promise<PulledModel | undefined> {
+  try { return JSON.parse(await readFile(sidecarPath(artifact), 'utf8')) as PulledModel; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined; throw error; }
+}
+
+/** Artifacts and unfinished downloads under the models directory. */
+export async function listLocalModels(modelsDir: string): Promise<LocalModel[]> {
+  const found: LocalModel[] = [];
+  const walk = async (directory: string, depth: number): Promise<void> => {
+    let entries;
+    try { entries = await readdir(directory, { withFileTypes: true }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+    for (const entry of entries) {
+      const full = path.join(directory, entry.name);
+      if (entry.isDirectory() && depth < 8) await walk(full, depth + 1);
+      else if (entry.isFile() && /\.uma(\.partial)?$/i.test(entry.name)) {
+        const partial = entry.name.toLowerCase().endsWith('.partial');
+        const artifact = partial ? full.slice(0, -'.partial'.length) : full;
+        const source = await readSidecar(artifact).catch(() => undefined);
+        found.push({ path: artifact, size: (await stat(full)).size, partial, ...(source ? { source } : {}) });
+      }
+    }
+  };
+  await walk(path.resolve(modelsDir), 0);
+  return found.sort((a, b) => a.path.localeCompare(b.path));
+}

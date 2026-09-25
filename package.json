@@ -22,38 +22,27 @@
   "bin": {
     "pi-warp": "./scripts/warp-cli.mjs"
   },
-  "exports": {
-    ".": {
-      "types": "./dist/src/index.d.ts",
-      "import": "./dist/src/index.js"
-    }
-  },
   "files": [
     "extensions",
     "src",
-    "dist",
-    "docs",
-    "profiles",
-    "README.md",
-    "LICENSE",
+    "dist/src",
+    "scripts/warp-cli.mjs",
     "vendor/sipp",
-    "scripts"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
-    "setup": "node scripts/development.mjs setup",
+    "setup": "node scripts/dev.mjs setup",
+    "dev": "node scripts/dev.mjs dev",
+    "doctor": "node scripts/dev.mjs doctor",
     "warp": "npm run build --silent && node scripts/warp-cli.mjs --agent-dir .pi-warp/agent",
-    "dev": "node scripts/development.mjs dev",
-    "doctor": "node scripts/development.mjs doctor",
-    "bench:inference": "node scripts/bench-inference.mjs",
-    "demo": "node scripts/development.mjs demo",
-    "test:e2e": "vitest run tests/development.test.mjs tests/development-e2e.test.mjs tests/development-rpc.test.mjs",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "build": "tsc -p tsconfig.build.json",
-    "vendor:sipp": "node scripts/vendor-sipp.mjs",
-    "test:native": "node scripts/native-acceptance.mjs",
-    "test:native:repo": "node scripts/repository-acceptance.mjs",
-    "test:native:models": "node scripts/model-switch-acceptance.mjs"
+    "prepack": "npm run build",
+    "test:native": "node scripts/watchdog.mjs --timeout 60m -- node scripts/native.mjs",
+    "bench": "node scripts/watchdog.mjs --timeout 30m -- node scripts/bench.mjs",
+    "vendor:sipp": "node scripts/vendor-sipp.mjs"
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",

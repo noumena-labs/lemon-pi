@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
 import { verifyVendor, nativeFile } from '../src/runtime/vendor.js';
-import { ensureSippInstalled } from '../scripts/install-sipp.mjs';
+import { ensureSippInstalled } from '../scripts/lib/sipp-install.mjs';
 async function fixture(action) {
   const base = await mkdtemp(path.join(tmpdir(), 'pi-warp-vendor-'));
   const vendor = path.join(base, 'vendor/sipp');

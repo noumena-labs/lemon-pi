@@ -10,9 +10,29 @@ export interface CatalogEntry extends Record<string, unknown> {
   contextWindow?: number;
   maxTokens?: number;
   vramFraction?: number;
+  /** Prefix-state pool: bytes, or `auto` for Sipp's own sizing; absent means 0 (off). */
+  kvCacheBytes?: number | 'auto';
+  hostMemoryBytes?: number;
+  /** CUDA device ordinal. */
+  gpu?: number;
+  /** Values for the UMA's declared tuning domains; a name left out takes the UMA default. */
   tuning?: Record<string, number>;
+  /** The GPU `/warp config tune` measured `tuning` on; absent when the values were set by hand. */
+  tunedOn?: string;
 }
-export interface CatalogDocument extends Record<string, unknown> { version: 2; models: CatalogEntry[] }
+/** When a Warp model loads ahead of its first prompt: in the terminal UI only (default), always, or never. */
+export type PreloadMode = 'tui' | 'always' | 'off';
+export interface CatalogSettings { preload?: PreloadMode; modelsDir?: string }
+export interface CatalogDocument extends Record<string, unknown> { version: 2; settings?: CatalogSettings; models: CatalogEntry[] }
+
+export function catalogSettings(document: Pick<CatalogDocument, 'settings'>): Required<Pick<CatalogSettings, 'preload'>> & CatalogSettings {
+  const settings: unknown = document.settings ?? {};
+  if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('settings must be an object');
+  const { preload = 'tui', modelsDir } = settings as Record<string, unknown>;
+  if (preload !== 'tui' && preload !== 'always' && preload !== 'off') throw new Error('settings.preload must be tui, always or off');
+  if (modelsDir !== undefined && (typeof modelsDir !== 'string' || !modelsDir.trim())) throw new Error('settings.modelsDir must be a directory path');
+  return { ...(settings as CatalogSettings), preload };
+}
 export interface WarpCatalog {
   document: CatalogDocument;
   configurations: WarpConfiguration[];
@@ -32,6 +52,7 @@ export async function parseCatalog(value: unknown, filename: string): Promise<Wa
     return copy;
   });
   const document: CatalogDocument = { ...object, version: 2, models: entries };
+  catalogSettings(document);
   const configurations: WarpConfiguration[] = [], errors: WarpCatalog['errors'] = [];
   const used = new Set<string>();
   for (const [index, entry] of entries.entries()) {

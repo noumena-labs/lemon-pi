@@ -18,7 +18,7 @@ it('registers a complete keyless provider in the actual Pi model registry', asyn
 it('exposes the exact native prerequisite without attempting substitute inference', async () => {
   const runtime = new SippWarpRuntime();
   const { provider } = createWarpProvider(runtime, { ...model, capabilities: runtime.capabilities });
-  expect((await provider.streamSimple(provider.getModels()[0]!, { ...context, tools: [] }).result()).errorMessage).toContain('Configure a local UMA');
+  expect((await provider.streamSimple(provider.getModels()[0]!, { ...context, tools: [] }).result()).errorMessage).toContain('No Warp model is configured');
 });
 
 it('does not invent a model when configuration is missing', async () => {

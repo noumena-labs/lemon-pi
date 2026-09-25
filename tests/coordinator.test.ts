@@ -58,3 +58,70 @@ it('does not substitute a healthy model after a requested model fails', async ()
   expect((await integration.provider.streamSimple(one!, context).result()).errorMessage).toContain('paused after failed compaction');
   await integration.dispose();
 });
+
+function tracked(log: string[]) {
+  return (config: WarpConfiguration) => {
+    log.push('load ' + config.model.id);
+    const fake = new FakeRuntime([{ type: 'text', delta: config.model.id }]);
+    fake.dispose = async () => { log.push('dispose ' + config.model.id); };
+    fake.rebind = model => { log.push(`rebind ${model.id} ${model.maxTokens}`); };
+    return fake;
+  };
+}
+const request = (model: string) => ({ model, messages: [], tools: [], maxTokens: 1 });
+const run = (runtime: WarpRuntimeCoordinator, model: string, signal = new AbortController().signal) => runtime.generate(request(model), { signal, onEvent() {} });
+
+it('keeps the resident model across catalog edits that do not change what is loaded', async () => {
+  const log: string[] = [];
+  const one = configuration('one');
+  const runtime = new WarpRuntimeCoordinator([one], tracked(log));
+  await run(runtime, 'one');
+  expect(runtime.isResident('one')).toBe(true);
+  // A new output limit and an unchanged reload rebuild the configuration objects but keep the load key.
+  await runtime.update([{ ...one, model: { ...one.model, maxTokens: 128 } }]);
+  await runtime.update([structuredClone({ ...one, model: { ...one.model, maxTokens: 128 } })]);
+  await run(runtime, 'one');
+  expect(log).toEqual(['load one', 'rebind one 128', 'rebind one 128']);
+  // A different window is a different session: unload before the next load.
+  await runtime.update([{ ...one, model: { ...one.model, contextWindow: 2048 } }]);
+  expect(runtime.isResident('one')).toBe(false);
+  await run(runtime, 'one');
+  expect(log.slice(3)).toEqual(['dispose one', 'load one']);
+  await runtime.dispose();
+});
+
+it('preloads once, lets a waiting request cancel promptly, and yields to another model', async () => {
+  const log: string[] = [];
+  let finishWarm!: () => void;
+  const runtime = new WarpRuntimeCoordinator([configuration('one'), configuration('two')], config => {
+    const fake = tracked(log)(config);
+    fake.warm = signal => new Promise<void>((resolve, reject) => {
+      log.push('warm ' + config.model.id);
+      finishWarm = resolve;
+      signal.addEventListener('abort', () => { log.push('warm aborted ' + config.model.id); reject(new Error('aborted')); }, { once: true });
+    });
+    return fake;
+  });
+  const preloaded = runtime.preload('one');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(await runtime.preload('one')).toBe(true);
+  // A request for the preloading model waits behind it; Esc releases the waiter without cancelling the load.
+  const waiting = new AbortController();
+  const queued = run(runtime, 'one', waiting.signal);
+  waiting.abort();
+  await expect(queued).rejects.toThrow();
+  finishWarm();
+  expect(await preloaded).toBe(true);
+  expect(log).toEqual(['load one', 'warm one']);
+  // A later request for it runs without a second load.
+  expect((await run(runtime, 'one')).stopReason).toBe('stop');
+  expect(log).toEqual(['load one', 'warm one']);
+  // A request for another model aborts that model's preload instead of waiting it out.
+  await runtime.release();
+  const abandoned = runtime.preload('one');
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect((await run(runtime, 'two')).stopReason).toBe('stop');
+  expect(await abandoned).toBe(false);
+  expect(log.slice(2)).toEqual(['dispose one', 'load one', 'warm one', 'warm aborted one', 'dispose one', 'load two']);
+  await runtime.dispose();
+});

@@ -10,6 +10,8 @@ export class FakeRuntime implements WarpRuntime {
   requests: WarpRequest[] = [];
   signals: AbortSignal[] = [];
   disposed = false;
+  warm?: WarpRuntime['warm'];
+  rebind?: WarpRuntime['rebind'];
   constructor(public steps: Step[] = [], public result: WarpResult = { stopReason: 'stop' }) {}
 
   async generate(request: WarpRequest, options: Parameters<WarpRuntime['generate']>[1]): Promise<WarpResult> {

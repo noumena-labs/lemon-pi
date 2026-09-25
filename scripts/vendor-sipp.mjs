@@ -2,7 +2,7 @@ import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/pro
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { root, runNode, exists } from './environment.mjs';
+import { root, runNode, exists } from './lib/env.mjs';
 import { packageDirectories, verifyVendor } from '../src/runtime/vendor.js';
 
 export const sippSource = path.resolve(root, '../Sipp-Internal');

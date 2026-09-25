@@ -17,13 +17,15 @@ cache, prefill planes and scratch all scale with it, whatever the prompt length.
 | 65,536 | 5.20 GiB | 9.9 GiB |
 | 131,072 | 10.39 GiB | 15.1 GiB |
 
-So the window is fitted, never assumed. `npm run setup` reads the GPU's total memory and
-the artifact's weight arena, gives Warp the weights plus `vramFraction` (0.75 unless
-`--vram` says otherwise) of the memory they leave as its device budget, and loads the
+So the window is fitted, never assumed. `npm run setup` reads the GPU's total and free memory
+and the artifact's weight arena, gives Warp the weights plus `vramFraction` (0.75 unless
+`--vram` says otherwise) of the memory they leave, capped at the budget Sipp gives a load now
+(free memory less the reserve Warp keeps, a sixth of a Windows desktop card), as its device
+budget, and loads the
 artifact without stating a window. Warp then serves the largest window whose
 session fits that budget beside the weights - it sizes the session without allocating it -
 and reports it. The result is saved on that model's entry in `extensions/warp.json` under
-Pi's agent directory, with the artifact build it was fitted for. `--context` states a
+Pi's agent directory. `--context` states a
 window instead, and a stated window is never refitted. Startup only reads that file; a
 missing window or a different artifact build is a configuration error that says to run setup.
 
@@ -119,17 +121,15 @@ metadata is carried forward explicitly for extension-produced checkpoints.
 - One message larger than the window cannot be recovered: compaction summarises history,
   not the newest message. Pi's built-in tools cap their output well below a default window,
   so this needs a small `contextWindow` override to occur. It surfaces as Pi's overflow error.
-- Every turn re-prefills the whole conversation; Warp keeps no KV between requests. Cross-request
-  reuse and on-demand growth of the allocation are designed but not scheduled; see
-  `docs/plans/warp-context-growth.md` in Sipp-Internal.
+- Warp reuses the resident state of the live conversation by exact token prefix, so a turn
+  prefills only what was added since the last one; Pi reports those tokens as cache reads.
+  Settled branches are not kept (`warp.kv_cache_bytes: 0`), so returning to an older branch,
+  or a compaction that rewrites history, prefills again.
 
 ## Verification
 
 ```sh
-npm test                                  # unit, e2e and RPC suites against stock Pi
-node scripts/context-budget-native.mjs    # GPU: exact usage, the boundary, the overflow error, endpoint survives
-node scripts/context-recovery-native.mjs  # GPU: stock Pi compacts an 8192 window and carries on
+npm test   # compaction policy, continuation and a stock-Pi session with a growing read loop
 ```
 
-`/warp` in a Pi session reports the context in use, the last exact usage and how many
-compactions the session holds.
+`/warp info` in a Pi session reports the context in use and the last request's usage.

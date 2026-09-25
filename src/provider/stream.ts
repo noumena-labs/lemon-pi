@@ -1,19 +1,17 @@
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { AssistantMessage, Context, Model, Api, SimpleStreamOptions } from '@earendil-works/pi-ai';
 import type { WarpRuntime } from '../runtime/types.js';
-import type { ApplicationProfile } from '../profiles/types.js';
 import type { GenerationMetrics } from '../telemetry/metrics.js';
 import { MetricsState } from '../telemetry/state.js';
-import { createContextFingerprint } from '../profiles/fingerprint.js';
-import { resolveApplicationProfile } from '../profiles/resolver.js';
 import { convertContext } from './messages.js';
 import { ContentStream } from './content-stream.js';
 import { randomUUID } from 'node:crypto';
 import { diagnosticTrace } from '../telemetry/trace.js';
 
-export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState(), profiles: readonly ApplicationProfile[] = [], unavailableReason?: string) {
+export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState(), unavailableReason?: string) {
   let busy = false;
   let disposed = false;
+  let runtimeDisposed = false;
   let compactionBlocked = false;
   let active: AbortController | undefined;
   let settled: Promise<void> = Promise.resolve();
@@ -73,9 +71,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         const capabilities = configured?.capabilities ?? runtime.capabilities;
         const request = convertContext(context, model.id, configured?.maxTokens ?? model.maxTokens, capabilities, options);
         diagnosticTrace('warp-request', request, traceId);
-        const match = resolveApplicationProfile(profiles, configured?.revision ?? model.id, createContextFingerprint(request.systemPrompt, request.tools), runtime.identity.version);
-        metrics = { model: model.id, engine: runtime.identity.engine, backend: runtime.identity.backend,
-          profile: match.profile?.name, profileMatched: match.matched, mode: 'generic', startedAt: Date.now(), status: 'running' };
+        metrics = { model: model.id, engine: runtime.identity.engine, backend: runtime.identity.backend, startedAt: Date.now(), status: 'running' };
         state.start(metrics);
         events.push({ type: 'start', partial: output });
         const content = new ContentStream(output, events, capabilities);
@@ -106,8 +102,9 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         content.finish();
         const calls = output.content.filter(block => block.type === 'toolCall');
         if ((result.stopReason === 'toolUse') !== (calls.length > 0)) throw new Error('Runtime tool calls and stop reason disagree');
-        for (const count of Object.values(result.usage ?? {})) {
-          if (count !== undefined && (!Number.isSafeInteger(count) || count < 0)) throw new Error('Invalid runtime token usage');
+        for (const key of ['inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens'] as const) {
+          const count = result.usage?.[key];
+          if (count !== undefined && (!Number.isSafeInteger(count) || count < 0)) throw new Error(`Invalid runtime token usage: ${key}`);
         }
         // Pi counts cache reads apart from input, and sums the two wherever it needs the prompt size.
         output.usage.cacheRead = result.usage?.cacheReadTokens ?? 0;
@@ -122,8 +119,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         terminal = true;
         events.push({ type: 'done', reason: result.stopReason, message: output });
       } catch (error) {
-        // A trace write failure must still produce Pi's terminal error event.
-        try { diagnosticTrace('provider-error', String(error), traceId); } catch { /* Report the original failure through Pi. */ }
+        diagnosticTrace('provider-error', String(error), traceId);
         terminal = true;
         const wasAborted = options.signal?.aborted || controller?.signal.aborted;
         output.stopReason = wasAborted ? 'aborted' : 'error';
@@ -166,10 +162,18 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
     streamCompaction: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => generate(model, context, options, true),
     setCompactionBlocked: (blocked: boolean) => { compactionBlocked = blocked; },
     isCompactionBlocked: () => compactionBlocked,
-    state, async dispose() {
-    if (disposed) return;
-    disposed = true;
-    active?.abort();
-    await runtime.dispose();
-  } };
+    state,
+    /** Ends this session's streams; the runtime, and any loaded model, stays for the next session. */
+    async detach() {
+      disposed = true;
+      active?.abort();
+      // Let a cooperative cancellation settle before the next session queues behind it.
+      await Promise.race([settled, new Promise(resolve => setTimeout(resolve, 5000).unref?.())]);
+    },
+    async dispose() {
+      if (runtimeDisposed) return;
+      disposed = runtimeDisposed = true;
+      active?.abort();
+      await runtime.dispose();
+    } };
 }

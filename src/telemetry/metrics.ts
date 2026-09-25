@@ -4,9 +4,6 @@ export interface GenerationMetrics {
   model: string;
   engine: string;
   backend: string;
-  profile?: string;
-  profileMatched: boolean;
-  mode: 'generic';
   startedAt: number;
   firstTokenMs?: number;
   firstTextMs?: number;

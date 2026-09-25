@@ -29,7 +29,7 @@ describe('Pi stream contract', () => {
     expect(result.content).toEqual([{ type: 'thinking', thinking: 'Plan' }, { type: 'text', text: 'Hello' }]);
     expect(result.usage).toMatchObject({ input: 12, output: 3, totalTokens: 15, cost: { total: 0 } });
     expect(state.current).toBeUndefined();
-    expect(state.last).toMatchObject({ mode: 'generic', status: 'stop', usage: { inputTokens: 12, outputTokens: 3 } });
+    expect(state.last).toMatchObject({ status: 'stop', usage: { inputTokens: 12, outputTokens: 3 } });
   });
   it('keeps native decode speed distinct from Pi request wall speed', async () => {
     const nativeStats = { inputTokens: 8, outputTokens: 4, cacheHits: 0, prefillTokens: 8,

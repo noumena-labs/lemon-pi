@@ -49,14 +49,21 @@ export interface WarpUsage {
   cacheReadTokens?: number;
 }
 
-/** Native measurements are separate from Pi's observable request wall time. */
+/** Native measurements (Sipp's `RequestStats`) are separate from Pi's observable request wall time. */
 export interface WarpNativeStats {
   inputTokens: number;
   outputTokens: number;
   cacheHits: number;
   prefillTokens: number;
+  cacheMode?: string;
+  cacheSource?: string;
   ttftMs?: number;
+  interTokenMs?: number;
   e2eMs?: number;
+  e2eTokensPerSecond?: number;
+  prefillMs?: number;
+  prefillTokensPerSecond?: number;
+  decodeMs?: number;
   decodeTokensPerSecond?: number;
   decodeWindows?: number;
 }
@@ -76,5 +83,9 @@ export interface WarpRuntime {
     traceId?: string;
     onEvent(event: import('./events.js').WarpRuntimeEvent): void;
   }): Promise<WarpResult>;
+  /** Load ahead of the first request; the endpoint then serves generation without a load. */
+  warm?(signal: AbortSignal): Promise<void>;
+  /** Adopt a new Pi-facing identity or output limit for the same loaded artifact and window. */
+  rebind?(model: WarpModel): void;
   dispose(): Promise<void>;
 }

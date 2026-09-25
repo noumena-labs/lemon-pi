@@ -34,3 +34,18 @@ it('rejects conflicting implementation domains', async () => {
     await expect(readUmaMetadata(artifact)).rejects.toThrow('Conflicting UMA tuning domain');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+it('reuses parsed metadata until the artifact file changes', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-uma-cache-'));
+  const artifact = path.join(dir, 'fixture.uma');
+  try {
+    await writeUmaFixture(artifact, { build: 'first-build' });
+    const first = await readUmaMetadata(artifact);
+    first.tuningDomains.injected = { minimum: 0, maximum: 0, default: 0 };
+    const again = await readUmaMetadata(artifact);
+    expect(again.artifactIdentity).toBe('first-build');
+    expect(again.tuningDomains.injected).toBeUndefined();
+    await writeUmaFixture(artifact, { build: 'second-build-longer' });
+    expect((await readUmaMetadata(artifact)).artifactIdentity).toBe('second-build-longer');
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});

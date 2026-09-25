@@ -1,0 +1,107 @@
+import { mkdirSync } from 'node:fs';
+import type { NativeRuntimeConfig } from '@sipphq/sipp-server';
+import { sippStoreDir } from './paths.js';
+
+export type SippNative = typeof import('@sipphq/sipp-server');
+
+/** Load the vendored CUDA binding; the backend is pinned rather than probed. */
+export async function loadSipp(): Promise<SippNative> {
+  process.env.SIPP_NODE_BACKEND = 'cuda';
+  delete process.env.NAPI_RS_NATIVE_LIBRARY_PATH;
+  const module = await import('@sipphq/sipp-server');
+  return ('default' in module ? module.default : module) as SippNative;
+}
+
+/** A client on the shared model registry, so registration hashes are reused across projects. */
+export function createClient(native: Pick<SippNative, 'SippClient'>): InstanceType<SippNative['SippClient']> {
+  const storageRoot = sippStoreDir();
+  mkdirSync(storageRoot, { recursive: true });
+  return new native.SippClient({ storageRoot });
+}
+
+/** Device memory Sipp keeps free beside a load at least: its default residency safety margin. */
+export const deviceMarginBytes = 512 * 2 ** 20;
+
+export interface GpuInfo {
+  ordinal: number; description: string; totalBytes: number; freeBytes: number;
+  /** Device bytes Sipp gives a Warp load now: free memory less the reserve Warp keeps beside a session. */
+  budgetBytes: number;
+  /** The OS can evict this device's memory (Windows under WDDM), so Warp keeps a sixth of it free. */
+  evictable?: boolean;
+}
+
+/** What newer Sipp builds export for Warp; the calls are absent from builds that predate them. */
+interface WarpQueries {
+  warpFeatures?(): string[];
+  warpDeviceBudget?(runtime?: NativeRuntimeConfig | null): { freeBytes: number; totalBytes: number; evictable: boolean; budgetBytes: number };
+}
+
+/** The Warp features the loaded Sipp build reports, such as `deployment-tuning`. */
+export function warpFeatures(native: WarpQueries): string[] {
+  return native.warpFeatures?.() ?? [];
+}
+
+/** Refuses UMA tuning a Sipp build would not apply, rather than loading defaults while claiming overrides. */
+export function assertWarpSupports(native: WarpQueries, load: WarpLoadSettings | undefined): void {
+  if (load?.tuning && Object.keys(load.tuning).length && !warpFeatures(native).includes('deployment-tuning')) {
+    throw new Error('This Sipp build cannot apply UMA tuning. Update the vendored Sipp (npm run vendor:sipp), or reset the tuning with /warp config <setting> reset.');
+  }
+}
+
+/**
+ * One CUDA device as Sipp reports it, with the device budget a Warp load gets there now. Builds without
+ * `warpDeviceBudget` budget the free memory less Sipp's margin.
+ */
+export function gpuInfo(native: Pick<SippNative, 'backendObservabilityJson'> & WarpQueries, ordinal = 0): GpuInfo {
+  const devices: { type: string; name?: string; description?: string; memoryTotalBytes: number; memoryFreeBytes: number }[] =
+    JSON.parse(native.backendObservabilityJson(true)).devices.filter((device: { type: string }) => device.type === 'GPU');
+  const gpu = devices.find(device => device.name === `CUDA${ordinal}`) ?? devices[ordinal];
+  if (!gpu) throw new Error(ordinal ? `Sipp reports no GPU ${ordinal}` : 'Sipp reports no GPU');
+  const description = gpu.description ?? gpu.name ?? `GPU ${ordinal}`;
+  if (!native.warpDeviceBudget) return { ordinal, description, totalBytes: gpu.memoryTotalBytes, freeBytes: gpu.memoryFreeBytes, budgetBytes: Math.max(0, gpu.memoryFreeBytes - deviceMarginBytes) };
+  let budget;
+  // A device with no more free memory than Warp's reserve has no budget at all; Sipp says so by throwing.
+  try { budget = native.warpDeviceBudget({ placement: { main_gpu: ordinal } }); }
+  catch { return { ordinal, description, totalBytes: gpu.memoryTotalBytes, freeBytes: gpu.memoryFreeBytes, budgetBytes: 0 }; }
+  return { ordinal, description, totalBytes: budget.totalBytes, freeBytes: budget.freeBytes, budgetBytes: budget.budgetBytes, evictable: budget.evictable };
+}
+
+/** Per-model load settings a catalog entry may state; they shape the session, so they are part of the load key. */
+export interface WarpLoadSettings {
+  /** Prefix-state pool bytes; `auto` leaves it to Sipp, absent means 0. */
+  kvCacheBytes?: number | 'auto';
+  /** Absent, Sipp budgets 1 GiB of host memory. */
+  hostMemoryBytes?: number;
+  /** CUDA device ordinal; absent means 0. */
+  gpu?: number;
+  /** Values for the UMA's declared tuning domains; a name left out takes the UMA default. */
+  tuning?: Record<string, number>;
+}
+
+export interface WarpLoadOptions extends WarpLoadSettings {
+  /** The served window; absent, Warp fits the largest one the device budget admits. */
+  contextWindow?: number;
+  /** Absent, Sipp budgets the device's free memory less the reserve Warp keeps. */
+  deviceMemoryBytes?: number;
+}
+
+/**
+ * The one Sipp runtime shape for a Warp endpoint, shared by fitting and loading so both size the same session.
+ *
+ * The prefix-state pool is off by default: the full f16 KV window already occupies nearly all of a 24 GiB
+ * card, and a settled-state pool cut short-prompt decode from ~75 to 15-40 tok/s in the 124,928-context
+ * comparison. Live continuation still reuses the resident prefix without it.
+ */
+export function warpRuntimeConfig(options: WarpLoadOptions): NativeRuntimeConfig {
+  const kvCacheBytes = options.kvCacheBytes ?? 0;
+  return {
+    ...(options.contextWindow === undefined ? {} : { context: { n_ctx: options.contextWindow } }),
+    ...(options.gpu ? { placement: { main_gpu: options.gpu } } : {}),
+    warp: {
+      ...(kvCacheBytes === 'auto' ? {} : { kv_cache_bytes: kvCacheBytes }),
+      ...(options.deviceMemoryBytes === undefined ? {} : { device_memory_bytes: options.deviceMemoryBytes }),
+      ...(options.hostMemoryBytes === undefined ? {} : { host_memory_bytes: options.hostMemoryBytes }),
+      ...(options.tuning && Object.keys(options.tuning).length ? { tuning: options.tuning } : {}),
+    },
+  };
+}
