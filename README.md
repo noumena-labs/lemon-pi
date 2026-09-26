@@ -1,14 +1,15 @@
 # Warp for Pi
 
 A [Pi](https://github.com/earendil-works/pi) package that runs sealed `.uma` models locally through the
-repository-vendored Sipp/Warp CUDA runtime. Stock Pi keeps its TUI, prompts, tools and sessions; Warp
-supplies inference. Requires Node >=22.19.0, Windows x64 and a CUDA-capable NVIDIA GPU.
+repository-vendored Sipp/Warp runtime. Stock Pi keeps its TUI, prompts, tools and sessions; Warp
+supplies inference. Requires Node >=22.19.0 and either Windows x64 with CUDA or macOS arm64 with Metal.
+Linux x64 GNU can be added from an internal CUDA build. Public Sipp packages do not contain the UMA API used here.
 
 ## Start here
 
 ```sh
 git lfs pull --include="vendor/sipp/**"
-npm run setup -- --artifact "D:\models\model.uma"   # or: npm run setup, then /warp hub in Pi
+npm run setup -- --artifact /path/to/model.uma   # or: npm run setup, then /warp hub in Pi
 npm run dev
 ```
 
@@ -201,8 +202,8 @@ npm run setup
 ```
 
 Setup refits every fitted window, because a new Sipp may budget GPU memory differently.
-`vendor:sipp` runs Sipp's Node packaging script (never a compiler), copies the staged wrapper and
-Windows CUDA packages, rewrites the platform dependency to a relative path, validates, and swaps in
+`vendor:sipp` runs Sipp's Node packaging script (never a compiler), merges the staged wrapper and
+native packages with existing vendored targets, rewrites their platform dependencies to relative paths, validates, and swaps in
 the replacement with rollback. `--staged --in-place` copies already staged packages when Windows
 denies the directory rename. The manifest records the source revision and dirty state. Native
 binaries use Git LFS; `.uma` files stay outside Git.

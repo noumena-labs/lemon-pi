@@ -1,5 +1,6 @@
 import { mkdtemp, mkdir, rm, writeFile, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { beforeAll, expect, it, vi } from 'vitest';
 import { paths, root, build, readJson, writeJson, checkNode, launchArguments, piEnvironment, dependenciesPresent } from '../scripts/lib/env.mjs';
@@ -9,6 +10,10 @@ import { writeUmaFixture } from './uma-fixture.ts';
 import { PiRpc } from '../scripts/lib/pi-rpc.mjs';
 
 beforeAll(async () => { await build(); });
+
+const hostTarget = process.platform === 'darwin' && process.arch === 'arm64' ? 'sipp-server-darwin-arm64'
+  : process.platform === 'win32' && process.arch === 'x64' ? 'sipp-server-win32-x64-msvc'
+    : process.platform === 'linux' && process.arch === 'x64' ? 'sipp-server-linux-x64-gnu' : undefined;
 
 async function temporary(action) {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-dev space-'));
@@ -22,11 +27,11 @@ async function temporary(action) {
 const gpuFit = () => vi.fn(async (_artifact, vramFraction) => ({ gpu: 'Test GPU', totalBytes: 16 * 2 ** 30, weightBytes: 4 * 2 ** 30, deviceBytes: 0, contextWindow: vramFraction < 0.75 ? 8192 : 16384 }));
 const quiet = () => [vi.spyOn(console, 'log').mockImplementation(() => {}), vi.spyOn(console, 'warn').mockImplementation(() => {})];
 
-it('sets up a fresh environment and preserves sessions and the catalog on repeat setup', async () => temporary(async location => {
+it.skipIf(!hostTarget || !existsSync(path.join(root, 'vendor/sipp', hostTarget)))('sets up a fresh environment and preserves sessions and the catalog on repeat setup', async () => temporary(async location => {
   const spies = quiet();
   try {
     const artifact = path.join(location.root, 'fixture.uma');
-    await writeUmaFixture(artifact);
+    await writeUmaFixture(artifact, { backend: process.platform === 'darwin' ? 'metal' : 'cuda' });
     const fit = gpuFit();
     expect(await setup(location, { artifact }, fit)).toBe(0);
     expect(fit).toHaveBeenLastCalledWith(artifact, 0.75, {});

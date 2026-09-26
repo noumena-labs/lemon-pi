@@ -58,11 +58,15 @@
   },
   "dependencies": {
     "@sipphq/sipp-server": "file:vendor/sipp/sipp-server",
-    "@sipphq/sipp-server-win32-x64-msvc": "file:vendor/sipp/sipp-server-win32-x64-msvc",
     "@noble/hashes": "2.0.1"
   },
   "bundleDependencies": [
     "@sipphq/sipp-server",
+    "@sipphq/sipp-server-darwin-arm64",
     "@sipphq/sipp-server-win32-x64-msvc"
-  ]
+  ],
+  "optionalDependencies": {
+    "@sipphq/sipp-server-darwin-arm64": "file:vendor/sipp/sipp-server-darwin-arm64",
+    "@sipphq/sipp-server-win32-x64-msvc": "file:vendor/sipp/sipp-server-win32-x64-msvc"
+  }
 }

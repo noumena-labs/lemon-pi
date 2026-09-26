@@ -26,7 +26,9 @@ export async function resolvePull(spec: string, options: { revision?: string; mo
 
 /** Whether an artifact's weights can load on this GPU, judged from sealed metadata before any download. */
 export function fitVerdict(metadata: UmaMetadata, gpu: GpuInfo | undefined): FitVerdict {
-  if (metadata.backend !== 'cuda') return { level: 'refuse', message: `The artifact targets ${metadata.backend}; this build runs CUDA only.` };
+  const supported = metadata.backend === 'metal' ? process.platform === 'darwin' && process.arch === 'arm64'
+    : metadata.backend === 'cuda' && ((process.platform === 'win32' || process.platform === 'linux') && process.arch === 'x64');
+  if (!supported) return { level: 'refuse', message: `The artifact targets ${metadata.backend}; this host needs a matching vendored Warp runtime.` };
   if (!gpu) return { level: 'warn', message: `Weights ${gib(metadata.weightBytes)}; the GPU was not checked.` };
   // Warp keeps a reserve free beside a session: what the free memory is above the budget a load gets now.
   const reserve = Math.max(deviceMarginBytes, gpu.freeBytes - gpu.budgetBytes);

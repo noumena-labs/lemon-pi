@@ -59,6 +59,14 @@ it('rejects unsupported tools/backend, missing finish status and load failures',
   expect(h.remove).not.toHaveBeenCalled();
   await h.runtime.dispose(); expect(h.remove).toHaveBeenCalledTimes(1);
 });
+it('loads a Metal UMA through the Metal Sipp binding', async () => {
+  const metal = { ...configuration, backend: 'metal' as const, metadata: { ...configuration.metadata, backend: 'metal' } };
+  const h = harness(metal);
+  h.native.getActiveBackend = () => 'metal';
+  expect(h.runtime.identity.backend).toBe('metal');
+  await h.runtime.generate(request, { signal: new AbortController().signal, onEvent: vi.fn() });
+  await h.runtime.dispose();
+});
 it('explains a native UMA seal mismatch without suggesting catalog changes', async () => {
   const h = harness(), options = { signal: new AbortController().signal, onEvent: vi.fn() };
   const declared = '5fcb94af48d39234c178e354ed0689004f6912897de05f2cb93776689edd7a4a';

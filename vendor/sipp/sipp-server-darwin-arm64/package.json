@@ -1,0 +1,33 @@
+{
+  "cpu": [
+    "arm64"
+  ],
+  "description": "Native macOS arm64 binaries for Sipp Node.js server bindings",
+  "files": [
+    "native",
+    "LICENSE",
+    "README.md"
+  ],
+  "keywords": [
+    "ai",
+    "gguf",
+    "llm",
+    "native",
+    "sipp"
+  ],
+  "license": "Apache-2.0",
+  "name": "@sipphq/sipp-server-darwin-arm64",
+  "os": [
+    "darwin"
+  ],
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com",
+    "access": "restricted"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/noumena-labs/Sipp.git",
+    "directory": "lib/node"
+  },
+  "version": "0.1.0"
+}

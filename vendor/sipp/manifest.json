@@ -1,14 +1,17 @@
 {
-  "schema": 1,
-  "sourceRevision": "500d99610c3a943a5b73ff7cea82044866a10466",
+  "schema": 2,
+  "sourceRevision": "a57dc7b364c9bbabd1562eb49ed7612a938389eb",
   "sourceDirty": true,
-  "sourceStateRecordedAt": "2026-09-25T04:12:38.934Z",
+  "sourceStateRecordedAt": "2026-09-25T13:47:27.156Z",
   "importMode": "restaged",
   "provenanceNote": "Source checkout state recorded at import; not proof of binary build revision.",
-  "platform": "win32-x64-msvc",
-  "backend": "cuda",
+  "targets": [
+    "sipp-server-darwin-arm64",
+    "sipp-server-win32-x64-msvc"
+  ],
   "versions": {
     "sipp-server": "0.1.0",
+    "sipp-server-darwin-arm64": "0.1.0",
     "sipp-server-win32-x64-msvc": "0.1.0"
   }
 }
