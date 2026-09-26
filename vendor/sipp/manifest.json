@@ -1,9 +1,9 @@
 {
   "schema": 1,
-  "sourceRevision": "500d99610c3a943a5b73ff7cea82044866a10466",
+  "sourceRevision": "a57dc7b364c9bbabd1562eb49ed7612a938389eb",
   "sourceDirty": true,
-  "sourceStateRecordedAt": "2026-09-25T04:12:38.934Z",
-  "importMode": "restaged",
+  "sourceStateRecordedAt": "2026-09-26T01:52:47.695Z",
+  "importMode": "existing-staged-packages",
   "provenanceNote": "Source checkout state recorded at import; not proof of binary build revision.",
   "platform": "win32-x64-msvc",
   "backend": "cuda",
