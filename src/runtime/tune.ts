@@ -64,7 +64,7 @@ export async function measureTuning(artifactPath: string, contextWindow: number,
       // One warm-up turn, then the measured rounds. Each round is a fresh conversation, so none reuses another's state.
       for (let round = 0; round <= rounds; round++) {
         options.signal?.throwIfAborted();
-        const run = client.chat({ endpoint, messages: [{ role: 'user', content: prompt }], options: { maxTokens }, local: { contextKey: `tune-${round}` } });
+        const run = client.chat([{ role: 'user', content: prompt }], { endpoint, maxTokens, contextKey: `tune-${round}` });
         const cancel = () => run.cancel('caller_cancelled');
         options.signal?.addEventListener('abort', cancel, { once: true });
         try {

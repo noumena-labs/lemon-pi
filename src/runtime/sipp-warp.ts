@@ -52,11 +52,11 @@ export class SippWarpRuntime implements WarpRuntime {
     if (request.tools.length && !this.capabilities.tools) throw new Error('This UMA artifact declares no tool-call family; structured tools are unavailable');
     if (!Number.isSafeInteger(request.maxTokens) || request.maxTokens < 1 || request.maxTokens > configuration.model.maxTokens) throw new Error('Invalid Warp output limit');
   }
-  private chatRequest(request: WarpRequest) {
-    return { messages: toSippMessages(request), emitTokens: true,
+  /** What the template renders: the conversation, the offered tools and whether the model reasons. */
+  private chatInput(request: WarpRequest) {
+    return { messages: toSippMessages(request),
       ...(request.tools.length && request.toolChoice !== 'none' ? { tools: request.tools } : {}),
-      ...(this.capabilities.thinking && this.capabilities.thinkingSwitchable ? { reasoning: request.thinking !== undefined } : {}),
-      options: { maxTokens: request.maxTokens, temperature: request.temperature } };
+      ...(this.capabilities.thinking && this.capabilities.thinkingSwitchable ? { reasoning: request.thinking !== undefined } : {}) };
   }
   private guard(signal: AbortSignal): void {
     signal.throwIfAborted();
@@ -114,9 +114,10 @@ export class SippWarpRuntime implements WarpRuntime {
     signal.addEventListener('abort', cancel, { once: true });
     try {
       await this.initialize(signal);
-      const sippRequest = this.chatRequest(request);
-      diagnosticTrace('sipp-request', { configuration: this.configuration, request: sippRequest }, traceId);
-      const run = this.client!.chat({ ...sippRequest, endpoint: this.endpoint });
+      const input = this.chatInput(request);
+      const options = { emitTokens: true, maxTokens: request.maxTokens, temperature: request.temperature };
+      diagnosticTrace('sipp-request', { configuration: this.configuration, request: { input, options } }, traceId);
+      const run = this.client!.chat(input, { ...options, endpoint: this.endpoint });
       this.run = run;
       const response = run.response;
       void response.catch(() => {});
