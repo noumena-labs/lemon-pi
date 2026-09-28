@@ -20,9 +20,9 @@ export function deviceBudget(totalBytes: number, weightBytes: number, fraction: 
 /** Fits the largest window into the budget on the entry's GPU, with the same load settings a later load uses. */
 export async function fitContext(artifactPath: string, fraction: number, load: WarpLoadSettings = {}) {
   const metadata = await readUmaMetadata(artifactPath);
-  if (metadata.backend !== 'cuda') throw new Error('The UMA must target CUDA');
-  const sipp = await loadSipp();
-  if (sipp.getActiveBackend() !== 'cuda') throw new Error('Sipp backend mismatch: CUDA required');
+  if (metadata.backend !== 'cuda' && metadata.backend !== 'metal') throw new Error('The UMA must target CUDA or Metal');
+  const sipp = await loadSipp(metadata.backend);
+  if (sipp.getActiveBackend() !== metadata.backend) throw new Error(`Sipp backend mismatch: ${metadata.backend} required`);
   assertWarpSupports(sipp, load);
   const gpu = gpuInfo(sipp, load.gpu);
   const weightBytes = metadata.weightBytes;

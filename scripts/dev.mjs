@@ -63,7 +63,7 @@ export async function setupChoices(location, options, ask, importSipp = vendorSi
     } catch (error) { console.log(`Cannot read existing UMA configuration: ${error.message}`); }
   }
   if (hasLibrary && !await confirm('Add or reconfigure a UMA in the library?', ask)) return selected;
-  const answer = (await ask('Local CUDA UMA path (blank keeps current configuration): ')).trim();
+  const answer = (await ask('Local CUDA or Metal UMA path (blank keeps current configuration): ')).trim();
   const artifact = answer.replace(/^"(.*)"$/, '$1');
   if (artifact) selected.artifact = path.resolve(artifact);
   return selected;

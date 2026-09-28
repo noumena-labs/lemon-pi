@@ -26,7 +26,12 @@ it('loads local descriptor paths and rejects network sources or incorrect backen
       await expect(readConfiguration(file)).rejects.toThrow('local file');
     }
     await writeOne(file, { ...config, backend: 'cpu' });
-    await expect(readConfiguration(file)).rejects.toThrow('cuda');
+    await expect(readConfiguration(file)).rejects.toThrow('cuda or metal');
+    await writeUmaFixture(path.join(dir, 'model.uma'), { backend: 'metal' });
+    await writeOne(file, { ...config, backend: 'metal' });
+    expect((await readConfiguration(file)).backend).toBe('metal');
+    await writeOne(file, config);
+    await expect(readConfiguration(file)).rejects.toThrow('does not match UMA target');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 

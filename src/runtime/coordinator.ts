@@ -8,7 +8,7 @@ import { SippWarpRuntime } from './sipp-warp.js';
  * (an ID, an output limit, an unchanged reload) keep it instead of paying another load.
  */
 export class WarpRuntimeCoordinator implements WarpRuntime {
-  readonly identity = { engine: 'Warp', backend: 'cuda' };
+  get identity() { return { engine: 'Warp', backend: this.resident?.runtime.identity.backend ?? this.configurations.values().next().value?.backend ?? 'cuda' }; }
   readonly capabilities = { tools: false, thinking: false };
   private configurations = new Map<string, WarpConfiguration>();
   private resident?: { key: string; id: string; runtime: WarpRuntime };
