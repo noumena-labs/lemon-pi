@@ -21,6 +21,18 @@ sipp build node --backend cpu && node examples/node/query.mjs <model.gguf> "Expl
 if the launcher is not active.
 
 Set `SIPP_NODE_BACKEND=cpu|vulkan|cuda|metal` to choose a native backend.
+When the default `auto` selection skips an unavailable GPU backend, subscribe
+at startup to receive the structured warning:
+
+```ts
+import { onFallback } from '@sipphq/sipp-server';
+
+const unsubscribe = onFallback((event) => {
+  console.info(event.detail, `Using ${event.fallbackTo}.`);
+});
+```
+
+Call `unsubscribe()` when the application no longer needs backend notices.
 
 ## Local GGUF Query
 
@@ -41,11 +53,11 @@ await client.add(
   })
 );
 
-const run = client.query({
-  prompt: 'Explain Sipp in one sentence.',
+const run = client.query('Explain Sipp in one sentence.', {
   emitTokens: true,
-  options: { maxTokens: 64, temperature: 0.7 },
-  local: { contextKey: 'node-local' },
+  maxTokens: 64,
+  temperature: 0.7,
+  contextKey: 'node-local',
 });
 
 let streamed = '';
@@ -87,7 +99,7 @@ export async function handleQuery(request: Request): Promise<Response> {
         value: process.env.SIPP_GATEWAY_TOKEN!,
       },
     }));
-    const run = client.query({ ...decoded.request, endpoint });
+    const run = client.query(decoded.input, { ...decoded.options, endpoint });
     return decoded.stream
       ? gatewayTextStreamResponse(run)
       : Response.json(

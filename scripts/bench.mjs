@@ -59,7 +59,7 @@ function execute(program, args, cwd) {
 
 async function measure(client, endpoint, prompt, tokens, emitTokens) {
   const started = performance.now();
-  const run = client.chat({ endpoint, messages: [{ role: 'user', content: prompt }], options: { maxTokens: tokens, temperature: 0 }, emitTokens });
+  const run = client.chat([{ role: 'user', content: prompt }], { endpoint, maxTokens: tokens, temperature: 0, emitTokens });
   let firstMs, batches = 0;
   if (emitTokens) for await (const batch of run.tokens) {
     if (firstMs === undefined && batch.text) firstMs = performance.now() - started;
@@ -133,7 +133,7 @@ async function main() {
     try {
       for (const name of opts.cases) {
         const promptFile = prompts.get(name), prompt = cases[name];
-        const budget = await client.prepareChat({ endpoint, messages: [{ role: 'user', content: prompt }], options: { maxTokens: opts.tokens } });
+        const budget = await client.prepareChat([{ role: 'user', content: prompt }], { endpoint, maxTokens: opts.tokens });
         if (!budget.fits) {
           console.log(JSON.stringify({ stage: 'skipped', case: name, context, reason: 'prompt and output do not fit', promptTokens: budget.inputTokens }));
           continue;
