@@ -30,7 +30,7 @@ export async function fitContext(artifactPath: string, fraction: number, load: W
   const client = createClient(sipp);
   try {
     const endpoint = await client.add('pi-warp-fit', sipp.Endpoint.local(await client.models.add([artifactPath]), { runtime: warpRuntimeConfig({ ...load, deviceMemoryBytes: deviceBytes }) }));
-    const { contextWindow } = await client.prepareChat({ endpoint, messages: [{ role: 'user', content: 'fit' }], options: { maxTokens: 1 } });
+    const { contextWindow } = await client.prepareChat([{ role: 'user', content: 'fit' }], { endpoint, maxTokens: 1 });
     return { gpu: gpu.description, totalBytes: gpu.totalBytes, weightBytes, deviceBytes, contextWindow };
   } finally { await client.remove('pi-warp-fit').catch(() => {}); }
 }

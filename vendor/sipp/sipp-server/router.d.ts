@@ -1,8 +1,9 @@
 import type {
-  SippChatRequest,
-  SippEmbedRequest,
+  ChatInput,
+  EmbedOptions,
   SippEmbeddingResponse,
-  SippQueryRequest,
+  QueryInput,
+  QueryOptions,
   SippTextResponse,
   SippTextRun,
 } from './index'
@@ -13,6 +14,19 @@ export type ActiveNodeBackend = 'cpu' | 'cuda' | 'metal' | 'vulkan'
 
 /** Return the backend selected for the currently loaded native binding. */
 export declare function getActiveBackend(): ActiveNodeBackend
+
+/** Structured warning emitted when automatic backend selection downgrades. */
+export interface FallbackEvent {
+  readonly type: 'fallback-warning'
+  readonly kind: 'backend'
+  readonly detail: string
+  readonly fallbackTo: ActiveNodeBackend
+}
+
+/** Subscribe to automatic backend fallback warnings. */
+export declare function onFallback(
+  listener: (event: FallbackEvent) => void
+): () => void
 
 /** Error raised while decoding or formatting the first-party gateway profile. */
 export declare class GatewayProfileError extends Error {
@@ -29,21 +43,24 @@ export declare class GatewayProfileError extends Error {
 export interface GatewayDecodedQuery {
   readonly target: string
   readonly stream: boolean
-  readonly request: SippQueryRequest
+  readonly input: QueryInput
+  readonly options: QueryOptions
 }
 
 /** Chat request decoded from the first-party gateway JSON profile. */
 export interface GatewayDecodedChat {
   readonly target: string
   readonly stream: boolean
-  readonly request: SippChatRequest
+  readonly input: ChatInput
+  readonly options: QueryOptions
 }
 
 /** Embedding request decoded from the first-party gateway JSON profile. */
 export interface GatewayDecodedEmbed {
   readonly target: string
   readonly stream: false
-  readonly request: SippEmbedRequest
+  readonly input: string
+  readonly options: EmbedOptions
 }
 
 /** Token usage encoded with first-party gateway snake_case field names. */

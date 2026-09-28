@@ -9,7 +9,7 @@ function harness(config: WarpConfiguration = configuration) {
   const addModel = vi.fn(async () => ({ id: 'managed' })), add = vi.fn(async () => ({}));
   type Response = { text: string; thinking?: string; toolCalls?: { id: string; name: string; arguments: Record<string, unknown> }[]; finishReason: string; usage: { outputTokens: number } };
   type Run = { cancel: typeof cancel; response: Promise<Response>; tokens: AsyncIterable<{ kind?: string; text: string }> };
-  const chat = vi.fn((_request: unknown): Run => ({ cancel, response: Promise.resolve({ text: 'hello!', thinking: '', toolCalls: [], finishReason: 'stop', usage: { outputTokens: 2 } }), tokens: (async function* () { yield { kind: 'text', text: 'hello' }; })() }));
+  const chat = vi.fn((_input: unknown, _options?: unknown): Run => ({ cancel, response: Promise.resolve({ text: 'hello!', thinking: '', toolCalls: [], finishReason: 'stop', usage: { outputTokens: 2 } }), tokens: (async function* () { yield { kind: 'text', text: 'hello' }; })() }));
   const native = { SippClient: class { models = { add: addModel }; add = add; remove = remove; chat = chat; }, Endpoint: { local }, getActiveBackend: () => 'cuda' } as unknown as SippModule;
   const load = vi.fn(async () => native);
   return { runtime: new SippWarpRuntime(config, load), load, native, cancel, remove, local, addModel, add, chat };
@@ -29,7 +29,8 @@ it('uses the shipped loading/chat API, preserves history, reconciles final text,
   const h = harness(), onEvent = vi.fn(), signal = new AbortController().signal;
   expect(await h.runtime.generate(request, { signal, onEvent })).toEqual({ stopReason: 'stop', usage: { outputTokens: 2 } });
   expect(h.local).toHaveBeenCalledWith({ id: 'managed' }, { runtime: { context: { n_ctx: 8192 }, warp: { kv_cache_bytes: 0 } } });
-  expect(h.chat).toHaveBeenCalledWith(expect.objectContaining({ messages: [{ role: 'system', content: 'system' }, { role: 'user', content: 'hello' }, { role: 'assistant', content: 'hi' }, { role: 'user', content: 'again' }] }));
+  expect(h.chat).toHaveBeenCalledWith(expect.objectContaining({ messages: [{ role: 'system', content: 'system' }, { role: 'user', content: 'hello' }, { role: 'assistant', content: 'hi' }, { role: 'user', content: 'again' }] }),
+    expect.objectContaining({ endpoint: expect.anything(), emitTokens: true }));
   expect(onEvent.mock.calls.map(call => call[0].delta).join('')).toBe('hello!');
   await h.runtime.generate(request, { signal, onEvent }); expect(h.load).toHaveBeenCalledTimes(1);
   await h.runtime.dispose(); await h.runtime.dispose(); expect(h.remove).toHaveBeenCalledTimes(1);
@@ -133,7 +134,7 @@ it('carries tools, calls and results to Sipp and hands calls and reasoning back 
     { role: 'user', content: 'Read m.txt' },
     { role: 'assistant', content: 'Reading.', thinking: 'plan', toolCalls: [{ id: 'call-1', name: 'read', arguments: { path: 'm.txt' } }] },
     { role: 'tool', content: 'marker: 42', toolCallId: 'call-1', toolName: 'read' },
-  ] }));
+  ] }), expect.anything());
   const events = onEvent.mock.calls.map(call => call[0]);
   expect(events).toEqual([{ type: 'thinking', delta: 'need the file' }, { type: 'text', delta: 'Reading.' },
     { type: 'tool-call', id: 'call-2', name: 'read', arguments: { path: 'm.txt' } }]);
@@ -143,7 +144,7 @@ it('carries tools, calls and results to Sipp and hands calls and reasoning back 
 it('turns reasoning off when Pi sends no level', async () => {
   const h = harness(declaring), options = { signal: new AbortController().signal, onEvent: vi.fn() };
   await h.runtime.generate(request, options);
-  expect(h.chat).toHaveBeenLastCalledWith(expect.objectContaining({ reasoning: false }));
+  expect(h.chat).toHaveBeenLastCalledWith(expect.objectContaining({ reasoning: false }), expect.anything());
   await h.runtime.dispose();
 });
 
@@ -183,7 +184,7 @@ it('preserves nested schemas and multiple calls, and explicitly marks failed too
   const calls = [{ id: 'a', name: 'read', arguments: { items: [{ path: 'x' }] } }, { id: 'b', name: 'read', arguments: { items: [{ path: 'y' }] } }];
   h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () {})(), response: Promise.resolve({ text: '', toolCalls: calls, finishReason: 'tool_use', usage: { outputTokens: 1 } }) }));
   await h.runtime.generate({ ...request, tools, messages: [{ role: 'toolResult', toolCallId: 'old', toolName: 'read', content: [{ type: 'text', text: 'ENOENT' }], isError: true }] }, { signal: new AbortController().signal, onEvent });
-  expect(h.chat).toHaveBeenCalledWith(expect.objectContaining({ tools, messages: expect.arrayContaining([{ role: 'tool', toolCallId: 'old', toolName: 'read', content: '[Tool execution failed]\nENOENT' }]) }));
+  expect(h.chat).toHaveBeenCalledWith(expect.objectContaining({ tools, messages: expect.arrayContaining([{ role: 'tool', toolCallId: 'old', toolName: 'read', content: '[Tool execution failed]\nENOENT' }]) }), expect.anything());
   expect(onEvent.mock.calls.map(call => call[0])).toEqual(calls.map(call => ({ type: 'tool-call', ...call })));
   await h.runtime.dispose();
 });

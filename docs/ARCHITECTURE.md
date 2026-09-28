@@ -101,7 +101,8 @@ as stream errors. No fallback runtime or model download is used.
 
 - `new SippClient()`, `client.models.add([umaPath])`, `Endpoint.local(model, { runtime })` and
   `client.add(id, endpoint)`; `client.remove(id)` releases the endpoint.
-- `client.chat({ endpoint, messages, tools, reasoning, options: { maxTokens, temperature }, emitTokens: true })`.
+- `client.chat({ messages, tools, reasoning }, { endpoint, maxTokens, temperature, emitTokens: true })`: the input
+  is what the template renders, the options how the run goes. `client.prepareChat` takes the same arguments.
   `run.tokens` yields `text`/`thinking` batches; `run.response` carries final text, thinking,
   `toolCalls`, `finishReason` (`stop`, `length`, `tool_use`), usage and `localStats`.
 - `run.cancel('caller_cancelled')` cancels. `getActiveBackend()` verifies CUDA after pinning

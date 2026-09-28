@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Runs a native/GPU command under RAM, VRAM and wall-time limits, and kills its whole process tree on a breach.
 // An unguarded native run once exhausted system memory and froze the machine; every GPU check goes through this.
-import { spawn, execFile } from 'node:child_process';
+import { spawn, execFile, execFileSync } from 'node:child_process';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,6 +50,21 @@ function queryGpu() {
   });
 }
 
+/**
+ * RAM the system can hand out now. On macOS `os.freemem()` counts only untouched pages, so it falls to ~0 as
+ * soon as a mapped model fills the file cache; the kernel's own measure (`memory_pressure`'s free percentage)
+ * counts that cache as reclaimable.
+ */
+export function availableRamBytes() {
+  if (process.platform === 'darwin') {
+    try {
+      const level = Number(execFileSync('sysctl', ['-n', 'kern.memorystatus_level'], { encoding: 'utf8', timeout: 2000 }));
+      if (Number.isFinite(level) && level >= 0 && level <= 100) return Math.floor(os.totalmem() * level / 100);
+    } catch { /* Fall back to the untouched pages. */ }
+  }
+  return os.freemem();
+}
+
 function killTree(child) {
   if (child.exitCode !== null || child.pid === undefined) return;
   if (process.platform === 'win32') execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
@@ -68,7 +83,7 @@ export async function runGuarded(options) {
   const shell = process.platform === 'win32' && file !== process.execPath && !/\.(exe|com)$/i.test(file);
   const quoted = shell ? args.map(arg => /[\s"&|<>^]/.test(arg) ? `"${arg.replace(/"/g, '\\"')}"` : arg) : args;
   const child = spawn(file, quoted, { stdio: 'inherit', shell, detached: process.platform !== 'win32' });
-  let breach, lowVram = 0, gpuPending = false, peakVramBytes = 0, minRamBytes = os.freemem();
+  let breach, lowVram = 0, gpuPending = false, peakVramBytes = 0, minRamBytes = availableRamBytes();
   const stop = reason => {
     if (breach) return;
     breach = reason;
@@ -78,7 +93,7 @@ export async function runGuarded(options) {
   };
   const started = Date.now();
   const ram = setInterval(() => {
-    const free = os.freemem();
+    const free = availableRamBytes();
     minRamBytes = Math.min(minRamBytes, free);
     if (free < options.minFreeRamBytes) stop(`free RAM ${(free / 2 ** 30).toFixed(2)} GiB below ${(options.minFreeRamBytes / 2 ** 30).toFixed(2)} GiB`);
     if (Date.now() - started > options.timeoutMs) stop(`timeout after ${Math.round(options.timeoutMs / 1000)} s`);
@@ -90,7 +105,7 @@ export async function runGuarded(options) {
     gpuPending = false;
     if (!gpu) return;
     peakVramBytes = Math.max(peakVramBytes, gpu.usedBytes);
-    record({ event: 'sample', freeRamBytes: os.freemem(), vramUsedBytes: gpu.usedBytes, vramTotalBytes: gpu.totalBytes });
+    record({ event: 'sample', freeRamBytes: availableRamBytes(), vramUsedBytes: gpu.usedBytes, vramTotalBytes: gpu.totalBytes });
     lowVram = gpu.totalBytes - gpu.usedBytes < options.minFreeVramBytes ? lowVram + 1 : 0;
     if (lowVram >= 3) stop(`free VRAM below ${(options.minFreeVramBytes / 2 ** 20).toFixed(0)} MiB for 3 samples`);
   }, 1000);
