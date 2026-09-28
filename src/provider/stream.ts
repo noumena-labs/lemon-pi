@@ -59,7 +59,9 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         }
         if (busy) throw new Error('Warp generation is already running; concurrent requests are unsupported');
         if (unavailableReason) throw new Error(unavailableReason);
-        if (options.deferred || options.thinkingBudgets) throw new Error('Unsupported capability: deferred generation or thinking budgets');
+        // Pi passes the thinking budgets from its settings on every turn, whichever provider is in use. Warp thinks
+        // at the model's default, without graded effort, so it has no budget to apply and ignores them.
+        if (options.deferred) throw new Error('Unsupported capability: deferred generation');
         busy = true;
         ownsLease = true;
         controller = new AbortController();

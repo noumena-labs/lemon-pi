@@ -10,7 +10,7 @@ import { FakeRuntime } from './fake-runtime.js';
 import { parseRepoSpec, searchModels } from '../src/hub/hf-api.js';
 import { readRemoteUmaMetadata } from '../src/hub/remote-uma.js';
 import { downloadFile } from '../src/hub/download.js';
-import { partialPath } from '../src/hub/models-dir.js';
+import { modelPath, partialPath } from '../src/hub/models-dir.js';
 import { readUmaMetadata } from '../src/runtime/uma.js';
 import { umaFixture } from './uma-fixture.js';
 import { fixtureRevision, startHubFixture, type HubFixture } from './hf-server.js';
@@ -44,6 +44,9 @@ it('parses repository specs and lists only repositories with .uma files', async 
   expect(parseRepoSpec('hf://noumenalabs/variants-uma/q8/tiny-q8-cuda.uma')).toEqual({ repo: 'noumenalabs/variants-uma', file: 'q8/tiny-q8-cuda.uma' });
   expect(() => parseRepoSpec('noumenalabs')).toThrow('Expected');
   expect(() => parseRepoSpec('noumenalabs/tiny-uma/../escape.uma')).toThrow('Not a repository');
+  // A models folder at a drive or filesystem root already ends with the separator.
+  const root = path.parse(dir).root;
+  expect(modelPath(root, 'noumenalabs/tiny-uma', 'tiny-cuda.uma')).toBe(path.join(root, 'noumenalabs', 'tiny-uma', 'tiny-cuda.uma'));
   expect((await searchModels()).map(repo => repo.id).sort()).toEqual(['noumenalabs/large-uma', 'noumenalabs/tiny-uma', 'noumenalabs/variants-uma']);
   const { service: catalog } = await service();
   expect(await executeWarpCommand(['hub', 'tiny'], catalog, { cwd: dir })).toContain('noumenalabs/tiny-uma: tiny-cuda.uma');
@@ -78,11 +81,23 @@ it('downloads, resumes a dropped transfer, restarts when ranges are ignored, and
   expect(JSON.parse(await readFile(`${target}.json`, 'utf8'))).toMatchObject({ repo: 'noumenalabs/large-uma', sha256, size: large.length });
   // A server that ignores Range on resume sends everything again; the partial is replaced, not appended.
   const second = path.join(dir, 'models/second.uma');
-  await writeFile(partialPath(second), large.subarray(0, 1000));
+  hub.faults.dropAfter = 2 ** 20;
+  await expect(downloadFile({ ...options, target: second })).rejects.toThrow();
+  delete hub.faults.dropAfter;
   hub.faults.ignoreRange = true;
   await downloadFile({ ...options, target: second });
   expect(Buffer.compare(await readFile(second), large)).toBe(0);
   delete hub.faults.ignoreRange;
+  // A partial of other bytes (another revision, or a file updated since) is started over, never spliced.
+  const fourth = path.join(dir, 'models/fourth.uma');
+  hub.faults.dropAfter = 2 ** 20;
+  await expect(downloadFile({ ...options, target: fourth, sha256: 'f'.repeat(64) })).rejects.toThrow();
+  delete hub.faults.dropAfter;
+  const resumed = new Set<string>();
+  await downloadFile({ ...options, target: fourth, onProgress: progress => { resumed.add(progress.phase); } });
+  expect(resumed).toEqual(new Set(['downloading']));
+  expect(Buffer.compare(await readFile(fourth), large)).toBe(0);
+  await expect(stat(`${partialPath(fourth)}.json`)).rejects.toThrow();
   hub.faults.corrupt = true;
   const third = path.join(dir, 'models/third.uma');
   await expect(downloadFile({ ...options, target: third })).rejects.toThrow('does not match its published sha256');

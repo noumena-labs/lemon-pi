@@ -59,6 +59,8 @@ export const preloadModes: Record<string, string> = {
 };
 export const settingNames = Object.keys(modelSettings);
 
+/** A record's own entry. Setting names are typed by people, and `constructor` must not find Object's. */
+const own = <T>(record: Record<string, T>, key: string): T | undefined => Object.hasOwn(record, key) ? record[key] : undefined;
 const count = (value: number) => value.toLocaleString('en-US');
 const gibibytes = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
 
@@ -198,12 +200,18 @@ export class WarpCatalogService {
    */
   resolve(reference: string): number {
     const models = this.current.document.models;
-    if (/^[1-9]\d*$/.test(reference) && Number(reference) <= models.length) return Number(reference) - 1;
+    const numbered = /^[1-9]\d*$/.test(reference);
+    if (numbered && Number(reference) <= models.length) return Number(reference) - 1;
+    // IDs are unique, and dialogs and Pi pass them back. A second build of a family takes the family name plus
+    // a hash, so the first build's ID is also the name both share: the ID must still name the first alone.
+    const identified = models.findIndex(entry => entry.id === reference);
+    if (identified >= 0) return identified;
     const wanted = reference.toLowerCase();
     const keys = models.map((entry, index) => [entry.id, this.name(index), path.basename(entry.artifactPath), path.basename(entry.artifactPath, '.uma')]
       .filter((key): key is string => !!key).map(key => key.toLowerCase()));
     const exact = keys.flatMap((names, index) => names.includes(wanted) ? [index] : []);
-    const matches = exact.length ? exact : keys.flatMap((names, index) => names.some(name => name.includes(wanted)) ? [index] : []);
+    // A number past the list names a downloaded file (`/warp models` numbers them next), not a fragment of a name.
+    const matches = exact.length || numbered ? exact : keys.flatMap((names, index) => names.some(name => name.includes(wanted)) ? [index] : []);
     if (matches.length === 1) return matches[0]!;
     if (!matches.length) throw new Error(`No Warp model matches "${reference}". ${models.length ? `Models: ${models.map((_entry, index) => `${index + 1}. ${this.reference(index)}`).join(', ')}` : 'Add one with /warp models add <file.uma>, or find one with /warp hub.'}`);
     throw new Error(`"${reference}" matches several models: ${matches.map(index => `${index + 1}. ${this.reference(index)}`).join(', ')}. Use its number or file name.`);
@@ -275,7 +283,7 @@ export class WarpCatalogService {
   async tuningChange(id: string, name: string, value: number | null): Promise<ModelChanges> {
     const entry = this.current.document.models[this.resolve(id)]!;
     const metadata = await readUmaMetadata(this.artifact(entry));
-    if (!(name in metadata.tuningDomains)) throw new Error(`Unknown setting ${name}; settings: ${[...settingNames, ...Object.keys(metadata.tuningDomains).sort()].join(', ')}`);
+    if (!own(metadata.tuningDomains, name)) throw new Error(`Unknown setting ${name}; settings: ${[...settingNames, ...Object.keys(metadata.tuningDomains).sort()].join(', ')}`);
     if (value === null) return { tuning: { [name]: null } };
     validateTuning({ [name]: value }, metadata);
     return { tuning: withoutDefaults({ [name]: value }, metadata) };
@@ -337,7 +345,7 @@ export class WarpCatalogService {
   async describeOption(id: string, name: string, command = '/warp config'): Promise<string> {
     const index = this.resolve(id), entry = this.current.document.models[index]!;
     const metadata = await readUmaMetadata(this.artifact(entry));
-    const guide = modelSettings[name];
+    const guide = own(modelSettings, name);
     if (guide) {
       const fitted = entry.vramFraction !== undefined;
       const refit = guide.refits === 'set' || (guide.refits === 'fitted' && fitted);
@@ -351,7 +359,7 @@ export class WarpCatalogService {
         ...(name === 'context' && fitted ? ['Setting a window stops fitting; resetting it refits (a load).'] : []),
         `Change: ${command} ${name} <value>${name === 'path' ? '' : ` · reset: ${command} ${name} reset`}`].join('\n');
     }
-    const domain = metadata.tuningDomains[name];
+    const domain = own(metadata.tuningDomains, name);
     if (!domain) throw new Error(`Unknown setting ${name}; settings: ${settingNames.join(', ')}`);
     const guidance = tuningGuidance(metadata, name);
     const values = guidance?.values ? Object.entries(guidance.values)
@@ -386,7 +394,7 @@ export class WarpCatalogService {
     if (name === 'host-memory') return entry.hostMemoryBytes === undefined ? '1 GiB (default)' : gibibytes(entry.hostMemoryBytes);
     if (name === 'gpu') return String(entry.gpu ?? 0);
     if (name === 'path') return entry.artifactPath;
-    const domain = config?.metadata.tuningDomains[name];
+    const domain = config && own(config.metadata.tuningDomains, name);
     if (domain) {
       const value = entry.tuning?.[name];
       if (domain.minimum === domain.maximum) return `${domain.default} (fixed)`;
@@ -537,7 +545,7 @@ async function configCommand(args: string[], service: WarpCatalogService, env: W
   if (setting === 'tune') { if (value !== undefined) throw new Error(`Usage: ${command} tune`); return service.tune(id, env.tune); }
   if (setting === 'preset') {
     if (value === undefined) return [`Presets for ${name} (${command} preset <name>):`, ...Object.entries(presets).map(([preset, summary]) => `  ${preset.padEnd(8)} ${summary}`)].join('\n');
-    if (!(value in presets)) throw new Error(`Unknown preset ${value}; presets: ${Object.keys(presets).join(', ')}`);
+    if (!own(presets, value)) throw new Error(`Unknown preset ${value}; presets: ${Object.keys(presets).join(', ')}`);
     return service.applyPreset(id, value as PresetName);
   }
   if (value === undefined) return service.describeOption(id, setting, command);
@@ -608,7 +616,7 @@ export async function executeWarpCommand(words: string[], service: WarpCatalogSe
         'Change: /warp prefs <name> <value> · reset: /warp prefs <name> reset'].join('\n');
     }
     if (extra !== undefined) throw new Error('Usage: /warp prefs [<name> [<value> | reset]]');
-    if (!(name in prefDescriptions)) throw new Error(`Unknown preference ${name}; preferences: ${Object.keys(prefDescriptions).join(', ')}`);
+    if (!own(prefDescriptions, name)) throw new Error(`Unknown preference ${name}; preferences: ${Object.keys(prefDescriptions).join(', ')}`);
     if (value === undefined) return `${name}: ${name === 'preload' ? prefs.preload : modelsDir(prefs.modelsDir)} — ${prefDescriptions[name]}\nChange: /warp prefs ${name} <value> · reset: /warp prefs ${name} reset`;
     const saved = catalogSettings({ settings: await service.setSetting(name, value === 'reset' ? undefined : value) });
     return name === 'preload' ? `Preload: ${saved.preload} — ${preloadModes[saved.preload]}.` : `Models folder: ${modelsDir(saved.modelsDir)}.`;
@@ -672,7 +680,7 @@ function valueChoices(service: WarpCatalogService, id: string | undefined, name:
   if (name === 'host-memory') return [...['2GiB', '4GiB'].map(value => ({ value })), ...reset];
   if (name === 'gpu') return [{ value: '0', description: 'first CUDA device' }, { value: '1' }, ...reset];
   if (name === 'context' && config) return [{ value: String(config.metadata.maximumContext), description: 'UMA maximum' }, ...reset];
-  const domain = config?.metadata.tuningDomains[name];
+  const domain = config && own(config.metadata.tuningDomains, name);
   if (!domain) return reset;
   if (domain.minimum === domain.maximum) return [];
   const labels = tuningGuidance(config!.metadata, name)?.values ?? {};
@@ -711,7 +719,7 @@ async function argumentChoices(parts: string[], service: WarpCatalogService, hin
       { value: 'preset', description: Object.keys(presets).join(', '), more: true },
       ...(flag >= 0 ? [] : [{ value: '--model', description: 'configure a model other than the one in use', more: true }])];
     if (words.length === 1 && words[0] === 'preset') return Object.entries(presets).map(([value, description]) => ({ value, description }));
-    if (words.length === 1 && (words[0]! in modelSettings || id)) return valueChoices(service, id, words[0]!);
+    if (words.length === 1 && (own(modelSettings, words[0]!) || id)) return valueChoices(service, id, words[0]!);
     return [];
   }
   if (command === 'hub') {

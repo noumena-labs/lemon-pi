@@ -60,8 +60,14 @@ it('lists, finds and selects models by number, name, file or fragment instead of
   await writeUmaFixture(twin, { family: 'lfm-fixture', build: 'q8-build' });
   await executeWarpCommand(['models', 'add', twin, '--context', '4096'], service, { cwd: dir });
   expect(service.reference(1)).toBe('lfm.uma');
-  expect(() => service.idOf('lfm-fixture')).toThrow('matches several models');
+  // The first build's ID still names it exactly, as dialogs and Pi pass it back; the shared name alone does not.
+  expect(service.idOf('lfm-fixture')).toBe(service.idAt(1));
+  expect(service.nameOf(service.idAt(1))).toBe('lfm-fixture');
+  expect(() => service.idOf('LFM-Fixture')).toThrow('matches several models');
   expect(service.idOf('lfm-q8.uma')).toBe(service.idAt(2));
+  // A number past the list is a downloaded file's, never a fragment of a name such as qwen38.
+  expect(() => service.idOf('8')).toThrow('No Warp model matches "8"');
+  expect(await executeWarpCommand(['models', 'remove', 'lfm.uma'], service, { cwd: dir })).toBe('Removed lfm-fixture from Warp; lfm.uma was kept.');
   expect(await executeWarpCommand(['models', 'remove', 'lfm-q8'], service, { cwd: dir })).toBe('Removed lfm-fixture from Warp; lfm-q8.uma was kept.');
   expect(await readFile(twin)).toBeDefined();
 }));
@@ -108,6 +114,11 @@ it('configures the selected model without naming it, and another one with --mode
   await expect(executeWarpCommand(['config', 'kv_format', '2'], service, env)).rejects.toThrow('kv_format must');
   await expect(executeWarpCommand(['config', 'mtp_rows', '5'], service, env)).rejects.toThrow('mtp_rows must');
   await expect(executeWarpCommand(['config', 'bogus', '1'], service, env)).rejects.toThrow('Unknown setting bogus');
+  // Names that every object inherits are not settings, presets or preferences.
+  await expect(executeWarpCommand(['config', 'constructor', '5'], service, env)).rejects.toThrow('Unknown setting constructor');
+  await expect(executeWarpCommand(['config', 'toString'], service, env)).rejects.toThrow('Unknown setting toString');
+  await expect(executeWarpCommand(['config', 'preset', 'constructor'], service, env)).rejects.toThrow('Unknown preset constructor');
+  await expect(executeWarpCommand(['prefs', 'constructor'], service, env)).rejects.toThrow('Unknown preference constructor');
   expect(await executeWarpCommand(['config', 'details'], service, env)).toContain('Pi model ID: warp/qwen38-fixture (for /model and scripts)');
   const setDefault = vi.fn(async () => {});
   expect(await executeWarpCommand(['config', 'default'], service, { ...env, setDefault })).toBe('Pi now starts with qwen38-fixture.');

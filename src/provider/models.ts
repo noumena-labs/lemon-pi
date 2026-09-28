@@ -5,7 +5,11 @@ import { readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
 import type { WarpLoadSettings } from '../runtime/sipp.js';
 
 export function assertLocalArtifactPath(value: unknown): asserts value is string {
-  if (typeof value !== 'string' || !value || (/^[a-z][a-z\d+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value)) || value.startsWith('\\\\') || value.startsWith('//')) {
+  // Windows reads either separator, so `\/host/share` is as much a network share as `\\host\share`; a long
+  // local path (`\\?\C:\…`) is not one. A drive-relative `C:file` stays refused: it resolves against that
+  // drive's working directory, not the catalog's.
+  if (typeof value !== 'string' || !value || (/^[a-z][a-z\d+.-]*:/i.test(value) && !/^[a-z]:[\\/]/i.test(value))
+    || (/^[\\/]{2}/.test(value) && !/^[\\/]{2}\?[\\/][a-z]:[\\/]/i.test(value))) {
     throw new Error('artifactPath must identify a local file, not a URL or network share');
   }
 }
@@ -13,7 +17,8 @@ export function assertLocalArtifactPath(value: unknown): asserts value is string
 export function validateTuning(value: unknown, metadata: UmaMetadata): Record<string, number> {
   const tuning = tuningShape(value);
   for (const [name, setting] of Object.entries(tuning)) {
-    const domain = metadata.tuningDomains[name];
+    // An own domain only: a tuning named `constructor` must not find Object's and pass unchecked.
+    const domain = Object.hasOwn(metadata.tuningDomains, name) ? metadata.tuningDomains[name] : undefined;
     if (!domain) throw new Error(`This UMA declares no tuning ${name}${Object.keys(metadata.tuningDomains).length ? `; it declares ${Object.keys(metadata.tuningDomains).sort().join(', ')}` : ''}`);
     if (setting < domain.minimum || setting > domain.maximum) throw new Error(`${name} must be an integer from ${domain.minimum} to ${domain.maximum}`);
   }

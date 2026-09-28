@@ -41,6 +41,11 @@ export interface WarpCatalog {
   source?: string;
 }
 
+/** The same path policy as a configuration's, so a refused entry is never read to name it. */
+function isLocalArtifactPath(value: unknown): boolean {
+  try { assertLocalArtifactPath(value); return true; } catch { return false; }
+}
+
 export async function parseCatalog(value: unknown, filename: string): Promise<WarpCatalog> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Warp configuration must be a JSON object');
   const object = value as Record<string, unknown>;
@@ -70,8 +75,7 @@ export async function parseCatalog(value: unknown, filename: string): Promise<Wa
       }
       configurations.push(configuration);
     } catch (error) {
-      if (!entry.id && typeof entry.artifactPath === 'string' && !/^[a-z]+:\/\//i.test(entry.artifactPath)
-        && !entry.artifactPath.startsWith('\\\\') && !entry.artifactPath.startsWith('//')) {
+      if (!entry.id && isLocalArtifactPath(entry.artifactPath)) {
         try {
           const metadata = await readUmaMetadata(path.resolve(path.dirname(filename), entry.artifactPath));
           let id = readableId(metadata.family);
@@ -92,7 +96,9 @@ export async function readCatalog(filename: string): Promise<WarpCatalog> {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     return parseCatalog({ version: 2, models: [] }, filename);
   }
-  return { ...await parseCatalog(JSON.parse(source), filename), source };
+  // Windows editors and PowerShell 5.1 save UTF-8 with a byte-order mark, which JSON.parse refuses. `source`
+  // keeps it: saving compares the file's exact text.
+  return { ...await parseCatalog(JSON.parse(source.charCodeAt(0) === 0xfeff ? source.slice(1) : source), filename), source };
 }
 
 /** Validate only changed entries; a broken, untouched model must not prevent repairing another. */

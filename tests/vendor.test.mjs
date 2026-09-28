@@ -8,7 +8,7 @@ async function fixture(action) {
   const base = await mkdtemp(path.join(tmpdir(), 'pi-warp-vendor-'));
   const vendor = path.join(base, 'vendor/sipp');
   try {
-    const files = { 'sipp-server/router.js': 'wrapper', 'sipp-server/router.d.ts': 'types', 'sipp-server/index.d.ts': 'types', 'sipp-server/LICENSE': 'license', 'sipp-server/package.json': JSON.stringify({ dependencies: { '@sipphq/sipp-server-win32-x64-msvc': 'file:../sipp-server-win32-x64-msvc' } }), 'sipp-server-win32-x64-msvc/package.json': '{}', 'sipp-server-win32-x64-msvc/LICENSE': 'license', [nativeFile]: 'native-fixture' };
+    const files = { 'sipp-server/router.js': 'wrapper', 'sipp-server/gateway-profile.js': 'profile', 'sipp-server/router.d.ts': 'types', 'sipp-server/index.d.ts': 'types', 'sipp-server/LICENSE': 'license', 'sipp-server/package.json': JSON.stringify({ dependencies: { '@sipphq/sipp-server-win32-x64-msvc': 'file:../sipp-server-win32-x64-msvc' } }), 'sipp-server-win32-x64-msvc/package.json': '{}', 'sipp-server-win32-x64-msvc/LICENSE': 'license', [nativeFile]: 'native-fixture' };
     for (const name of ['sipp-server', 'sipp-server-win32-x64-msvc']) files[name + '/package.json'] = JSON.stringify({ ...JSON.parse(files[name + '/package.json']), name: '@sipphq/' + name, version: '0.1.0', ...(name === 'sipp-server' ? {} : { os: ['win32'], cpu: ['x64'] }) });
     for (const [name, text] of Object.entries(files)) { await mkdir(path.dirname(path.join(vendor, name)), { recursive: true }); await writeFile(path.join(vendor, name), text); }
     const manifest = { schema: 1, backend: 'cuda', platform: 'win32-x64-msvc', sourceStateRecordedAt: 'first import', versions: { 'sipp-server': '0.1.0', 'sipp-server-win32-x64-msvc': '0.1.0' } };
