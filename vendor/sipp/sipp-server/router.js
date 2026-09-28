@@ -117,8 +117,7 @@ function platformPackageName(triplet) {
 }
 
 function backendNameMatches(value, backend) {
-  const name = String(value ?? '').toLowerCase()
-  return name.includes(backend) || (backend === 'metal' && name.includes('mtl'))
+  return String(value ?? '').toLowerCase().includes(backend)
 }
 
 function backendAvailable(info, backend) {
@@ -163,7 +162,7 @@ function loadCandidate(backend, triplet) {
       errors.push(error)
     }
   }
-  throw errors.find((error) => error?.code !== 'MODULE_NOT_FOUND') ?? errors[1] ?? errors[0]
+  throw errors[errors.length - 1]
 }
 
 function requireBinaryCandidate(candidate) {

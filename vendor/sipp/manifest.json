@@ -1,17 +1,9 @@
 {
-<<<<<<< HEAD
-  "schema": 1,
-  "sourceRevision": "a57dc7b364c9bbabd1562eb49ed7612a938389eb",
-  "sourceDirty": true,
-  "sourceStateRecordedAt": "2026-09-26T01:52:47.695Z",
-  "importMode": "existing-staged-packages",
-=======
   "schema": 2,
-  "sourceRevision": "a57dc7b364c9bbabd1562eb49ed7612a938389eb",
+  "sourceRevision": "e98272fe060cf735dce176a1dabfba601e872fba",
   "sourceDirty": true,
-  "sourceStateRecordedAt": "2026-09-25T13:47:27.156Z",
-  "importMode": "restaged",
->>>>>>> 777bc7f30d34e9de6c9cd34d2282eb7f60f0e9dc
+  "sourceStateRecordedAt": "2026-09-28T06:34:48.350Z",
+  "importMode": "existing-staged-packages",
   "provenanceNote": "Source checkout state recorded at import; not proof of binary build revision.",
   "targets": [
     "sipp-server-darwin-arm64",
