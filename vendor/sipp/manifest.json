@@ -1,17 +1,19 @@
 {
   "schema": 2,
-  "sourceRevision": "ae7b24ccc287aaa25e63a483fb7f996749877f62",
+  "sourceRevision": "1f01470effabdd85d79ab70fb78018503d8b7bee",
   "sourceDirty": false,
-  "sourceStateRecordedAt": "2026-09-28T22:42:17.853Z",
-  "importMode": "existing-staged-packages",
+  "sourceStateRecordedAt": "2026-09-29T18:34:42.567Z",
+  "importMode": "restaged",
   "provenanceNote": "Source checkout state recorded at import; not proof of binary build revision.",
   "targets": [
     "sipp-server-darwin-arm64",
+    "sipp-server-linux-x64-gnu",
     "sipp-server-win32-x64-msvc"
   ],
   "versions": {
     "sipp-server": "0.1.0",
     "sipp-server-darwin-arm64": "0.1.0",
+    "sipp-server-linux-x64-gnu": "0.1.0",
     "sipp-server-win32-x64-msvc": "0.1.0"
   }
 }

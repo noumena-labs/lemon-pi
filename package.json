@@ -63,10 +63,12 @@
   "bundleDependencies": [
     "@sipphq/sipp-server",
     "@sipphq/sipp-server-darwin-arm64",
+    "@sipphq/sipp-server-linux-x64-gnu",
     "@sipphq/sipp-server-win32-x64-msvc"
   ],
   "optionalDependencies": {
     "@sipphq/sipp-server-darwin-arm64": "file:vendor/sipp/sipp-server-darwin-arm64",
-    "@sipphq/sipp-server-win32-x64-msvc": "file:vendor/sipp/sipp-server-win32-x64-msvc"
+    "@sipphq/sipp-server-win32-x64-msvc": "file:vendor/sipp/sipp-server-win32-x64-msvc",
+    "@sipphq/sipp-server-linux-x64-gnu": "file:vendor/sipp/sipp-server-linux-x64-gnu"
   }
 }
