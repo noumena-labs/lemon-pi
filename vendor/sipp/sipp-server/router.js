@@ -76,8 +76,13 @@ function platformTriplet() {
     }
   }
 
-  if (process.platform === 'linux' && process.arch === 'x64') {
-    return isMusl() ? 'linux-x64-musl' : 'linux-x64-gnu'
+  if (process.platform === 'linux') {
+    if (process.arch === 'x64') {
+      return isMusl() ? 'linux-x64-musl' : 'linux-x64-gnu'
+    }
+    if (process.arch === 'arm64' && !isMusl()) {
+      return 'linux-arm64-gnu'
+    }
   }
 
   throw new Error(

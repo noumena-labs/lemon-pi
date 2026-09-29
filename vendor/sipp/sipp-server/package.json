@@ -31,6 +31,7 @@
   },
   "optionalDependencies": {
     "@sipphq/sipp-server-darwin-arm64": "file:../sipp-server-darwin-arm64",
+    "@sipphq/sipp-server-linux-x64-gnu": "file:../sipp-server-linux-x64-gnu",
     "@sipphq/sipp-server-win32-x64-msvc": "file:../sipp-server-win32-x64-msvc"
   }
 }
