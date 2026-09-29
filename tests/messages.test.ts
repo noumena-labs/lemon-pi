@@ -15,19 +15,31 @@ describe('context conversion', () => {
     expect(request.messages[2]).toMatchObject({ toolCallId: 'call-1', toolName: 'read', isError: false, content: [{ type: 'text', text: 'hello' }] });
     expect(input).toEqual(before);
   });
-  it('rejects images in user messages and tool results', () => {
+  it('omits images from user messages and tool results, as Pi tells a text-only model it will', () => {
     const image = { type: 'image' as const, data: 'AA==', mimeType: 'image/png' };
-    for (const message of [
-      { role: 'user' as const, content: [image], timestamp: 1 },
-      { role: 'toolResult' as const, content: [image], timestamp: 1, toolCallId: '1', toolName: 'read', isError: false },
-    ]) expect(() => convertContext({ messages: [message] }, model.id, 128, model.capabilities)).toThrow('image');
+    const request = convertContext({ messages: [
+      { role: 'user', content: [{ type: 'text', text: 'Look' }, image, image], timestamp: 1 },
+      { role: 'toolResult', content: [{ type: 'text', text: 'Read image file [image/png]' }, image], timestamp: 1, toolCallId: '1', toolName: 'read', isError: false },
+    ] }, model.id, 128, model.capabilities);
+    expect(request.messages[0]).toMatchObject({ content: [{ type: 'text', text: 'Look' }, { type: 'text', text: '(image omitted: model does not support images)' }] });
+    expect(request.messages[1]).toMatchObject({ content: [{ type: 'text', text: 'Read image file [image/png]' }, { type: 'text', text: '(tool image omitted: model does not support images)' }] });
   });
-  it('preserves supported thinking but rejects opaque signatures', () => {
+  it('keeps its own thinking, turns another model\'s into text and drops opaque parts', () => {
     const message = assistant();
     message.content = [{ type: 'thinking', thinking: 'plan' }];
     expect(convertContext({ messages: [message] }, model.id, 128, model.capabilities).messages[0]).toMatchObject({ content: [{ type: 'thinking', thinking: 'plan' }] });
-    message.content = [{ type: 'thinking', thinking: '', thinkingSignature: 'opaque' }];
-    expect(() => convertContext({ messages: [message] }, model.id, 128, model.capabilities)).toThrow('signature');
+    const foreign = { ...assistant(), api: 'anthropic-messages', provider: 'anthropic', model: 'claude', content: [
+      { type: 'thinking' as const, thinking: 'signed plan', thinkingSignature: 'opaque' }, { type: 'thinking' as const, thinking: '', thinkingSignature: 'opaque', redacted: true },
+      { type: 'toolCall' as const, id: 'call-1', name: 'read', arguments: { path: 'a' }, thoughtSignature: 'opaque', namespace: 'tools' }] };
+    expect(convertContext({ messages: [foreign] }, model.id, 128, model.capabilities).messages[0]).toEqual({ role: 'assistant', content: [
+      { type: 'text', text: 'signed plan' }, { type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'a' } }] });
+  });
+  it('leaves aborted and failed turns out of the history', () => {
+    const partial = { ...assistant(), stopReason: 'aborted' as const, content: [{ type: 'text' as const, text: 'Half an ans' }] };
+    const failed = { ...assistant(), stopReason: 'error' as const, content: [] };
+    const request = convertContext({ messages: [{ role: 'user', content: 'Explain', timestamp: 1 }, partial, failed, { role: 'user', content: 'Shorter, please', timestamp: 2 }] },
+      model.id, 128, model.capabilities);
+    expect(request.messages.map(message => message.role)).toEqual(['user', 'user']);
   });
   it('offers tools for tool choice auto and none for none', () => {
     expect(convertContext(context, model.id, 128, model.capabilities, { toolChoice: 'auto' }).tools).toHaveLength(1);

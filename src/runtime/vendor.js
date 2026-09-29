@@ -2,7 +2,8 @@ import { readFile, lstat, open, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 export const nativeFile = 'sipp-server-win32-x64-msvc/native/sipp_node_cuda.win32-x64-msvc.node';
-const wrapperFiles = ['router.js', 'index.d.ts', 'router.d.ts', 'LICENSE', 'package.json'];
+// router.js requires gateway-profile.js at import, so a copy without it is incomplete.
+const wrapperFiles = ['router.js', 'gateway-profile.js', 'index.d.ts', 'router.d.ts', 'LICENSE', 'package.json'];
 const targets = {
   'sipp-server-win32-x64-msvc': { backend: 'cuda', platform: 'win32-x64-msvc', os: 'win32', cpu: 'x64' },
   'sipp-server-darwin-arm64': { backend: 'metal', platform: 'darwin-arm64', os: 'darwin', cpu: 'arm64' },

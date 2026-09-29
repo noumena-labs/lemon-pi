@@ -12,7 +12,7 @@ import { sippSource, vendorSipp } from './vendor-sipp.mjs';
 export function parseArgs(argv) {
   const [command, ...args] = argv;
   const options = { command };
-  const allowed = command === 'setup' ? ['--artifact', '--vram', '--context', '--update-sipp']
+  const allowed = command === 'setup' ? ['--artifact', '--vram', '--context', '--refit', '--update-sipp']
     : command === 'dev' ? ['--project', '--continue', '--safe-mode', '--model'] : [];
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
@@ -20,6 +20,7 @@ export function parseArgs(argv) {
     if (arg === '--continue') options.continuing = true;
     else if (arg === '--safe-mode') options.safeMode = true;
     else if (arg === '--update-sipp') options.updateSipp = true;
+    else if (arg === '--refit') options.refit = true;
     else if (arg === '--vram' || arg === '--context') {
       const value = Number(args[++index]);
       if (arg === '--vram' ? !(value > 0 && value <= 1) : !(Number.isSafeInteger(value) && value > 0)) throw new Error(arg === '--vram' ? '--vram requires a fraction, above 0 and at most 1, of the GPU memory the weights leave' : '--context requires a positive token count');
@@ -49,7 +50,10 @@ export async function setupChoices(location, options, ask, importSipp = vendorSi
   const selected = { ...options };
   const source = path.join(sippSource, '.build/artifacts/npm');
   const update = options.updateSipp || (ask && await confirm(`Pull the latest staged Sipp build from ${source} into this repository?`, ask));
-  if (update) await importSipp({ stage: false });
+  if (update) {
+    await importSipp({ stage: false });
+    if (!options.refit) console.log('A new Sipp may budget GPU memory differently; npm run setup -- --refit refits fitted windows (one load each).');
+  }
   else if (!ask) console.log('Keeping vendored Sipp. Use --update-sipp to import the latest staged local build.');
   if (!ask || options.artifact) return selected;
   let hasLibrary = false;
@@ -95,9 +99,10 @@ export async function configureDevObservability(location) {
 }
 
 /**
- * Adds `--artifact`, or refits every fitted model; a stated window is kept as written. A fitted window is
- * refitted on every setup, because the artifact, the GPU or Warp may have changed since. Returns the number
- * of models that could not be updated.
+ * Adds `--artifact`, applies `--vram`/`--context` to every model, or with `--refit` refits every fitted model;
+ * a stated window is kept as written. Otherwise nothing is loaded: a fitted window stays as saved until asked,
+ * even though the artifact, the GPU or Warp may have changed since. Returns the number of models that could not
+ * be updated.
  */
 export async function configureModels(location, options, fit) {
   const api = await library();
@@ -114,7 +119,7 @@ export async function configureModels(location, options, fit) {
     try {
       const id = service.idAt(index);
       if (Object.keys(changes).length) report(await service.configure(id, changes));
-      else if (entry.vramFraction !== undefined) report(await service.refit(id));
+      else if (options.refit && entry.vramFraction !== undefined) report(await service.refit(id));
     } catch (error) {
       failures++;
       console.warn(`Keeping ${entry.id ?? entry.artifactPath} unchanged: ${error.message}`);
@@ -145,8 +150,9 @@ export async function setup(location, options, fit) {
   await registerPackage(location);
   const failures = await configureModels(location, options, fit);
   console.log(`Development environment: ${location.state}`);
-  const inspection = await inspectDevelopment(location);
+  const inspection = await inspectDevelopment(location, { probe: false });
   printReport(inspection);
+  if (inspection.ready) console.log('npm run doctor also checks that stock Pi loads the package.');
   return inspection.ready && failures === 0 ? 0 : 2;
 }
 
@@ -173,7 +179,8 @@ export async function probeRegistration(agent, model, project) {
   }
 }
 
-export async function inspectDevelopment(location, { project = location.root } = {}) {
+/** Static checks; `probe` also starts stock Pi (no model load) to prove the package registers. */
+export async function inspectDevelopment(location, { project = location.root, probe = true } = {}) {
   const checks = [];
   if (!(await dependenciesPresent())) return { ready: false, checks: [{ name: 'Dependencies', ok: false, detail: 'Run npm run setup to install locked dependencies.' }] };
   const pi = await readJson(path.join(root, 'node_modules/@earendil-works/pi-coding-agent/package.json'));
@@ -199,7 +206,7 @@ export async function inspectDevelopment(location, { project = location.root } =
     const message = error.message;
     checks.push({ name: 'Configuration', ok: false, detail: /run npm run setup/i.test(message) ? message : `${message} Run npm run setup -- --artifact <local.uma>.` });
   }
-  try {
+  if (probe) try {
     if (!configuration) throw new Error('Configure a model before checking discovery.');
     checks.push({ name: 'Pi Package', ok: true, detail: await probeRegistration(location.agent, configuration.model.id, project) });
   } catch (error) { checks.push({ name: 'Pi Package', ok: false, detail: error.message }); }
@@ -237,7 +244,7 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   if (options.command === 'setup') process.exitCode = await setup(location, options);
   else if (options.command === 'doctor') { const report = await inspectDevelopment(location); printReport(report); process.exitCode = report.ready ? 0 : 2; }
   else if (options.command === 'dev') process.exitCode = await launch(location, options);
-  else throw new Error('Commands: setup [--update-sipp] [--artifact path] [--vram fraction | --context tokens], dev [--project path] [--model id] [--continue] [--safe-mode], doctor');
+  else throw new Error('Commands: setup [--update-sipp] [--artifact path] [--vram fraction | --context tokens] [--refit], dev [--project path] [--model id] [--continue] [--safe-mode], doctor');
 } catch (error) {
   console.error(error.message);
   process.exitCode = 2;

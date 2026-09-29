@@ -98,7 +98,7 @@ export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
         if (![minimum, maximum, defaultValue].every(value => Number.isSafeInteger(value) && (value as number) >= 0)
           || (minimum as number) > (defaultValue as number) || (defaultValue as number) > (maximum as number)) throw new Error(`Invalid UMA tuning domain: ${name}`);
         const parsed = { minimum: minimum as number, maximum: maximum as number, default: defaultValue as number };
-        if (tuningDomains[name] && JSON.stringify(tuningDomains[name]) !== JSON.stringify(parsed)) throw new Error(`Conflicting UMA tuning domain: ${name}`);
+        if (Object.hasOwn(tuningDomains, name) && JSON.stringify(tuningDomains[name]) !== JSON.stringify(parsed)) throw new Error(`Conflicting UMA tuning domain: ${name}`);
         tuningDomains[name] = parsed;
       }
     }

@@ -158,8 +158,9 @@ export class SippWarpRuntime implements WarpRuntime {
   async dispose(): Promise<void> {
     this.disposed = true; this.run?.cancel('server_shutdown');
     await this.pending?.catch(() => {});
-    const client = this.client;
-    this.endpoint = undefined; this.client = undefined;
-    await client?.remove(this.endpointId);
+    this.endpoint = undefined;
+    // The client stays until its endpoint is removed, so a failed release can be retried.
+    await this.client?.remove(this.endpointId);
+    this.client = undefined;
   }
 }

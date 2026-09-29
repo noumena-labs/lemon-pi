@@ -13,9 +13,10 @@ npm run setup -- --artifact /path/to/model.uma   # or: npm run setup, then /warp
 npm run dev
 ```
 
-Setup installs locked dependencies and verified copies of the vendored Sipp build, registers this
-checkout as a Pi Package, fits each model's context window to the GPU, and checks that stock Pi
-loads the package. State, configuration and sessions live under the ignored `.pi-warp/`; your normal
+Setup installs locked dependencies and verified copies of the vendored Sipp build, builds, registers
+this checkout as a Pi Package, and runs static checks. It loads a model only to fit the context window
+of one you add, or when asked with `--vram` or `--refit`; `npm run doctor` checks that stock Pi loads
+the package. State, configuration and sessions live under the ignored `.pi-warp/`; your normal
 Pi configuration is untouched. Interactive setup also offers to import the latest staged Sipp build
 from `../Sipp-Internal/.build/artifacts/npm/` (default No; `--update-sipp` for automation).
 
@@ -188,7 +189,7 @@ new project does not register and hash the artifact again.
   editing `warp.json` or refitting cannot repair it.
 - **Model fails to load with "needs N device bytes"**: other processes hold GPU memory the fit
   assumed free, or the window was fitted by an older Sipp with a smaller reserve. Free the GPU, or
-  refit with `/warp config vram reset` (`npm run setup` refits every fitted model).
+  refit with `/warp config vram reset` (`npm run setup -- --refit` refits every fitted model).
 - **Slow or stalling decode near full VRAM**: on Windows set NVIDIA Control Panel → *CUDA - Sysmem
   Fallback Policy* → *Prefer No Sysmem Fallback*, so running out of VRAM fails fast instead of
   paging GPU memory to system RAM.
@@ -198,10 +199,11 @@ new project does not register and hash the artifact again.
 
 ```sh
 npm run vendor:sipp   # from an already-built ../Sipp-Internal
-npm run setup
+npm run setup -- --refit
 ```
 
-Setup refits every fitted window, because a new Sipp may budget GPU memory differently.
+`--refit` refits every fitted window, because a new Sipp may budget GPU memory differently; it loads
+each fitted model once. Plain `npm run setup` loads nothing.
 `vendor:sipp` runs Sipp's Node packaging script (never a compiler), merges the staged wrapper and
 native packages with existing vendored targets, rewrites their platform dependencies to relative paths, validates, and swaps in
 the replacement with rollback. `--staged --in-place` copies already staged packages when Windows

@@ -29,11 +29,11 @@ export class WarpRuntimeCoordinator implements WarpRuntime {
   get residentModel(): { id: string; loadMs?: number } | undefined {
     return this.resident && { id: this.resident.id, loadMs: (this.resident.runtime as { loadMs?: number }).loadMs };
   }
-  /** The model a preload is loading now. */
-  get loadingModel(): string | undefined { return this.preloading?.id; }
+  /** The model a preload is loading now; a cancelled one is still settling, not loading. */
+  get loadingModel(): string | undefined { return this.preloading?.controller.signal.aborted ? undefined : this.preloading?.id; }
   isResident(id: string): boolean {
     const configuration = this.configurationFor(id);
-    return !!configuration && this.resident?.key === loadKey(configuration);
+    return !!configuration && !!this.residentFor(configuration);
   }
   /**
    * Runs `action` after every earlier lease item. A caller whose signal aborts while it is still waiting
@@ -54,19 +54,25 @@ export class WarpRuntimeCoordinator implements WarpRuntime {
     if (this.preloading && this.preloading.key !== unlessKey) this.preloading.controller.abort();
   }
   private async unload() {
-    if (this.releaseError) throw this.releaseError;
     if (!this.resident) return;
-    // Retain the reference on failure: do not load another model if release failed.
+    // Retain the reference on failure: do not load another model while this one may still hold the GPU. The
+    // next unload retries the release, so one transient failure does not end Warp for the whole process.
     try { await this.resident.runtime.dispose(); }
     catch (error) { this.releaseError = error; throw error; }
     this.resident = undefined;
+    this.releaseError = undefined;
   }
+  /** The resident runtime for a configuration; one whose release failed serves nothing until it is released. */
   private residentFor(configuration: WarpConfiguration): WarpRuntime | undefined {
-    return this.resident?.key === loadKey(configuration) ? this.resident.runtime : undefined;
+    return !this.releaseError && this.resident?.key === loadKey(configuration) ? this.resident.runtime : undefined;
   }
   private async ensureResident(configuration: WarpConfiguration, signal: AbortSignal): Promise<WarpRuntime> {
     const existing = this.residentFor(configuration);
-    if (existing) return existing;
+    if (existing) {
+      // Entries with one load key share the loaded model, which answers to whichever of them is asked for.
+      if (this.resident!.id !== configuration.model.id) { existing.rebind?.(configuration.model); this.resident!.id = configuration.model.id; }
+      return existing;
+    }
     await this.unload();
     signal.throwIfAborted();
     const runtime = this.factory(configuration);
@@ -94,7 +100,8 @@ export class WarpRuntimeCoordinator implements WarpRuntime {
     const configuration = this.configurationFor(id);
     if (!configuration || this.disposed) return Promise.resolve(false);
     const key = loadKey(configuration);
-    if (this.preloading?.key === key) return Promise.resolve(true);
+    // A cancelled preload still settling loads nothing; this one queues behind it and whatever cancelled it.
+    if (this.preloading?.key === key && !this.preloading.controller.signal.aborted) return Promise.resolve(true);
     this.cancelPreload();
     const controller = new AbortController();
     const entry = { key, id, controller };

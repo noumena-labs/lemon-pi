@@ -42,9 +42,9 @@ it.skipIf(!hostTarget || !existsSync(path.join(root, 'vendor/sipp', hostTarget))
     expect(settings.compaction).toEqual({ enabled: true, reserveTokens: 8192, keepRecentTokens: 4096 });
     expect(settings.defaultModel).toBe('fixture-family');
     await writeFile(path.join(location.agent, 'session-sentinel'), 'keep');
-    // A repeat setup refits the fitted model at its own share.
+    // A repeat setup loads nothing: the fitted window stays as saved.
     await setup(location, {}, fit);
-    expect(fit).toHaveBeenCalledTimes(2);
+    expect(fit).toHaveBeenCalledTimes(1);
     expect(await readFile(path.join(location.agent, 'session-sentinel'), 'utf8')).toBe('keep');
     expect(await readJson(location.descriptor)).toEqual(config);
     expect((await readJson(path.join(location.agent, 'settings.json'))).packages.filter(entry => entry === root)).toHaveLength(1);
@@ -57,7 +57,7 @@ it.skipIf(!hostTarget || !existsSync(path.join(root, 'vendor/sipp', hostTarget))
   } finally { spies.forEach(spy => spy.mockRestore()); }
 }), 60000);
 
-it('refits at a new share, keeps a stated window, and refits a stated window only when asked', async () => temporary(async location => {
+it('refits at a new share, keeps a stated window, and refits only when asked', async () => temporary(async location => {
   const spies = quiet();
   try {
     const artifact = path.join(location.root, 'fixture.uma');
@@ -76,6 +76,11 @@ it('refits at a new share, keeps a stated window, and refits a stated window onl
     await configureModels(location, { vram: 0.75 }, fit);
     expect(await model()).toMatchObject({ vramFraction: 0.75, contextWindow: 16384 });
     expect(fit).toHaveBeenCalledTimes(2);
+    await configureModels(location, {}, fit);
+    expect(fit).toHaveBeenCalledTimes(2);
+    await configureModels(location, { refit: true }, fit);
+    expect(fit).toHaveBeenLastCalledWith(artifact, 0.75, {});
+    expect(fit).toHaveBeenCalledTimes(3);
   } finally { spies.forEach(spy => spy.mockRestore()); }
 }));
 
@@ -86,7 +91,7 @@ it('keeps the catalog unchanged when GPU fitting fails', async () => temporary(a
   await writeFile(location.descriptor, original);
   const [log, warning] = quiet();
   try {
-    expect(await configureModels(location, {}, async () => { throw new Error('Fixture GPU fitting failed'); })).toBe(1);
+    expect(await configureModels(location, { refit: true }, async () => { throw new Error('Fixture GPU fitting failed'); })).toBe(1);
     expect(await readFile(location.descriptor, 'utf8')).toBe(original);
     expect(warning).toHaveBeenCalledWith(expect.stringContaining('Fixture GPU fitting failed'));
   } finally { log.mockRestore(); warning.mockRestore(); }
@@ -150,6 +155,7 @@ it('validates bootstrap version and command arguments', () => {
   expect(() => parseArgs(['setup', '--context', 'many'])).toThrow('token count');
   expect(() => parseArgs(['setup', '--vram', '0.5', '--context', '2048'])).toThrow('either');
   expect(parseArgs(['setup', '--vram', '0.5'])).toMatchObject({ vram: 0.5 });
+  expect(parseArgs(['setup', '--refit'])).toMatchObject({ refit: true });
   expect(parseArgs(['dev', '--project', 'directory with spaces', '--continue'])).toMatchObject({ project: path.resolve('directory with spaces'), continuing: true });
   expect(parseNativeArgs([])).toMatchObject({ suites: ['tools', 'repo'] });
   expect(() => parseNativeArgs(['--suite', 'switch'])).toThrow('--artifact');

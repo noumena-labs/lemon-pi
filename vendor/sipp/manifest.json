@@ -1,9 +1,9 @@
 {
   "schema": 2,
-  "sourceRevision": "71f52245a3cd592613269cb42f52d33a2c2281af",
-  "sourceDirty": true,
-  "sourceStateRecordedAt": "2026-09-27T21:40:27.501Z",
-  "importMode": "restaged",
+  "sourceRevision": "ae7b24ccc287aaa25e63a483fb7f996749877f62",
+  "sourceDirty": false,
+  "sourceStateRecordedAt": "2026-09-28T22:42:17.853Z",
+  "importMode": "existing-staged-packages",
   "provenanceNote": "Source checkout state recorded at import; not proof of binary build revision.",
   "targets": [
     "sipp-server-darwin-arm64",

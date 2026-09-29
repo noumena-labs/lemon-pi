@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { it, expect } from 'vitest';
 import { createModels } from '@earendil-works/pi-ai';
 import { readCatalog, saveCatalog, newEntry } from '../src/provider/catalog.js';
-import { readConfiguration } from '../src/provider/models.js';
+import { assertLocalArtifactPath, readConfiguration } from '../src/provider/models.js';
 import { WarpRuntimeCoordinator } from '../src/runtime/coordinator.js';
 import { createWarpProvider } from '../src/provider/provider.js';
 import { writeUmaFixture } from './uma-fixture.js';
@@ -27,6 +27,15 @@ it('preserves catalog overrides and readable metadata-derived IDs on save', asyn
   expect((await readCatalog(filename)).document.version).toBe(2);
   await writeFile(filename, JSON.stringify({ artifactPath: 'arbitrary.uma', contextWindow: 8192 }));
   await expect(readCatalog(filename)).rejects.toThrow('version 2');
+}));
+it('reads a catalog saved with a byte-order mark and refuses network shares written with either separator', async () => fixture(async (dir, filename) => {
+  await writeUmaFixture(path.join(dir, 'one.uma'));
+  await writeFile(filename, `\uFEFF${JSON.stringify({ version: 2, models: [{ artifactPath: 'one.uma', contextWindow: 8192 }] })}`);
+  expect((await readCatalog(filename)).configurations).toHaveLength(1);
+  for (const refused of ['\\\\host\\share\\m.uma', '//host/share/m.uma', '\\/host/share/m.uma', '/\\host\\share\\m.uma', 'https://host/m.uma', 'c:m.uma']) {
+    expect(() => assertLocalArtifactPath(refused)).toThrow('not a URL or network share');
+  }
+  for (const local of ['C:\\models\\m.uma', 'D:/models/m.uma', '\\\\?\\C:\\models\\m.uma', '/models/m.uma', 'm.uma']) expect(() => assertLocalArtifactPath(local)).not.toThrow();
 }));
 it('isolates missing models, disambiguates UMA families and keeps assigned IDs stable', async () => fixture(async (dir, filename) => {
   await writeUmaFixture(path.join(dir, 'one.uma'));

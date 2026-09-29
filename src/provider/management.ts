@@ -101,7 +101,8 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     void (async () => {
       try { notify(ctx, await run(['hub', ...args], ctx, hub)); }
       catch (error) {
-        if (controller.signal.aborted) notify(ctx, `Download of ${label} cancelled. The partial download is kept; /warp hub ${label} resumes it.`, 'warning');
+        // The same arguments resume it: a partial from another revision is started over, not continued.
+        if (controller.signal.aborted) notify(ctx, `Download of ${label} cancelled. The partial download is kept; /warp hub ${args.join(' ')} resumes it.`, 'warning');
         else notify(ctx, error instanceof Error ? error.message : String(error), 'error');
       } finally { download = undefined; setStatus(ctx, undefined, 'warp-download'); }
     })();
@@ -312,7 +313,9 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     }
     showSelection(ctx, event.model.id);
     warnCompaction(ctx, event.model.id);
-    // Debounced so cycling through models does not start and abandon loads.
+    // Debounced so cycling through models does not start and abandon loads. A model passed over while cycling
+    // must not load after all, evicting the one selected now.
+    clearTimeout(preloadTimer);
     if (ctx.isIdle() && !runtime.isResident(event.model.id)) schedulePreload(ctx, event.model.id, 1500);
   });
   // A first prompt loads the model lazily; the footer catches up once the turn ends.

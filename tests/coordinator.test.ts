@@ -125,3 +125,25 @@ it('preloads once, lets a waiting request cancel promptly, and yields to another
   expect(log.slice(2)).toEqual(['dispose one', 'load one', 'warm one', 'warm aborted one', 'dispose one', 'load two']);
   await runtime.dispose();
 });
+
+it('serves entries that share a load key from one model, and retries a failed release', async () => {
+  const log: string[] = [];
+  const one = configuration('one'), alias = { ...one, model: { ...one.model, id: 'alias', maxTokens: 128 } };
+  let failures = 1;
+  const runtime = new WarpRuntimeCoordinator([one, alias, configuration('two')], config => {
+    const fake = tracked(log)(config);
+    fake.dispose = async () => { if (config.model.id === 'one' && failures-- > 0) throw new Error('release failed'); log.push('dispose ' + config.model.id); };
+    return fake;
+  });
+  await run(runtime, 'one');
+  // Another entry for the same artifact, window and settings is the loaded model under its own ID.
+  expect(runtime.isResident('alias')).toBe(true);
+  await run(runtime, 'alias');
+  expect(log).toEqual(['load one', 'rebind alias 128']);
+  // A failed release keeps the model from serving or being replaced; the next unload retries it.
+  await expect(run(runtime, 'two')).rejects.toThrow('release failed');
+  expect(runtime.isResident('one')).toBe(false);
+  await run(runtime, 'two');
+  expect(log.slice(2)).toEqual(['dispose one', 'load two']);
+  await runtime.dispose();
+});

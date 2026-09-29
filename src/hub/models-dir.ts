@@ -10,7 +10,9 @@ export interface LocalModel { path: string; size: number; source?: PulledModel; 
 export function modelPath(modelsDir: string, repo: string, file: string): string {
   assertFilePath(file);
   const target = path.resolve(modelsDir, ...repo.split('/'), ...file.split('/'));
-  if (!target.startsWith(path.resolve(modelsDir) + path.sep)) throw new Error(`Refusing a path outside ${modelsDir}: ${file}`);
+  // A root such as `D:\` already ends with the separator.
+  const root = path.resolve(modelsDir);
+  if (!target.startsWith(root.endsWith(path.sep) ? root : root + path.sep)) throw new Error(`Refusing a path outside ${modelsDir}: ${file}`);
   return target;
 }
 
@@ -31,8 +33,11 @@ export async function listLocalModels(modelsDir: string): Promise<LocalModel[]> 
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
     for (const entry of entries) {
       const full = path.join(directory, entry.name);
-      if (entry.isDirectory() && depth < 8) await walk(full, depth + 1);
-      else if (entry.isFile() && /\.uma(\.partial)?$/i.test(entry.name)) {
+      // A linked model or folder (a symlink, or a junction on Windows) is followed; a dangling link is skipped.
+      const kind = entry.isSymbolicLink() ? await stat(full).catch(() => undefined) : entry;
+      if (!kind) continue;
+      if (kind.isDirectory() && depth < 8) await walk(full, depth + 1);
+      else if (kind.isFile() && /\.uma(\.partial)?$/i.test(entry.name)) {
         const partial = entry.name.toLowerCase().endsWith('.partial');
         const artifact = partial ? full.slice(0, -'.partial'.length) : full;
         const source = await readSidecar(artifact).catch(() => undefined);
