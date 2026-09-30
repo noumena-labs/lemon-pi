@@ -62,7 +62,8 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
   const notify = (ctx: ExtensionContext, text: string, level: 'info' | 'warning' | 'error' = 'info') => { try { ctx.ui.notify(text, level); } catch { /* Session replaced. */ } };
   /** The model whose endpoint has finished loading. */
   const loadedModel = () => { const resident = runtime.residentModel; return resident?.loadMs === undefined ? undefined : resident.id; };
-  const selectedModel = (ctx: ExtensionContext) => ctx.model?.provider === 'warp' ? ctx.model.id : undefined;
+  /** The Warp model Pi is using, while it is still in the catalog: Pi keeps naming a model after it is unlisted. */
+  const selectedModel = (ctx: ExtensionContext) => ctx.model?.provider === 'warp' && catalog.document.models.some(entry => entry.id === ctx.model!.id) ? ctx.model.id : undefined;
   const piModel = (ctx: ExtensionContext) => ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
   const nameOf = (id: string) => runtime.modelFor(id)?.name ?? id;
 

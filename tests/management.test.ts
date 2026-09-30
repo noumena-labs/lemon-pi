@@ -232,3 +232,31 @@ it('rejects invalid catalog settings and saves preload and models-dir changes', 
     expect(JSON.parse(await readFile(filename, 'utf8')).settings).toEqual({ modelsDir: path.resolve('models') });
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
+
+it('treats the model in use as unselected once it is unlisted, in every menu', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-unlisted-'));
+  const filename = path.join(dir, 'agent/extensions/warp.json');
+  vi.stubEnv('SIPP_MODELS_DIR', path.join(dir, 'models'));
+  let shutdown: (() => Promise<void>) | undefined;
+  try {
+    await mkdir(path.dirname(filename), { recursive: true });
+    await writeUmaFixture(path.join(dir, 'one.uma'));
+    await writeFile(filename, JSON.stringify({ version: 2, models: [{ artifactPath: '../../one.uma', contextWindow: 8192 }] }));
+    const state = await registered(dir, filename);
+    shutdown = state.shutdown;
+    const { handler, script, ctx } = state;
+    await handler('models fixture-family', ctx);
+    expect(script.last()).toBe('Using fixture-family.');
+    await handler('models unlist fixture-family', ctx);
+    expect(script.last()).toBe('Unlisted fixture-family; one.uma was kept.');
+    // Pi still names the unlisted model as its own; Warp no longer looks it up.
+    const errors = () => script.notify.mock.calls.filter(call => call[1] === 'error').map(call => String(call[0]));
+    for (const command of ['', 'models', 'config', 'info']) await handler(command, ctx);
+    expect(errors()).toEqual([]);
+    expect(script.menus.at(-1)!.title).toBe('Models · Pi is using warp/fixture-family');
+    expect(script.menus.find(menu => menu.title.startsWith('Warp · '))!.title).toBe('Warp · no Warp model selected (Pi is using warp/fixture-family)');
+    await handler('config', ctx);
+    expect(errors()).toEqual([]);
+    expect(await state.completions('config ')).not.toBeNull();
+  } finally { await shutdown?.(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
+});
