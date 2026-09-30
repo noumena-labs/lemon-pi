@@ -10,7 +10,8 @@ import { modelsDir } from '../runtime/paths.js';
 import type { GpuInfo } from '../runtime/sipp.js';
 import type { UmaFile } from '../hub/hf-api.js';
 import type { DownloadProgress } from '../hub/download.js';
-import { listLocalModels, readSidecar } from '../hub/models-dir.js';
+import { deleteArtifact, insideModelsDir, listLocalModels, readSidecar } from '../hub/models-dir.js';
+import { downloadingProcess } from '../hub/download.js';
 import { describeCandidate, fitVerdict, hubText, previewCandidate, pullCandidate, resolvePull } from '../hub/pull.js';
 
 /**
@@ -29,7 +30,8 @@ export const warpSubcommands: ReadonlyArray<{ name: string; summary: string; mor
 export const warpUsage = `Warp — local .uma models
   /warp                         Open the Warp menu
   /warp models [<model>]        Select a local model (by number, name or file)
-  /warp models add <file.uma>   Set up a local file · models remove <model>
+  /warp models add <file.uma>   Set up a local file · models unlist <model>
+  /warp models delete <model>   Delete a downloaded model from disk
   /warp hub [<query>]           Find .uma models on Hugging Face (noumenalabs)
   /warp hub <org/repo>          Download one into the models folder · hub cancel
   /warp config [<setting> [<value> | reset]]   Settings of the selected model
@@ -63,6 +65,8 @@ export const settingNames = Object.keys(modelSettings);
 const own = <T>(record: Record<string, T>, key: string): T | undefined => Object.hasOwn(record, key) ? record[key] : undefined;
 const count = (value: number) => value.toLocaleString('en-US');
 const gibibytes = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
+/** A name column as wide as its longest name, with two spaces before the next column. */
+export const columnWidth = (names: string[], minimum = 16) => Math.max(minimum, ...names.map(name => name.length + 2));
 
 /** One short line per model: whether it can be used, its window and its file. */
 export function modelStatus(catalog: WarpCatalog, index: number, loaded?: string): string {
@@ -220,6 +224,7 @@ export class WarpCatalogService {
   /** The internal ID for a reference; Pi's /model and sessions use it. */
   idOf(reference: string) { return this.idAt(this.resolve(reference)); }
   private artifact(entry: CatalogEntry) { return path.resolve(path.dirname(this.filename), entry.artifactPath); }
+  artifactAt(index: number) { return this.artifact(this.current.document.models[index]!); }
   private async fit(entry: CatalogEntry, vram: number) {
     const operation = () => (this.options.fit ?? fitContext)(this.artifact(entry), vram, loadSettings(entry));
     return this.options.maintenance ? this.options.maintenance(operation) : operation();
@@ -279,6 +284,16 @@ export class WarpCatalogService {
     return this.configure(id, { vram: vram ?? entry.vramFraction ?? defaultVramFraction });
   }
   async remove(id: string) { const models = [...this.current.document.models]; models.splice(this.resolve(id), 1); await this.commit(models); }
+  /**
+   * Deletes a set-up model's file once no endpoint holds it, then removes it from Warp. The file goes first:
+   * if it cannot be deleted, the model stays set up.
+   */
+  async deleteModel(id: string, erase: (file: string) => Promise<number>): Promise<number> {
+    const file = this.artifactAt(this.resolve(id));
+    const freed = await (this.options.maintenance ?? (action => action()))(() => erase(file));
+    await this.remove(id);
+    return freed;
+  }
   /** A change to one UMA tunable, checked against the domain the model's UMA declares; `null` resets it. */
   async tuningChange(id: string, name: string, value: number | null): Promise<ModelChanges> {
     const entry = this.current.document.models[this.resolve(id)]!;
@@ -378,9 +393,9 @@ export class WarpCatalogService {
       `Change: ${command} ${name} <value> · reset: ${command} ${name} reset`])].join('\n');
   }
   /** The numbered list `/warp models` and its references use; ● marks the model in use. */
-  models(loaded?: string, selected?: string) {
+  models(loaded?: string, selected?: string, width = columnWidth(this.current.document.models.map((_entry, index) => this.name(index)))) {
     return this.current.document.models.map((entry, index) =>
-      `  ${String(index + 1).padStart(2)} ${entry.id === selected ? '●' : ' '} ${this.name(index).padEnd(28)} ${modelStatus(this.current, index, loaded)}`).join('\n')
+      `  ${String(index + 1).padStart(2)} ${entry.id === selected ? '●' : ' '} ${this.name(index).padEnd(width)}${modelStatus(this.current, index, loaded)}`).join('\n')
       || '  No models set up yet. Find one with /warp hub, or set up a file with /warp models add <file.uma>.';
   }
   /** The current value of a setting, as the settings page shows it. */
@@ -463,9 +478,40 @@ export interface WarpCommandEnvironment {
 const insidePi = (what: string) => new Error(`${what} runs inside Pi, which owns the loaded model`);
 
 /** Downloaded files not set up yet, numbered after the catalog so `/warp models <number>` reaches them. */
-async function downloadedFiles(service: WarpCatalogService) {
+async function downloadedFiles(service: WarpCatalogService, partial = false) {
   const known = new Set(service.catalog.document.models.map(entry => path.resolve(path.dirname(service.filename), entry.artifactPath).toLowerCase()));
-  return (await listLocalModels(modelsDir(service.settings().modelsDir))).filter(model => !model.partial && !known.has(model.path.toLowerCase()));
+  return (await listLocalModels(modelsDir(service.settings().modelsDir))).filter(model => (partial || !model.partial) && !known.has(model.path.toLowerCase()));
+}
+
+/** A downloaded file not set up yet, by its number in `/warp models` or its file name, with or without `.uma`. */
+async function findDownloaded(reference: string, service: WarpCatalogService, partial = false): Promise<string | undefined> {
+  const downloads = await downloadedFiles(service, partial).catch(() => []);
+  const complete = downloads.filter(model => !model.partial);
+  const number = /^[1-9]\d*$/.test(reference) ? Number(reference) - service.catalog.document.models.length - 1 : -1;
+  const wanted = reference.toLowerCase();
+  return complete[number]?.path ?? downloads.find(model => path.basename(model.path).toLowerCase() === wanted || path.basename(model.path, '.uma').toLowerCase() === wanted)?.path;
+}
+
+/**
+ * Deletes a downloaded model from the models folder: a set-up one is removed from Warp as well, and an
+ * unfinished download goes with it. Files elsewhere were set up by hand, so Warp leaves them alone.
+ */
+async function deleteModel(reference: string, service: WarpCatalogService): Promise<string> {
+  const folder = modelsDir(service.settings().modelsDir);
+  let index: number | undefined, file: string;
+  try { index = service.resolve(reference); file = service.artifactAt(index); }
+  catch (error) {
+    const found = await findDownloaded(reference, service, true);
+    if (!found) throw error;
+    file = found;
+  }
+  const name = index === undefined ? path.basename(file) : service.name(index);
+  if (!insideModelsDir(folder, file)) throw new Error(`${name} is not in the models folder (${folder}), so Warp did not download it and will not delete it. /warp models unlist ${service.reference(index!)} takes it off the list and keeps ${path.basename(file)}.`);
+  const pid = await downloadingProcess(file);
+  if (pid) throw new Error(`${path.basename(file)} is being downloaded${pid === process.pid ? '' : ` by process ${pid}`}; stop that download first${pid === process.pid ? ' with /warp hub cancel' : ''}.`);
+  const freed = index === undefined ? await deleteArtifact(file) : await service.deleteModel(service.idAt(index), deleteArtifact);
+  if (!freed && index === undefined) throw new Error(`${path.basename(file)} is already gone`);
+  return `Deleted ${name}${index === undefined ? '' : ' and removed it from Warp'}; freed ${gibibytes(freed)} in ${path.dirname(file)}.`;
 }
 
 async function modelsCommand(args: string[], service: WarpCatalogService, env: WarpCommandEnvironment): Promise<string> {
@@ -473,9 +519,11 @@ async function modelsCommand(args: string[], service: WarpCatalogService, env: W
   if (!first) {
     const downloads = await downloadedFiles(service).catch(() => []);
     const offset = service.catalog.document.models.length;
-    return [`Local models${env.selected ? ' (● in use)' : ''}:`, service.models(undefined, env.selected),
+    // One name column for set-up models and downloaded files, so both lists line up.
+    const width = columnWidth([...service.catalog.document.models.map((_entry, index) => service.name(index)), ...downloads.map(model => path.basename(model.path))]);
+    return [`Local models${env.selected ? ' (● in use)' : ''}:`, service.models(undefined, env.selected, width),
       ...(downloads.length ? [`Downloaded, not set up yet (${modelsDir(service.settings().modelsDir)}):`,
-        ...downloads.map((model, index) => `  ${String(offset + index + 1).padStart(2)}   ${path.basename(model.path).padEnd(28)} ${gibibytes(model.size)}${model.source ? ` · from ${model.source.repo}` : ''}`)] : []),
+        ...downloads.map((model, index) => `  ${String(offset + index + 1).padStart(2)}   ${path.basename(model.path).padEnd(width)}${gibibytes(model.size)}${model.source ? ` · from ${model.source.repo}` : ''}`)] : []),
       'Use one: /warp models <number or name> · set up a file: /warp models add <file.uma>'].join('\n');
   }
   const setUp = async (file: string, flags: string[]) => {
@@ -487,22 +535,22 @@ async function modelsCommand(args: string[], service: WarpCatalogService, env: W
     const added = await setUp(rest[0], rest.slice(1));
     return `${added.text}. Use it with /warp models ${service.reference(service.resolve(added.id))}.`;
   }
-  if (first === 'remove') {
-    if (rest.length !== 1) throw new Error('Usage: /warp models remove <model>');
+  // `remove` is the old name of `unlist`.
+  if (first === 'unlist' || first === 'remove') {
+    if (rest.length !== 1) throw new Error('Usage: /warp models unlist <model>');
     const index = service.resolve(rest[0]!), name = service.name(index), file = path.basename(service.catalog.document.models[index]!.artifactPath);
     await service.remove(service.idAt(index));
-    return `Removed ${name} from Warp; ${file} was kept.`;
+    return `Unlisted ${name}; ${file} was kept.`;
+  }
+  if (first === 'delete') {
+    if (rest.length !== 1) throw new Error('Usage: /warp models delete <model>');
+    return deleteModel(rest[0]!, service);
   }
   // Select: a set-up model, or a downloaded file that is set up first.
   let id: string, note = '';
   try { id = service.idOf(first); }
   catch (error) {
-    const downloads = await downloadedFiles(service).catch(() => []);
-    const offset = service.catalog.document.models.length;
-    const number = /^[1-9]\d*$/.test(first) ? Number(first) - offset - 1 : -1;
-    const wanted = first.toLowerCase();
-    const file = downloads[number]?.path ?? downloads.find(model => path.basename(model.path).toLowerCase() === wanted || path.basename(model.path, '.uma').toLowerCase() === wanted)?.path
-      ?? (first.toLowerCase().endsWith('.uma') ? first : undefined);
+    const file = await findDownloaded(first, service) ?? (first.toLowerCase().endsWith('.uma') ? first : undefined);
     if (!file) throw error;
     const added = await setUp(file, rest);
     id = added.id; note = `${added.text}. `;
@@ -702,9 +750,12 @@ async function argumentChoices(parts: string[], service: WarpCatalogService, hin
   if (command === 'models') {
     if (!rest.length) return [...modelChoices(service, hints),
       ...(await hints.localModels?.() ?? []).map(file => ({ value: quote(path.basename(file)), description: 'downloaded, not set up yet' })),
-      { value: 'add', description: 'set up a local .uma file', more: true }, { value: 'remove', description: 'remove a model from Warp', more: true }];
+      { value: 'add', description: 'set up a local .uma file', more: true }, { value: 'unlist', description: 'take a model off the list; its file is kept', more: true },
+      { value: 'delete', description: 'delete a downloaded model from disk', more: true }];
     if (rest[0] === 'add') return rest.length === 1 ? (await hints.localModels?.() ?? []).map(file => ({ value: quote(file), description: 'downloaded, not set up yet' })) : flagChoices(rest.slice(2), setUpFlags, { '--vram': vramChoices });
-    if (rest[0] === 'remove') return rest.length === 1 ? modelChoices(service, hints) : [];
+    if (rest[0] === 'unlist' || rest[0] === 'remove') return rest.length === 1 ? modelChoices(service, hints) : [];
+    if (rest[0] === 'delete') return rest.length === 1 ? [...modelChoices(service, hints),
+      ...(await hints.localModels?.() ?? []).map(file => ({ value: quote(path.basename(file)), description: 'downloaded, not set up yet' }))] : [];
     return flagChoices(rest.slice(1), setUpFlags, { '--vram': vramChoices });
   }
   if (command === 'config') {

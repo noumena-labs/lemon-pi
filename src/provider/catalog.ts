@@ -3,6 +3,8 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { assertLocalArtifactPath, parseConfiguration, readableId, type WarpConfiguration } from './models.js';
 import { readUmaMetadata } from '../runtime/uma.js';
+import { modelsDir } from '../runtime/paths.js';
+import { hubSpecFor } from '../hub/models-dir.js';
 
 export interface CatalogEntry extends Record<string, unknown> {
   id?: string;
@@ -83,10 +85,19 @@ export async function parseCatalog(value: unknown, filename: string): Promise<Wa
           if (!used.has(id)) { entry.id = id; used.add(id); }
         } catch { /* A missing or malformed artifact keeps its numbered diagnostic. */ }
       }
-      errors.push({ index, id: entry.id ?? `model ${index + 1}`, message: error instanceof Error ? error.message : String(error) });
+      errors.push({ index, id: entry.id ?? `model ${index + 1}`, message: entryError(error, entry, index, filename, document) });
     }
   }
   return { document, configurations, errors };
+}
+
+/** A missing file says how to get it back: a downloaded one names the `/warp hub` command that restores it. */
+function entryError(error: unknown, entry: CatalogEntry, index: number, filename: string, document: CatalogDocument): string {
+  if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT' || !isLocalArtifactPath(entry.artifactPath)) return error instanceof Error ? error.message : String(error);
+  const file = path.resolve(path.dirname(filename), entry.artifactPath);
+  const spec = hubSpecFor(modelsDir(catalogSettings(document).modelsDir), file);
+  const reference = entry.id ?? String(index + 1);
+  return `Model file not found: ${file}. ${spec ? `Download it again with /warp hub ${spec}, point` : 'Point'} Warp at another copy with /warp config --model ${reference} path <file.uma>, or take it off the list with /warp models unlist ${reference}.`;
 }
 
 export async function readCatalog(filename: string): Promise<WarpCatalog> {

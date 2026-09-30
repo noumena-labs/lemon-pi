@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { SettingsManager, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { catalogSettings, readCatalog, saveCatalog, type WarpCatalog } from './catalog.js';
 import { WarpCatalogService, executeWarpCommand, completeWarpArgument, saveStartupDefault, tokenizeWarpArguments, warpSubcommands, warpUsage, type CompletionHints, type HubEnvironment } from './commands.js';
@@ -62,7 +62,8 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
   const notify = (ctx: ExtensionContext, text: string, level: 'info' | 'warning' | 'error' = 'info') => { try { ctx.ui.notify(text, level); } catch { /* Session replaced. */ } };
   /** The model whose endpoint has finished loading. */
   const loadedModel = () => { const resident = runtime.residentModel; return resident?.loadMs === undefined ? undefined : resident.id; };
-  const selectedModel = (ctx: ExtensionContext) => ctx.model?.provider === 'warp' ? ctx.model.id : undefined;
+  /** The Warp model Pi is using, while it is still in the catalog: Pi keeps naming a model after it is unlisted. */
+  const selectedModel = (ctx: ExtensionContext) => ctx.model?.provider === 'warp' && catalog.document.models.some(entry => entry.id === ctx.model!.id) ? ctx.model.id : undefined;
   const piModel = (ctx: ExtensionContext) => ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
   const nameOf = (id: string) => runtime.modelFor(id)?.name ?? id;
 
@@ -99,7 +100,11 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     };
     notify(ctx, `Downloading ${label}. Progress shows in the footer; /warp hub cancel stops it and keeps the partial download.`);
     void (async () => {
-      try { notify(ctx, await run(['hub', ...args], ctx, hub)); }
+      try {
+        notify(ctx, await run(['hub', ...args], ctx, hub));
+        // A model set up before its file was deleted is usable again without another /warp command.
+        await refreshCatalog(ctx);
+      }
       catch (error) {
         // The same arguments resume it: a partial from another revision is started over, not continued.
         if (controller.signal.aborted) notify(ctx, `Download of ${label} cancelled. The partial download is kept; /warp hub ${args.join(' ')} resumes it.`, 'warning');
@@ -180,10 +185,16 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     }
     showSelection(ctx);
   };
-  /** Picks up hand edits to warp.json before a command reads it; an unreadable edit is reported and ignored. */
+  /** A model that needs attention because its file was missing, whose file is back (downloaded again, say). */
+  const restored = async () => (await Promise.all(catalog.errors.map(error => catalog.document.models[error.index])
+    .map(entry => entry ? stat(path.resolve(path.dirname(filename), entry.artifactPath)).then(info => info.isFile(), () => false) : false))).some(Boolean);
+  /**
+   * Picks up hand edits to warp.json, and model files that came back, before a command reads the catalog; an
+   * unreadable edit is reported and ignored.
+   */
   const refreshCatalog = async (ctx: ExtensionContext) => {
     const text = await readFile(filename, 'utf8').catch(() => undefined);
-    if (text === catalog.source || !ctx.isIdle()) return;
+    if ((text === catalog.source && !await restored()) || !ctx.isIdle()) return;
     try { await apply(await readCatalog(filename), ctx); }
     catch (error) { notify(ctx, `Warp kept its previous catalog: ${filename} could not be read (${error instanceof Error ? error.message : String(error)}).`, 'warning'); }
   };
@@ -296,7 +307,11 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     installAutocomplete(ctx);
     await refreshCatalog(ctx);
     if (initialError) ctx.ui.notify(initialError, 'warning');
-    if (catalog.errors.length) ctx.ui.notify(catalog.errors.map(error => `Warp model ${error.id} needs attention: ${error.message}`).join('\n'), 'warning');
+    // One short line at startup; /warp models shows each problem in full with its fix.
+    if (catalog.errors.length) {
+      const reasons = catalog.errors.map(error => `${error.id} (${error.message.startsWith('Model file not found') ? 'file not found' : error.message.split(/(?<=\.)\s/)[0]})`);
+      ctx.ui.notify(`Warp: ${reasons.length === 1 ? 'a model needs' : `${reasons.length} models need`} attention: ${reasons.join(', ')}. See /warp models.`, 'warning');
+    }
     if (ctx.model?.provider === 'warp') {
       warnCompaction(ctx, ctx.model.id);
       schedulePreload(ctx, ctx.model.id, 0);

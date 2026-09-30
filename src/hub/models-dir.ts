@@ -1,6 +1,6 @@
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { readdir, readFile, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { assertFilePath } from './hf-api.js';
+import { assertFilePath, parseRepoSpec } from './hf-api.js';
 
 /** Provenance written beside each pulled artifact as `<file>.uma.json`. */
 export interface PulledModel { repo: string; revision: string; file: string; sha256?: string; size: number; downloadedAt: string }
@@ -18,6 +18,39 @@ export function modelPath(modelsDir: string, repo: string, file: string): string
 
 export const sidecarPath = (artifact: string) => `${artifact}.json`;
 export const partialPath = (artifact: string) => `${artifact}.partial`;
+
+/** Whether a file lies inside the models folder: the only files Warp deletes. */
+export function insideModelsDir(modelsDir: string, file: string): boolean {
+  const relative = path.relative(path.resolve(modelsDir), path.resolve(file));
+  return !!relative && !relative.startsWith('..') && !path.isAbsolute(relative);
+}
+
+/** The `org/repo/file.uma` a models-folder path was downloaded from, by its `<org>/<repo>/<file>` layout. */
+export function hubSpecFor(modelsDir: string, file: string): string | undefined {
+  if (!insideModelsDir(modelsDir, file)) return undefined;
+  const spec = path.relative(path.resolve(modelsDir), path.resolve(file)).split(path.sep).join('/');
+  try { return parseRepoSpec(spec).file ? spec : undefined; } catch { return undefined; }
+}
+
+/**
+ * Deletes an artifact with its provenance and any unfinished download of it; returns the bytes freed. A file
+ * another process holds open (a model loaded elsewhere, on Windows) is reported rather than half-deleted.
+ */
+export async function deleteArtifact(artifact: string): Promise<number> {
+  let freed = 0;
+  for (const file of [artifact, partialPath(artifact), sidecarPath(artifact), `${partialPath(artifact)}.json`]) {
+    const size = (await stat(file).catch(() => undefined))?.size;
+    if (size === undefined) continue;
+    try { await rm(file); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EBUSY' || code === 'EPERM') throw new Error(`${path.basename(file)} is in use by another program, perhaps a Pi with it loaded. Unload it there (/warp config unload) and retry.`);
+      throw error;
+    }
+    freed += size;
+  }
+  return freed;
+}
 
 export async function readSidecar(artifact: string): Promise<PulledModel | undefined> {
   try { return JSON.parse(await readFile(sidecarPath(artifact), 'utf8')) as PulledModel; }

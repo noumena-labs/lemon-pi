@@ -27,7 +27,8 @@ function shellHub(interactive = process.stdin.isTTY && process.stderr.isTTY) {
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.once('SIGINT', stop);
-  let shown = 0;
+  // A log's first line waits for a measured rate; a terminal line is redrawn as the rate settles.
+  let shown = process.stderr.isTTY ? 0 : Date.now();
   const ask = async question => {
     const readline = createInterface({ input: process.stdin, output: process.stderr });
     try { return (await readline.question(question)).trim(); } finally { readline.close(); }
@@ -36,11 +37,13 @@ function shellHub(interactive = process.stdin.isTTY && process.stderr.isTTY) {
     signal: controller.signal,
     dispose: () => process.off('SIGINT', stop),
     gpu: async () => gpuInfo(await loadSipp()),
+    // A terminal redraws one line; a log or pipe gets a line every ten seconds.
     progress: progress => {
-      if (Date.now() - shown < 250 && progress.received < progress.total) return;
+      const done = progress.received === progress.total;
+      if (Date.now() - shown < (process.stderr.isTTY ? 250 : 10_000) && !done) return;
       shown = Date.now();
-      process.stderr.write(`\r${formatProgress(progress, 'Downloading')}   `);
-      if (progress.received === progress.total) process.stderr.write('\n');
+      const text = formatProgress(progress, 'Downloading');
+      process.stderr.write(process.stderr.isTTY ? `\r${text}   ${done ? '\n' : ''}` : `${text}\n`);
     },
     ...(interactive ? {
       choose: async files => {
@@ -82,7 +85,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
     // `config <setting> <value>` saves; `config --model <model> <setting>` only explains.
     const named = words.indexOf('--model'), setting = words.filter((_word, index) => index !== named && index !== named + 1);
     const changed = (words[0] === 'models' && words[1]) || (words[0] === 'prefs' && words[2]) || (words[0] === 'config' && (setting.length >= 3 || setting[1] === 'tune'));
-    if (changed) process.stdout.write(`Saved to ${words[0] === 'models' && !['add', 'remove'].includes(words[1]) ? path.join(agentDir, 'settings.json') : filename}. A running Pi picks it up on its next /warp command.\n`);
+    if (changed) process.stdout.write(`Saved to ${words[0] === 'models' && !['add', 'unlist', 'remove', 'delete'].includes(words[1]) ? path.join(agentDir, 'settings.json') : filename}. A running Pi picks it up on its next /warp command.\n`);
     return 0;
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\nConfiguration: ${filename}\n`);

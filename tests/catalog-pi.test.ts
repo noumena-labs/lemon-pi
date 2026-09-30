@@ -42,3 +42,19 @@ it('stock Pi lists two readable models, switches, honors defaults and resumes th
     expect((await readFile(filename, 'utf8')).startsWith(history)).toBe(true);
   } finally { await rpc?.close(); await rm(dir, { recursive: true, force: true }); }
 }, 60000);
+
+it('stock Pi that started with no usable Warp model switches to the first one set up', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-catalog-pi-'));
+  let rpc: PiRpc | undefined;
+  try {
+    await mkdir(path.join(dir, 'extensions'));
+    await writeUmaFixture(path.join(dir, 'one.uma'), { family: 'First Model' });
+    // The only entry's file is gone, as after a Warp checkout moved; Pi starts with no usable Warp model.
+    await writeFile(path.join(dir, 'extensions', 'warp.json'), JSON.stringify({ version: 2, models: [{ id: 'moved-model', artifactPath: '../moved.uma', contextWindow: 4096 }] }));
+    rpc = new PiRpc([...launchArguments(undefined, { rpc: true, safeMode: true })], { cwd: dir, env: piEnvironment(dir, { safeMode: true }) });
+    await rpc.command('get_state');
+    await rpc.command('prompt', { message: `/warp models ${JSON.stringify(path.join(dir, 'one.uma'))} --context 4096` });
+    await expect.poll(async () => (await rpc!.command('get_state')).model?.id, { timeout: 20_000 }).toBe('first-model');
+    expect(rpc.events.some(event => event.type === 'extension_ui_request' && String(event.message).includes('could not switch'))).toBe(false);
+  } finally { await rpc?.close(); await rm(dir, { recursive: true, force: true }); }
+}, 60000);

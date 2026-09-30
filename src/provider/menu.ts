@@ -1,9 +1,9 @@
 import path from 'node:path';
 import type { ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { defaultOrg, searchModels, type HubRepo } from '../hub/hf-api.js';
-import { listLocalModels, type LocalModel } from '../hub/models-dir.js';
+import { insideModelsDir, listLocalModels, type LocalModel } from '../hub/models-dir.js';
 import { modelsDir } from '../runtime/paths.js';
-import { modelStatus, preloadModes, presets, settingNames, tuningValues, warpUsage, type WarpCatalogService } from './commands.js';
+import { columnWidth, modelStatus, preloadModes, presets, settingNames, tuningValues, warpUsage, type WarpCatalogService } from './commands.js';
 import { modelSettings, tuningGuidance, tuningSummary } from './config-options.js';
 import { windowCandidates } from '../runtime/tune.js';
 
@@ -25,8 +25,8 @@ export interface WarpMenuHost {
   status(ctx: ExtensionCommandContext, text: string | undefined): void;
 }
 
-/** Menu rows: a fixed-width name column, then what the row does or holds. */
-const row = (name: string, text: string, width = 16) => `${name.padEnd(width)}${text}`;
+/** Menu rows: a name column, then what the row does or holds; a name wider than the column still keeps two spaces. */
+const row = (name: string, text: string, width = 16) => `${name.padEnd(width)}${name.length + 2 > width ? '  ' : ''}${text}`;
 
 async function pick<T>(ctx: ExtensionCommandContext, title: string, rows: Array<[label: string, value: T]>): Promise<T | undefined> {
   const labels = rows.map(([label]) => label);
@@ -43,6 +43,7 @@ export async function uncataloguedModels(service: WarpCatalogService): Promise<L
   const known = new Set(service.catalog.document.models.map(entry => path.resolve(path.dirname(service.filename), entry.artifactPath).toLowerCase()));
   return (await listLocalModels(modelsDir(service.settings().modelsDir))).filter(model => !model.partial && !known.has(model.path.toLowerCase()));
 }
+const folder = (service: WarpCatalogService) => modelsDir(service.settings().modelsDir);
 
 let repoCache: { at: number; repos: Promise<HubRepo[]> } | undefined;
 /** Repositories in the default organization, cached for five minutes; an unreachable Hub yields none. */
@@ -101,33 +102,56 @@ export function createWarpMenus(host: WarpMenuHost) {
     return id;
   }
 
+  /** The name column of model lists, shared by set-up model names and downloaded file names. */
+  const nameWidth = (downloads: LocalModel[]) => columnWidth([...service.catalog.document.models.map((_entry, index) => service.name(index)), ...downloads.map(model => path.basename(model.path))], 30);
+
   /** (1) Select a local model: set-up models, then downloaded files, then add and remove. Returns the selection. */
   async function models(ctx: ExtensionCommandContext): Promise<string | undefined> {
     const selected = host.selected(ctx), loaded = host.loaded();
     const downloads = await uncataloguedModels(service).catch(() => []);
-    type Choice = { kind: 'model'; id: string } | { kind: 'file'; path: string } | { kind: 'add' | 'remove' };
+    const width = nameWidth(downloads);
+    type Choice = { kind: 'model'; id: string } | { kind: 'file'; path: string } | { kind: 'add' | 'unlist' | 'delete' };
     const rows: Array<[string, Choice]> = [
       ...service.catalog.document.models.map((entry, index): [string, Choice] =>
-        [`${entry.id === selected ? '● ' : '  '}${row(service.name(index), modelStatus(service.catalog, index, loaded), 30)}`, { kind: 'model', id: service.idAt(index) }]),
-      ...downloads.map((model): [string, Choice] => [`  ${row(path.basename(model.path), `downloaded, not set up · ${(model.size / 2 ** 30).toFixed(2)} GB${model.source ? ` · ${model.source.repo}` : ''}`, 30)}`, { kind: 'file', path: model.path }]),
+        [`${entry.id === selected ? '● ' : '  '}${row(service.name(index), modelStatus(service.catalog, index, loaded), width)}`, { kind: 'model', id: service.idAt(index) }]),
+      ...downloads.map((model): [string, Choice] => [`  ${row(path.basename(model.path), `downloaded, not set up · ${(model.size / 2 ** 30).toFixed(2)} GB${model.source ? ` · ${model.source.repo}` : ''}`, width)}`, { kind: 'file', path: model.path }]),
       ['  Add a file…', { kind: 'add' }],
-      ...(service.catalog.document.models.length ? [['  Remove a model…', { kind: 'remove' }] as [string, Choice]] : []),
+      ...(service.catalog.document.models.length ? [['  Unlist a model…', { kind: 'unlist' }] as [string, Choice]] : []),
+      ...(downloads.length || service.catalog.document.models.some((_entry, index) => insideModelsDir(folder(service), service.artifactAt(index)))
+        ? [['  Delete a downloaded model…', { kind: 'delete' }] as [string, Choice]] : []),
     ];
     const choice = await pick(ctx, `Models · Pi is using ${using(ctx)}`, rows);
     if (!choice) return undefined;
     if (choice.kind === 'model') return use(ctx, choice.id);
-    if (choice.kind === 'remove') { await remove(ctx); return undefined; }
+    if (choice.kind === 'unlist') { await unlist(ctx); return undefined; }
+    if (choice.kind === 'delete') { await deleteDownloaded(ctx, downloads); return undefined; }
     const filename = choice.kind === 'file' ? choice.path : await ask(ctx, 'Path to a .uma file', 'D:\\models\\model.uma');
     if (!filename) return undefined;
     return setUp(ctx, filename);
   }
 
-  async function remove(ctx: ExtensionCommandContext): Promise<void> {
-    const id = await pick(ctx, 'Remove which model from Warp?', service.catalog.document.models.map((entry, index): [string, string] =>
-      [`${entry.id === host.selected(ctx) ? '● ' : '  '}${row(service.name(index), path.basename(entry.artifactPath), 30)}`, service.idAt(index)]));
+  async function unlist(ctx: ExtensionCommandContext): Promise<void> {
+    const id = await pick(ctx, 'Unlist which model? Its file is kept.', service.catalog.document.models.map((entry, index): [string, string] =>
+      [`${entry.id === host.selected(ctx) ? '● ' : '  '}${row(service.name(index), path.basename(entry.artifactPath), nameWidth([]))}`, service.idAt(index)]));
     if (!id) return;
-    if (!await ctx.ui.confirm(`Remove ${service.nameOf(id)}?`, `${file(id)} is kept; set it up again from /warp models.`)) return;
-    notify(ctx, await host.run(['models', 'remove', id], ctx));
+    if (!await ctx.ui.confirm(`Unlist ${service.nameOf(id)}?`, `${file(id)} is kept; set it up again from /warp models.`)) return;
+    notify(ctx, await host.run(['models', 'unlist', id], ctx));
+  }
+
+  /** Downloaded models, set up or not, and their files; deleting frees the disk space. */
+  async function deleteDownloaded(ctx: ExtensionCommandContext, downloads: LocalModel[]): Promise<void> {
+    const width = nameWidth(downloads);
+    const rows: Array<[string, { reference: string; name: string; file: string }]> = [
+      ...service.catalog.document.models.flatMap((entry, index) => insideModelsDir(folder(service), service.artifactAt(index))
+        ? [[`${entry.id === host.selected(ctx) ? '● ' : '  '}${row(service.name(index), path.basename(entry.artifactPath), width)}`,
+          { reference: service.idAt(index), name: service.name(index), file: service.artifactAt(index) }] as [string, { reference: string; name: string; file: string }]] : []),
+      ...downloads.map((model): [string, { reference: string; name: string; file: string }] =>
+        [`  ${row(path.basename(model.path), `downloaded, not set up · ${(model.size / 2 ** 30).toFixed(2)} GB`, width)}`, { reference: path.basename(model.path), name: path.basename(model.path), file: model.path }]),
+    ];
+    const chosen = await pick(ctx, 'Delete which downloaded model from disk?', rows);
+    if (!chosen) return;
+    if (!await ctx.ui.confirm(`Delete ${chosen.name}?`, `${chosen.file} is deleted from disk and removed from Warp. /warp hub downloads it again.`)) return;
+    notify(ctx, await host.run(['models', 'delete', chosen.reference], ctx));
   }
 
   /** Explains a setting, offers its allowed values, and saves the choice for the model on the page. */

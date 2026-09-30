@@ -67,8 +67,8 @@ it('lists, finds and selects models by number, name, file or fragment instead of
   expect(service.idOf('lfm-q8.uma')).toBe(service.idAt(2));
   // A number past the list is a downloaded file's, never a fragment of a name such as qwen38.
   expect(() => service.idOf('8')).toThrow('No Warp model matches "8"');
-  expect(await executeWarpCommand(['models', 'remove', 'lfm.uma'], service, { cwd: dir })).toBe('Removed lfm-fixture from Warp; lfm.uma was kept.');
-  expect(await executeWarpCommand(['models', 'remove', 'lfm-q8'], service, { cwd: dir })).toBe('Removed lfm-fixture from Warp; lfm-q8.uma was kept.');
+  expect(await executeWarpCommand(['models', 'unlist', 'lfm.uma'], service, { cwd: dir })).toBe('Unlisted lfm-fixture; lfm.uma was kept.');
+  expect(await executeWarpCommand(['models', 'remove', 'lfm-q8'], service, { cwd: dir })).toBe('Unlisted lfm-fixture; lfm-q8.uma was kept.');
   expect(await readFile(twin)).toBeDefined();
 }));
 
@@ -236,7 +236,7 @@ it('completes model names, settings for the selected model, allowed values and H
   expect(await labels('cfg')).toEqual(['config']);
   expect(await complete('zzz')).toBeNull();
   const models = (await complete('models ', { localModels: async () => ['D:/models/two words.uma'] }))!;
-  expect(models.map(item => item.label)).toEqual(['qwen38-fixture', 'two words.uma', 'add', 'remove']);
+  expect(models.map(item => item.label)).toEqual(['qwen38-fixture', 'two words.uma', 'add', 'unlist', 'delete']);
   expect(models[0]!.description).toBe('in use · context 2,048 · Qwen model.uma');
   expect(models[1]!.value).toBe('models "two words.uma"');
   expect((await complete('models add ', { localModels: async () => ['D:/models/two words.uma'] }))!.map(item => item.value)).toEqual(['models add "D:/models/two words.uma"']);

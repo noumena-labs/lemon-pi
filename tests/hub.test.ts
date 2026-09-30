@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -184,4 +184,88 @@ it('downloads in the background inside Pi and cancels on request, keeping the pa
   await settled('Download of noumenalabs/large-uma cancelled. The partial download is kept');
   expect((await stat(partialPath(path.join(dir, 'models/noumenalabs/large-uma/large-cuda.uma')))).size).toBeGreaterThan(0);
   await handlers.get('session_shutdown')!({ type: 'session_shutdown', reason: 'quit' }, ctx);
+});
+
+it('deletes a downloaded model, set up or not, with its provenance and partial, then downloads it again', async () => {
+  const { service: catalog } = await service();
+  const target = path.join(dir, 'models/noumenalabs/tiny-uma/tiny-cuda.uma');
+  await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir });
+  await executeWarpCommand(['models', 'tiny-cuda'], catalog, { cwd: dir, select: async () => {} });
+  await writeFile(partialPath(target), 'stale');
+  expect(await executeWarpCommand(['models', 'delete', 'tiny-model'], catalog, { cwd: dir }))
+    .toBe(`Deleted tiny-model and removed it from Warp; freed 0.00 GiB in ${path.dirname(target)}.`);
+  for (const file of [target, `${target}.json`, partialPath(target)]) await expect(stat(file)).rejects.toThrow();
+  expect((await readCatalog(catalog.filename)).document.models).toEqual([]);
+  expect(await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir })).toContain('Downloaded and verified tiny-cuda.uma');
+  // A file that was never set up is deleted by its name; a cancelled download by its file name.
+  expect(await executeWarpCommand(['models', 'delete', 'tiny-cuda'], catalog, { cwd: dir })).toMatch(/^Deleted tiny-cuda\.uma; freed/);
+  const cancelled = path.join(dir, 'models/noumenalabs/large-uma/large-cuda.uma');
+  await mkdir(path.dirname(cancelled), { recursive: true });
+  await writeFile(partialPath(cancelled), 'partial'); await writeFile(`${partialPath(cancelled)}.json`, '{}');
+  expect(await executeWarpCommand(['models', 'delete', 'large-cuda.uma'], catalog, { cwd: dir })).toMatch(/^Deleted large-cuda\.uma; freed/);
+  await expect(stat(partialPath(cancelled))).rejects.toThrow();
+  await expect(executeWarpCommand(['models', 'delete', 'large-cuda.uma'], catalog, { cwd: dir })).rejects.toThrow('No Warp model matches');
+  await expect(executeWarpCommand(['models', 'delete'], catalog, { cwd: dir })).rejects.toThrow('Usage: /warp models delete <model>');
+});
+
+it('says how to restore a missing model file, and deletes only unheld files inside the models folder', async () => {
+  const { service: catalog, filename, fit } = await service();
+  const target = path.join(dir, 'models/noumenalabs/tiny-uma/tiny-cuda.uma');
+  await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir });
+  await executeWarpCommand(['models', 'tiny-cuda'], catalog, { cwd: dir, select: async () => {} });
+  // Deleted by hand: the catalog names the command that downloads it again.
+  await rm(target);
+  const reread = new WarpCatalogService(filename, await readCatalog(filename), { fit });
+  expect(reread.catalog.errors[0]!.message).toBe(`Model file not found: ${target}. Download it again with /warp hub noumenalabs/tiny-uma/tiny-cuda.uma, point Warp at another copy with /warp config --model tiny-model path <file.uma>, or take it off the list with /warp models unlist tiny-model.`);
+  await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], reread, { cwd: dir });
+  expect((await readCatalog(filename)).errors).toEqual([]);
+  // A file set up from elsewhere is only forgotten, never deleted.
+  const own = path.join(dir, 'mine.uma');
+  await writeFile(own, small);
+  await reread.add(own, dir);
+  await expect(executeWarpCommand(['models', 'delete', 'mine.uma'], reread, { cwd: dir })).rejects.toThrow('is not in the models folder');
+  expect((await stat(own)).isFile()).toBe(true);
+  // A file that is being downloaded is not deleted under the transfer.
+  await writeFile(`${target}.lock`, String(process.pid));
+  await expect(executeWarpCommand(['models', 'delete', 'tiny-model'], reread, { cwd: dir })).rejects.toThrow('is being downloaded; stop that download first with /warp hub cancel');
+  await rm(`${target}.lock`);
+  // Deleting a set-up model's file runs as maintenance, so no loaded endpoint holds it; a failure keeps it set up.
+  const maintained = new WarpCatalogService(filename, await readCatalog(filename), { maintenance: async () => { throw new Error('Pi is running'); } });
+  await expect(executeWarpCommand(['models', 'delete', 'tiny-model'], maintained, { cwd: dir })).rejects.toThrow('Pi is running');
+  expect((await stat(target)).isFile()).toBe(true);
+  expect(maintained.catalog.document.models.map(entry => entry.id)).toContain('tiny-model');
+});
+
+it('inside Pi, a model whose file was downloaded again is usable without a restart', async () => {
+  const filename = path.join(dir, 'agent/extensions/warp.json');
+  const target = path.join(dir, 'models/noumenalabs/tiny-uma/tiny-cuda.uma');
+  await mkdir(path.dirname(filename), { recursive: true });
+  await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'tiny-model', artifactPath: target, contextWindow: 4096 }] }));
+  let handler!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
+  const pi = { on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<void>) => { handlers.set(name, fn); }, registerProvider: vi.fn(), setModel: vi.fn(async () => true),
+    registerCommand: (_name: string, command: { handler: typeof handler }) => { handler = command.handler; } } as unknown as ExtensionAPI;
+  const { runtime } = registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: () => new FakeRuntime() });
+  const notify = vi.fn();
+  const ctx = { cwd: dir, hasUI: false, mode: 'rpc', isIdle: () => true, ui: { notify, setStatus: vi.fn() } } as unknown as ExtensionCommandContext;
+  // Startup names the model and the problem in one line; /warp models gives the fix.
+  await handlers.get('session_start')!({ type: 'session_start' }, ctx);
+  expect(notify).toHaveBeenCalledWith('Warp: a model needs attention: tiny-model (file not found). See /warp models.', 'warning');
+  await handler('models', ctx);
+  expect(String(notify.mock.lastCall![0])).toContain('Download it again with /warp hub noumenalabs/tiny-uma/tiny-cuda.uma');
+  expect(runtime.modelFor('tiny-model')).toBeUndefined();
+  await handler('hub noumenalabs/tiny-uma/tiny-cuda.uma', ctx);
+  await vi.waitFor(() => expect(runtime.modelFor('tiny-model')).toBeDefined(), { timeout: 10_000 });
+  await handler('models', ctx);
+  expect(String(notify.mock.lastCall![0])).toContain('tiny-model');
+  expect(String(notify.mock.lastCall![0])).toContain('context 4,096');
+  await handlers.get('session_shutdown')!({ type: 'session_shutdown', reason: 'quit' }, ctx);
+});
+
+it('keeps two spaces between a long model or file name and the next column', async () => {
+  const { service: catalog } = await service();
+  const long = path.join(dir, 'models/noumenalabs/UMAHub/qwen38-gsq-rco-iq3s-dflash2/qwen38-gsq-rco-iq3s-dflash2-cuda.uma');
+  await mkdir(path.dirname(long), { recursive: true });
+  await writeFile(long, small);
+  expect(await executeWarpCommand(['models'], catalog, { cwd: dir })).toMatch(/ 1 {3}qwen38-gsq-rco-iq3s-dflash2-cuda\.uma {2}0\.00 GiB/);
 });

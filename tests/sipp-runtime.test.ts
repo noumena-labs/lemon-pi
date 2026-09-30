@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest';
+import { cudaRuntimeDll, ensureCudaRuntimeOnPath } from '../src/runtime/sipp.js';
 import { SippWarpRuntime, type SippModule } from '../src/runtime/sipp-warp.js';
 import type { WarpConfiguration } from '../src/provider/models.js';
 import type { WarpRequest } from '../src/runtime/types.js';
@@ -204,4 +205,24 @@ it('registers through the shared model store, warms once, and rebinds without re
   expect(h.add).toHaveBeenCalledTimes(1);
   expect(() => h.runtime.rebind({ ...configuration.model, contextWindow: 4096 })).toThrow('keep its loaded window');
   await h.runtime.dispose();
+});
+
+it('finds the CUDA runtime in an installed toolkit when a stale PATH lacks it', () => {
+  const toolkit = String.raw`C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA`, windows = String.raw`C:\Windows`;
+  const cuda13 = String.raw`${toolkit}\v13.0\bin\x64`, cuda12 = String.raw`${toolkit}\v12.4\bin`;
+  const present = new Set([[cuda13, cudaRuntimeDll].join('\\')]);
+  const exists = (file: string) => present.has(file);
+  const toolkits = () => ['v12.4', 'v13.0'];
+  // A terminal opened before CUDA 13 was installed: the newest toolkit that has the runtime goes first, for this process.
+  const stale = { PATH: `${cuda12};${windows}`, ProgramFiles: String.raw`C:\Program Files` };
+  expect(ensureCudaRuntimeOnPath(stale, exists, toolkits)).toBe(true);
+  expect(stale.PATH).toBe(`${cuda13};${cuda12};${windows}`);
+  // A PATH that already reaches it is left alone.
+  const current = { PATH: `${cuda13};${windows}` };
+  expect(ensureCudaRuntimeOnPath(current, exists, toolkits)).toBe(true);
+  expect(current.PATH).toBe(`${cuda13};${windows}`);
+  // Without CUDA 13 anywhere, nothing changes and loading reports the missing runtime.
+  const missing = { PATH: windows, ProgramFiles: String.raw`C:\Program Files` };
+  expect(ensureCudaRuntimeOnPath(missing, () => false, () => ['v12.4'])).toBe(false);
+  expect(missing.PATH).toBe(windows);
 });
