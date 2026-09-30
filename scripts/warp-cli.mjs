@@ -7,6 +7,7 @@ import { getAgentDir, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { readCatalog } from '../dist/src/provider/catalog.js';
 import { WarpCatalogService, executeWarpCommand, saveStartupDefault, warpUsage } from '../dist/src/provider/commands.js';
 import { formatProgress } from '../dist/src/hub/pull.js';
+import { syncCompactionSettings } from '../dist/src/provider/compaction-settings.js';
 import { gpuInfo, loadSipp } from '../dist/src/runtime/sipp.js';
 import { assertNoActivePi } from '../dist/src/runtime/live-process.js';
 
@@ -86,6 +87,9 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
     const named = words.indexOf('--model'), setting = words.filter((_word, index) => index !== named && index !== named + 1);
     const changed = (words[0] === 'models' && words[1]) || (words[0] === 'prefs' && words[2]) || (words[0] === 'config' && (setting.length >= 3 || setting[1] === 'tune'));
     if (changed) process.stdout.write(`Saved to ${words[0] === 'models' && !['add', 'unlist', 'remove', 'delete'].includes(words[1]) ? path.join(agentDir, 'settings.json') : filename}. A running Pi picks it up on its next /warp command.\n`);
+    // Pi's compaction limits follow each model's context window; Pi reads them at startup and on /reload.
+    const updated = await syncCompactionSettings(agentDir, service.catalog.document.models);
+    if (updated.length) process.stdout.write(`Updated Pi's compaction limits for ${updated.join(', ')} to fit their context windows. A running Pi applies them after /reload.\n`);
     return 0;
   } catch (error) {
     process.stderr.write(`${error instanceof Error ? error.message : String(error)}\nConfiguration: ${filename}\n`);

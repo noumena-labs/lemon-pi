@@ -11,6 +11,7 @@ import { forgetResident, residentCoordinator } from '../runtime/residency.js';
 import { createWarpProvider } from './provider.js';
 import { continueTruncatedResponses } from './continuation.js';
 import { registerWarpCompaction } from './compaction.js';
+import { syncCompactionSettings } from './compaction-settings.js';
 import { inspectNativeReadiness } from '../runtime/readiness.js';
 import { activePiProcesses, markPiActive } from '../runtime/live-process.js';
 import { traceProblem } from '../telemetry/trace.js';
@@ -44,13 +45,15 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
   const warnCompaction = (ctx: { cwd: string; ui: { notify(message: string, level: 'warning'): void } }, modelId: string) => {
     const model = runtime.modelFor(modelId);
     if (!model) return;
-    const settings = SettingsManager.create(ctx.cwd, agentDir).getCompactionSettings();
+    const settings = SettingsManager.create(ctx.cwd, agentDir).getCompactionSettings({ provider: 'warp', id: model.id } as Parameters<SettingsManager['getCompactionSettings']>[0]);
     const key = `${model.id}:${model.contextWindow}:${settings.reserveTokens}:${settings.keepRecentTokens}`;
     if (settings.enabled && (settings.reserveTokens >= model.contextWindow || settings.keepRecentTokens > model.contextWindow - settings.reserveTokens) && !compactionWarnings.has(key)) {
       compactionWarnings.add(key);
-      ctx.ui.notify(`Pi compaction settings leave too little room for ${model.name ?? model.id}. Adjust reserveTokens and keepRecentTokens in Pi settings.json for this context window.`, 'warning');
+      ctx.ui.notify(`Pi compaction settings leave too little room for ${model.name ?? model.id}. Run /reload to apply the limits Warp set for its context window.`, 'warning');
     }
   };
+  /** Pi's compaction limits follow each Warp model's context window; returns the models whose limits changed. */
+  const syncCompaction = () => syncCompactionSettings(agentDir, catalog.document.models);
   const integration = createWarpProvider(runtime, () => catalog.configurations.map(config => config.model));
   const publish = () => pi.registerProvider(integration.provider);
   publish();
@@ -111,6 +114,21 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
         else notify(ctx, error instanceof Error ? error.message : String(error), 'error');
       } finally { download = undefined; setStatus(ctx, undefined, 'warp-download'); }
     })();
+  };
+  /**
+   * After a command that set up a model or changed a context window, Pi's compaction limits follow, and Pi
+   * reloads its settings to use them. Commands run between turns; a running download would not survive the
+   * reload, so then the reload is left to the user.
+   */
+  const applyCompactionLimits = async (ctx: ExtensionCommandContext) => {
+    let updated: string[];
+    try { updated = await syncCompaction(); }
+    catch (error) { notify(ctx, `Warp could not update Pi's compaction limits: ${error instanceof Error ? error.message : String(error)}`, 'warning'); return; }
+    if (!updated.length) return;
+    const names = updated.map(nameOf).join(', ');
+    if (download || !ctx.isIdle()) { notify(ctx, `Warp updated Pi's compaction limits for ${names}. Run /reload${download ? ' after the download finishes' : ''} to apply them.`); return; }
+    notify(ctx, `Warp updated Pi's compaction limits for ${names} to fit their context windows; reloading Pi to apply them.`);
+    await ctx.reload();
   };
   const cancelDownload = (ctx: ExtensionContext) => {
     if (!download) notify(ctx, 'No Warp download is running.');
@@ -307,6 +325,9 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     installAutocomplete(ctx);
     await refreshCatalog(ctx);
     if (initialError) ctx.ui.notify(initialError, 'warning');
+    // Windows changed outside Pi (the shell, setup) apply at the next /reload.
+    const updated = await syncCompaction().catch(error => { ctx.ui.notify(`Warp could not update Pi's compaction limits: ${error instanceof Error ? error.message : String(error)}`, 'warning'); return []; });
+    if (updated.length) ctx.ui.notify(`Warp updated Pi's compaction limits for ${updated.map(nameOf).join(', ')} to fit their context windows. Run /reload to apply them.`, 'info');
     // One short line at startup; /warp models shows each problem in full with its fix.
     if (catalog.errors.length) {
       const reasons = catalog.errors.map(error => `${error.id} (${error.message.startsWith('Model file not found') ? 'file not found' : error.message.split(/(?<=\.)\s/)[0]})`);
@@ -353,7 +374,8 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
       if (!rest.length && ctx.hasUI && menus.has(command)) { await menus.open(command, ctx); return; }
       notify(ctx, command === 'info' && !rest.length ? await info(ctx) : await run(words, ctx));
     } catch (error) { notify(ctx, error instanceof Error ? error.message : String(error), 'error'); }
-    finally { activeContext = undefined; }
+    // Every path, including menus that return early, may have set up a model or changed a window.
+    finally { activeContext = undefined; await applyCompactionLimits(ctx); }
   } });
   return { runtime, integration };
 }

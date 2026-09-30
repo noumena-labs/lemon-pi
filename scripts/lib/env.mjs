@@ -29,7 +29,7 @@ export function absoluteArtifactPaths(value, descriptor) {
 export async function library() {
   const load = file => import(pathToFileURL(path.join(root, 'dist/src', file)).href);
   const modules = await Promise.all(['provider/models.js', 'provider/catalog.js', 'provider/commands.js', 'runtime/readiness.js',
-    'runtime/fitting.js', 'runtime/uma.js', 'runtime/live-process.js'].map(load));
+    'runtime/fitting.js', 'runtime/uma.js', 'runtime/live-process.js', 'provider/compaction-settings.js'].map(load));
   return Object.assign({}, ...modules);
 }
 export function checkNode(version = process.versions.node) {
