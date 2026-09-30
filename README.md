@@ -7,7 +7,8 @@
 A [Pi](https://github.com/earendil-works/pi) package that runs sealed `.uma` models locally through the
 repository-vendored Sipp/Warp runtime. Stock Pi keeps its TUI, prompts, tools and sessions; Warp
 supplies inference. Requires Node >=22.19.0 and Windows x64 or Linux x64 with CUDA 13, or macOS arm64
-with Metal. Public Sipp packages do not contain the UMA API used here.
+with Metal. The published package's postinstall downloads NVIDIA's CUDA 13 libraries when none is
+installed (`src/runtime/cuda.ts`; the files come from the "Publish CUDA bundle" workflow). Public Sipp packages do not contain the UMA API used here.
 
 ## Start here
 

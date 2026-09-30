@@ -70,10 +70,13 @@ export async function stageRelease() {
   // Pi loads the compiled extension.
   const lemon = path.join(packagesDir, 'lemon-pi');
   execFileSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'), '-p', 'tsconfig.release.json', '--outDir', path.join(lemon, 'dist')], { cwd: root, stdio: 'inherit' });
-  const cli = await readFile(path.join(root, 'scripts/warp-cli.mjs'), 'utf8');
-  const { outputText } = ts.transpileModule(cli, { fileName: 'warp-cli.mjs', compilerOptions: { removeComments: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
+  // The CLI, and the postinstall that downloads NVIDIA's CUDA libraries when no CUDA 13 is installed.
   await mkdir(path.join(lemon, 'scripts'), { recursive: true });
-  await writeFile(path.join(lemon, 'scripts/warp-cli.mjs'), outputText);
+  for (const script of ['warp-cli.mjs', 'postinstall.mjs']) {
+    const source = await readFile(path.join(root, 'scripts', script), 'utf8');
+    const { outputText } = ts.transpileModule(source, { fileName: script, compilerOptions: { removeComments: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
+    await writeFile(path.join(lemon, 'scripts', script), outputText);
+  }
   await cp(path.join(root, 'LICENSE'), path.join(lemon, 'LICENSE'));
   await cp(path.join(root, 'release/README.md'), path.join(lemon, 'README.md'));
   // The router loads `<its package name>-<platform>`, so its own package.json names lemon-pi; it is CommonJS
@@ -85,7 +88,8 @@ export async function stageRelease() {
   await writeJson(path.join(lemon, 'package.json'), {
     name, version, description: project.description, type: project.type, license: project.license,
     engines: project.engines, keywords: project.keywords, repository, pi: { extensions: ['./dist/extensions/warp.js'] }, bin: project.bin,
-    files: ['dist', 'scripts/warp-cli.mjs', 'sipp', 'LICENSE', 'README.md'], peerDependencies: project.peerDependencies, dependencies,
+    scripts: { postinstall: 'node scripts/postinstall.mjs' },
+    files: ['dist', 'scripts/warp-cli.mjs', 'scripts/postinstall.mjs', 'sipp', 'LICENSE', 'README.md'], peerDependencies: project.peerDependencies, dependencies,
     optionalDependencies: Object.fromEntries(targets.map(target => [`${name}-${platformOf(target)}`, version])),
     publishConfig,
   });

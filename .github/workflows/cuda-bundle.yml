@@ -1,0 +1,78 @@
+name: Publish CUDA bundle
+
+# Uploads the NVIDIA CUDA 13 libraries lemon-pi's postinstall downloads when no CUDA 13 is installed, to the
+# S3 bucket behind lemon-pi's CloudFront (infra/cuda-cdn.yml), and produces the src/runtime/cuda-bundle.ts that
+# pins them. Published files never change: a new CUDA redist release gets a new cuda/<redist>/ prefix.
+# Needs repository variables AWS_ROLE_ARN, CUDA_BUCKET and CUDA_CDN_DOMAIN (the stack's outputs).
+
+on:
+  workflow_dispatch:
+    inputs:
+      redist:
+        description: NVIDIA CUDA redist release (developer.download.nvidia.com/compute/cuda/redist/redistrib_<this>.json)
+        required: true
+        default: '13.0.3'
+        type: string
+
+permissions:
+  # id-token: write lets the job assume the upload role through GitHub's OIDC provider; no AWS keys are stored.
+  id-token: write
+  contents: read
+
+concurrency:
+  group: cuda-bundle
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    name: Build and upload CUDA ${{ inputs.redist }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Require main
+        shell: bash
+        run: |
+          if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+            echo "::error::The upload role trusts main only. Run this workflow from main."
+            exit 1
+          fi
+
+      - name: Check out repository
+        uses: actions/checkout@v6.0.2
+
+      - name: Set up Node
+        uses: actions/setup-node@v6.4.0
+        with:
+          node-version: 22
+
+      - name: Assume the upload role
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Build and upload
+        shell: bash
+        env:
+          REDIST: ${{ inputs.redist }}
+          BUCKET: ${{ vars.CUDA_BUCKET }}
+          CDN: ${{ vars.CUDA_CDN_DOMAIN }}
+        run: node scripts/cuda-bundle.mjs --redist "$REDIST" --base-url "https://$CDN/cuda" --out "$RUNNER_TEMP/cuda" --bucket "$BUCKET"
+
+      - name: Summarize
+        shell: bash
+        run: |
+          {
+            echo "### CUDA bundle ${{ inputs.redist }}"
+            echo "Replace src/runtime/cuda-bundle.ts with this (also attached as the cuda-bundle artifact):"
+            echo '```ts'
+            cat "$RUNNER_TEMP/cuda/cuda-bundle.ts"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep cuda-bundle.ts
+        uses: actions/upload-artifact@v6.0.0
+        with:
+          name: cuda-bundle
+          path: ${{ runner.temp }}/cuda/cuda-bundle.ts
+          retention-days: 30

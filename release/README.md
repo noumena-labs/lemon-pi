@@ -8,9 +8,13 @@ with it in Pi — no API key, nothing leaves your machine.
 
 | Platform | GPU | Also needed |
 | --- | --- | --- |
-| Windows x64 | NVIDIA, driver 580 or newer | [CUDA Toolkit 13](https://developer.nvidia.com/cuda-downloads) |
-| Linux x64 (glibc) | NVIDIA, driver 580 or newer | CUDA 13 runtime libraries (`libcudart.so.13`, `libcublas.so.13`) on the library path |
+| Windows x64 | NVIDIA, driver 580 or newer | Nothing: installing lemon-pi downloads the CUDA 13 libraries |
+| Linux x64 (glibc) | NVIDIA, driver 580 or newer | Nothing: installing lemon-pi downloads the CUDA 13 libraries |
 | macOS, Apple Silicon | Built in (Metal) | Nothing |
+
+On Windows and Linux, installing lemon-pi checks for CUDA 13. When none is installed, it downloads NVIDIA's
+CUDA 13 libraries (about 400 MB, once) into `~/.sipp/cuda`, so the install takes a few minutes longer. An
+installed CUDA 13 toolkit is used instead when there is one. CUDA 12 or older cannot stand in for it.
 
 You also need Pi 0.99 or newer (running on Node.js 22.19 or newer), and disk space for models (the current
 Qwen build is about 12.5 GB).
@@ -83,12 +87,16 @@ remove the models folder yourself.
 
 ## Troubleshooting
 
-- **"Warp needs the CUDA 13 runtime"** (Windows) or **"Warp needs the CUDA 13 libraries"** (Linux):
-  install the CUDA 13 toolkit. CUDA 12 or older does not work: each CUDA major version has its own
-  libraries, but CUDA 13 installs next to it. lemon-pi finds a toolkit under the default install folder
-  (`C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA`, or `/usr/local/cuda-13.*`) or `CUDA_PATH`, even
-  in a terminal opened before the install. Anywhere else on Linux, add it to the loader path, for example
-  `export LD_LIBRARY_PATH=/opt/cuda-13/lib64:$LD_LIBRARY_PATH`, then restart Pi.
+- **"Warp needs the CUDA 13 runtime"** (Windows) or **"Warp needs the CUDA 13 libraries"** (Linux): the
+  install did not download them. The message says why, for example a missing or old NVIDIA driver. The
+  download runs from npm's install script, which pnpm, bun and npm's `ignore-scripts` setting skip:
+  reinstall with npm (`pi install npm:@sipphq/lemon-pi`). Or install the CUDA 13 toolkit: lemon-pi finds
+  it under the default install folder (`C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA`, or
+  `/usr/local/cuda-13.*`) or `CUDA_PATH`. Anywhere else on Linux, add it to the loader path, for example
+  `export LD_LIBRARY_PATH=/opt/cuda-13/lib64:$LD_LIBRARY_PATH`, then restart Pi. CUDA 12 or older does not
+  work: each CUDA major version has its own libraries.
+- **Installing behind a proxy or mirror**: set `LEMON_PI_CUDA_BASE_URL` to a mirror of the CUDA download,
+  or `LEMON_PI_SKIP_CUDA_DOWNLOAD=1` to skip it and install the CUDA 13 toolkit yourself.
 - **A model "needs attention"**: `/warp models` says why and which command fixes it — usually a moved
   or deleted file that `/warp hub` can download again.
 - **Out of GPU memory**: close other GPU programs, or give the model a smaller share with
