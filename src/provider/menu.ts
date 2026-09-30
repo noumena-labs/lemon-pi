@@ -250,7 +250,7 @@ export function createWarpMenus(host: WarpMenuHost) {
     const rows: Array<[string, Choice]> = [
       ...(running ? [[`Cancel downloading ${running.label}${running.percent === undefined ? '' : ` (${running.percent}%)`}`, { kind: 'cancel' }] as [string, Choice]] : []),
       ['Search…', { kind: 'search' }],
-      ...repos.map((repo): [string, Choice] => [row(repo.id, repo.files.join(', '), 34), { kind: 'repo', id: repo.id }]),
+      ...repos.map((repo): [string, Choice] => [repo.id, { kind: 'repo', id: repo.id }]),
       ['Enter a repository (org/repo)…', { kind: 'enter' }],
     ];
     const heading = query === undefined ? `Hugging Face · ${defaultOrg}${repos.length ? '' : ' (no .uma repositories yet)'}` : `Hugging Face · "${query}" in ${defaultOrg}${repos.length ? '' : ' (no matches)'}`;
