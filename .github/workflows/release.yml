@@ -21,6 +21,8 @@ on:
         type: boolean
 
 permissions:
+  # actions: read lets the preflight look up the CI run for the release commit.
+  actions: read
   contents: read
 
 concurrency:
