@@ -39,7 +39,9 @@ export async function stageRelease() {
   const manifest = await verifyVendor(vendor);
   const targets = vendorTargets(manifest);
   const project = await readJson(path.join(root, 'package.json'));
-  const { name, version } = project;
+  // The release workflow passes the version it picked (scripts/release-version.mjs); a local stage uses package.json's.
+  const { name } = project, version = process.env.RELEASE_VERSION || project.version;
+  if (!/^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$/.test(version)) throw new Error(`Invalid release version: ${version}`);
 
   if (path.basename(releaseDir) !== 'release' || path.dirname(releaseDir) !== path.join(root, '.build')) throw new Error('Unsafe release directory');
   await rm(releaseDir, { recursive: true, force: true });
