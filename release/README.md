@@ -66,6 +66,9 @@ names as you type.
 - **Downloaded models:** `~/.sipp/models/<org>/<repo>/<file>.uma`. Change the folder with
   `/warp prefs models-dir <path>` or the `SIPP_MODELS_DIR` environment variable.
 - **Model settings:** `~/.pi/agent/extensions/warp.json` (`/warp info` prints the exact path).
+- **Compaction limits:** lemon-pi keeps `compaction.modelOverrides` for each Warp model in
+  `~/.pi/agent/settings.json` sized to its context window, so Pi can compact a long conversation even in a
+  small window. When a `/warp` command changes a window, Pi reloads its settings after the command.
 - **Set up a file from elsewhere:** `/warp models add <path/to/model.uma>`.
 
 ## Update and uninstall
@@ -80,11 +83,12 @@ remove the models folder yourself.
 
 ## Troubleshooting
 
-- **"Warp needs the CUDA 13 runtime"** (Windows): install the CUDA 13 toolkit. lemon-pi finds it even
-  in a terminal opened before the install.
-- **"Sipp failed to load a usable Node backend"** (Linux): add the CUDA 13 libraries to the loader
-  path, for example `export LD_LIBRARY_PATH=/usr/local/cuda-13.0/lib64:$LD_LIBRARY_PATH`, then
-  restart Pi.
+- **"Warp needs the CUDA 13 runtime"** (Windows) or **"Warp needs the CUDA 13 libraries"** (Linux):
+  install the CUDA 13 toolkit. CUDA 12 or older does not work: each CUDA major version has its own
+  libraries, but CUDA 13 installs next to it. lemon-pi finds a toolkit under the default install folder
+  (`C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA`, or `/usr/local/cuda-13.*`) or `CUDA_PATH`, even
+  in a terminal opened before the install. Anywhere else on Linux, add it to the loader path, for example
+  `export LD_LIBRARY_PATH=/opt/cuda-13/lib64:$LD_LIBRARY_PATH`, then restart Pi.
 - **A model "needs attention"**: `/warp models` says why and which command fixes it — usually a moved
   or deleted file that `/warp hub` can download again.
 - **Out of GPU memory**: close other GPU programs, or give the model a smaller share with

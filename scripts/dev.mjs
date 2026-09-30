@@ -137,6 +137,8 @@ export async function configureModels(location, options, fit) {
     }
     if (JSON.stringify(next) !== JSON.stringify(settings)) await writeJson(settingsPath, next);
   }
+  // Each model's own compaction limits, which Pi prefers to the shared ones above.
+  await api.syncCompactionSettings(location.agent, saved.document.models);
   return failures;
 }
 

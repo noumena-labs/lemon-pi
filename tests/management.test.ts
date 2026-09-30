@@ -40,14 +40,16 @@ async function registered(dir: string, filename: string, options: { fit?: Return
   let handler!: Handler, completions!: Completions;
   const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
   const script = scriptedUi();
-  const ctx = { cwd: dir, hasUI: true, mode: 'tui', isIdle: () => true, getContextUsage: () => ({ tokens: 1200 }), ui: script.ui } as unknown as ExtensionCommandContext;
+  // Pi reloads its settings when Warp changes a model's compaction limits.
+  const reload = vi.fn(async () => {});
+  const ctx = { cwd: dir, hasUI: true, mode: 'tui', isIdle: () => true, getContextUsage: () => ({ tokens: 1200 }), reload, ui: script.ui } as unknown as ExtensionCommandContext;
   const setModel = vi.fn(async (model: { id: string }) => { Object.assign(ctx, { model: { provider: 'warp', id: model.id } }); return true; });
   const pi = { on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<void>) => { handlers.set(name, fn); }, registerProvider: vi.fn(), setModel,
     registerCommand: (_name: string, command: { handler: Handler; getArgumentCompletions: Completions }) => { handler = command.handler; completions = command.getArgumentCompletions; } } as unknown as ExtensionAPI;
   // A fake endpoint that records a load time when it is warmed, as the Sipp runtime does.
   const factory = () => { const runtime = new FakeRuntime() as FakeRuntime & { loadMs?: number }; runtime.warm = async () => { runtime.loadMs = 1500; }; return runtime; };
   const integration = registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: factory, ...(options.fit ? { fit: options.fit as never } : {}) });
-  return { pi, setModel, handler, completions, handlers, integration, script, ctx, shutdown: () => handlers.get('session_shutdown')!({ type: 'session_shutdown', reason: 'quit' }, ctx) };
+  return { pi, setModel, reload, handler, completions, handlers, integration, script, ctx, shutdown: () => handlers.get('session_shutdown')!({ type: 'session_shutdown', reason: 'quit' }, ctx) };
 }
 
 it('names the selected model everywhere and configures it without an ID', async () => {
@@ -66,6 +68,8 @@ it('names the selected model everywhere and configures it without an ID', async 
     const fit = vi.fn(async () => ({ gpu: 'fixture GPU', totalBytes: 1000, weightBytes: 100, deviceBytes: 500, contextWindow: 2048 }));
     const warp = await registered(dir, filename, { fit });
     shutdown = warp.shutdown;
+    // Pi starts the session before any command: Warp brings Pi's compaction limits in line with the catalog.
+    await warp.handlers.get('session_start')!({ type: 'session_start' }, warp.ctx);
     const { handler, script, ctx } = warp;
     // No Warp model selected: the menu says so, and config asks for a model first, then opens its page.
     script.picks.push('config', '  fixture-family');
@@ -94,7 +98,8 @@ it('names the selected model everywhere and configures it without an ID', async 
     script.ui.select.mockClear();
     await handler('config max-tokens 1000', ctx);
     expect(script.ui.select).not.toHaveBeenCalled();
-    expect(script.last()).toBe('Saved fixture-family: max-tokens 1,000; context 8,192 tokens (stated).');
+    // The response limit sets the room Pi reserves when compacting, so Pi reloads its limits.
+    expect(script.messages().slice(-2)).toEqual(['Saved fixture-family: max-tokens 1,000; context 8,192 tokens (stated).', "Warp updated Pi's compaction limits for fixture-family to fit their context windows; reloading Pi to apply them."]);
     // A declared tunable is explained, offered within its UMA domain, and loaded with.
     script.picks.push('kv_format', '1');
     await handler('config', ctx);
@@ -136,7 +141,7 @@ it('names the selected model everywhere and configures it without an ID', async 
     // Removing asks which model and confirms; the file stays.
     script.picks.push('  Unlist a model', '  fixture-family');
     await handler('models', ctx);
-    expect(script.last()).toBe('Unlisted fixture-family; one.uma was kept.');
+    expect(script.messages().slice(-2)).toEqual(['Unlisted fixture-family; one.uma was kept.', "Warp updated Pi's compaction limits for fixture-family to fit their context windows; reloading Pi to apply them."]);
     expect((await readCatalog(filename)).configurations.map(config => config.model.id)).toEqual(['tiny-model']);
     // Preferences are global and say so.
     script.picks.push('prefs', 'preload', 'off');
@@ -246,10 +251,12 @@ it('treats the model in use as unselected once it is unlisted, in every menu', a
     const state = await registered(dir, filename);
     shutdown = state.shutdown;
     const { handler, script, ctx } = state;
+    await state.handlers.get('session_start')!({ type: 'session_start' }, ctx);
     await handler('models fixture-family', ctx);
     expect(script.last()).toBe('Using fixture-family.');
     await handler('models unlist fixture-family', ctx);
-    expect(script.last()).toBe('Unlisted fixture-family; one.uma was kept.');
+    // Its compaction limits go with it.
+    expect(script.messages().slice(-2)).toEqual(['Unlisted fixture-family; one.uma was kept.', "Warp updated Pi's compaction limits for fixture-family to fit their context windows; reloading Pi to apply them."]);
     // Pi still names the unlisted model as its own; Warp no longer looks it up.
     const errors = () => script.notify.mock.calls.filter(call => call[1] === 'error').map(call => String(call[0]));
     for (const command of ['', 'models', 'config', 'info']) await handler(command, ctx);
@@ -259,5 +266,46 @@ it('treats the model in use as unselected once it is unlisted, in every menu', a
     await handler('config', ctx);
     expect(errors()).toEqual([]);
     expect(await state.completions('config ')).not.toBeNull();
+  } finally { await shutdown?.(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it("keeps Pi's compaction limits in step with each model's window and reloads Pi only between turns", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-compaction-limits-'));
+  const filename = path.join(dir, 'agent/extensions/warp.json');
+  const settingsPath = path.join(dir, 'agent/settings.json');
+  vi.stubEnv('SIPP_MODELS_DIR', path.join(dir, 'models'));
+  let shutdown: (() => Promise<void>) | undefined;
+  try {
+    await mkdir(path.dirname(filename), { recursive: true });
+    await writeUmaFixture(path.join(dir, 'one.uma'));
+    // Another provider's override and other settings stay as they are.
+    await writeFile(settingsPath, JSON.stringify({ theme: 'dark', compaction: { modelOverrides: { 'anthropic/claude': { keepRecentTokens: 1 } } } }));
+    const fit = vi.fn(async () => ({ gpu: 'Fixture GPU', totalBytes: 1, weightBytes: 1, deviceBytes: 1, contextWindow: 9216 }));
+    const state = await registered(dir, filename, { fit });
+    shutdown = state.shutdown;
+    const { handler, script, ctx, reload } = state;
+    const overrides = async () => JSON.parse(await readFile(settingsPath, 'utf8')).compaction.modelOverrides;
+
+    // A fitted window: Pi keeps a quarter of it and reserves room for a reply, then reloads to use them.
+    await handler(`models add "${path.join(dir, 'one.uma')}"`, ctx);
+    expect(await overrides()).toEqual({ 'anthropic/claude': { keepRecentTokens: 1 }, 'warp/fixture-family': { reserveTokens: 5760, keepRecentTokens: 2304 } });
+    expect(JSON.parse(await readFile(settingsPath, 'utf8')).theme).toBe('dark');
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(script.messages()).toContain("Warp updated Pi's compaction limits for fixture-family to fit their context windows; reloading Pi to apply them.");
+    // A stated window updates them too; a command that changes no window reloads nothing.
+    await handler('config --model fixture-family context 16384', ctx);
+    expect((await overrides())['warp/fixture-family']).toEqual({ reserveTokens: 8192, keepRecentTokens: 4096 });
+    expect(reload).toHaveBeenCalledTimes(2);
+    await handler('info', ctx);
+    expect(reload).toHaveBeenCalledTimes(2);
+    // Mid-turn, the limits are saved and the reload is left for later.
+    Object.assign(ctx, { isIdle: () => false });
+    await handler('models unlist fixture-family', ctx);
+    Object.assign(ctx, { isIdle: () => true });
+    // The unlist itself refuses mid-turn, so nothing changed yet.
+    expect((await overrides())['warp/fixture-family']).toBeDefined();
+    await handler('models unlist fixture-family', ctx);
+    expect(await overrides()).toEqual({ 'anthropic/claude': { keepRecentTokens: 1 } });
+    expect(reload).toHaveBeenCalledTimes(3);
   } finally { await shutdown?.(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
 });
