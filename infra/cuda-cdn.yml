@@ -7,7 +7,13 @@ Parameters:
   GitHubRepository:
     Type: String
     Default: noumena-labs/lemon-pi
-    Description: owner/repo whose main-branch workflows may upload.
+    Description: owner/repo whose main-branch workflows may upload, as GitHub's default OIDC subject names it.
+  GitHubRepositoryIds:
+    Type: String
+    Default: noumena-labs@223533041/lemon-pi@1381685511
+    Description: >
+      The same repository as owner@<owner id>/repo@<repository id>, the form GitHub's OIDC subject uses when
+      immutable identifiers are on; it survives renames.
   CreateGitHubOidcProvider:
     Type: String
     AllowedValues: ['true', 'false']
@@ -118,7 +124,10 @@ Resources:
             Condition:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
-                token.actions.githubusercontent.com:sub: !Sub 'repo:${GitHubRepository}:ref:refs/heads/main'
+                # Either subject form GitHub issues for this repository's main branch, and nothing else.
+                token.actions.githubusercontent.com:sub:
+                  - !Sub 'repo:${GitHubRepositoryIds}:ref:refs/heads/main'
+                  - !Sub 'repo:${GitHubRepository}:ref:refs/heads/main'
       Policies:
         - PolicyName: upload-cuda
           PolicyDocument:

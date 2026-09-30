@@ -4,7 +4,9 @@ name: Release lemon-pi
 #   @sipphq/lemon-pi-<platform>  the vendored Sipp binary for one platform; npm installs only the matching one
 #   @sipphq/lemon-pi             the Pi package users install: pi install npm:@sipphq/lemon-pi
 # Nothing is compiled: the binaries are the ones vendored in vendor/sipp by the Sipp import PRs. Every
-# package takes package.json's version, so each release bumps it.
+# package takes the release version: the highest @sipphq/lemon-pi on npm, bumped by the bump input
+# (scripts/release-version.mjs); package.json's version is used instead only when it is higher. After
+# publishing, the version is committed to package.json on main.
 
 on:
   workflow_dispatch:
@@ -14,6 +16,12 @@ on:
         required: true
         default: latest
         type: string
+      bump:
+        description: Which part of the published version to increase
+        required: true
+        default: patch
+        type: choice
+        options: [patch, minor, major]
       dry_run:
         description: Stage, smoke-test and dry-run publish without publishing
         required: false
@@ -95,11 +103,12 @@ jobs:
         shell: bash
         env:
           DRY_RUN: ${{ inputs.dry_run }}
+          BUMP: ${{ inputs.bump }}
         run: |
           set -euo pipefail
           level="error"
           if [ "$DRY_RUN" = "true" ]; then level="warning"; fi
-          version="$(node -p "require('./package.json').version")"
+          version="$(node scripts/release-version.mjs "$BUMP")"
           revision="$(node -p "require('./vendor/sipp/manifest.json').sourceRevision")"
           tag="lemon-pi-v$version"
           conflicts=0
@@ -111,7 +120,7 @@ jobs:
           }
 
           if [ "$(registry_doc @sipphq/lemon-pi)" = "200" ] && jq -e --arg v "$version" '.versions[$v]' /tmp/npm-package.json > /dev/null; then
-            echo "::${level}::@sipphq/lemon-pi@$version is already on npm; bump package.json version."
+            echo "::${level}::@sipphq/lemon-pi@$version is already on npm."
             conflicts=1
           fi
           if [ -n "$(git ls-remote --tags --refs origin "refs/tags/$tag")" ]; then
@@ -120,7 +129,7 @@ jobs:
           fi
           {
             echo "### lemon-pi release"
-            echo "- @sipphq/lemon-pi $version (tag $tag), Sipp $revision"
+            echo "- @sipphq/lemon-pi $version ($BUMP bump; tag $tag), Sipp $revision"
             echo "- npm dist-tag ${{ inputs.npm_tag }}; dry run $DRY_RUN"
           } >> "$GITHUB_STEP_SUMMARY"
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -153,6 +162,8 @@ jobs:
           npm test
 
       - name: Build and stage packages
+        env:
+          RELEASE_VERSION: ${{ needs.preflight.outputs.version }}
         run: |
           npm run build
           npm run release:stage
@@ -285,3 +296,24 @@ jobs:
             ```sh
             pi install npm:@sipphq/lemon-pi@${{ needs.preflight.outputs.version }}
             ```
+
+      # The repository records what npm has. Without [skip ci]: the next release's preflight needs a green CI
+      # run for the commit it releases, which is this one when nothing else lands first.
+      - name: Record the version in package.json
+        shell: bash
+        env:
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git checkout -B release-version origin/main
+          if [ "$(node -p "require('./package.json').version")" = "$VERSION" ]; then
+            echo "package.json already records $VERSION."
+            exit 0
+          fi
+          npm version "$VERSION" --no-git-tag-version --ignore-scripts
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "chore(release): lemon-pi $VERSION"
+          git push origin HEAD:main
+          echo "- Recorded $VERSION in package.json on main" >> "$GITHUB_STEP_SUMMARY"

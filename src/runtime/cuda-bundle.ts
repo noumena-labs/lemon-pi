@@ -7,5 +7,59 @@ import type { CudaBundle } from './cuda.js';
 export const cudaBundle: CudaBundle = {
   version: '13.0.3',
   baseUrl: 'https://d27ul77tgvshhk.cloudfront.net/cuda',
-  platforms: {},
+  platforms: {
+    'win32-x64': [
+      {
+        name: 'cublas64_13.dll',
+        size: 51561584,
+        sha256: 'b787fada026a2cfe3eb07fe6f15b73b7a2aec6083a3cbc9584eb006737b980d6',
+        gzipSize: 47561296,
+        gzipSha256: 'bed77d0cfd1fe5a08126c12b8da0d4a86767a8878db167526b7e55c44235fe21'
+      },
+      {
+        name: 'cublasLt64_13.dll',
+        size: 480399472,
+        sha256: '5d9ef9e66b68713f2b2a9cd6f0219f20f458e5d36e893fe34fe483bbcd68a744',
+        gzipSize: 356550750,
+        gzipSha256: '0099e3f52ca4c41d6b69239234c46cd9e154e6f9fefc33fd5f26b442cee74587'
+      },
+      {
+        name: 'NVIDIA-LICENSE.txt',
+        size: 67875,
+        sha256: 'f176e5fd245a4ff1d7aee743e345e14b29c4b724f150e4858c4c6a313966d1fb',
+        gzipSize: 16033,
+        gzipSha256: 'e4ac1b5c7511ae7bcb2fa1f841caa22362bc712b28725bcdf7f19eb37f575e17'
+      }
+    ],
+    'linux-x64': [
+      {
+        name: 'libcudart.so.13',
+        size: 704288,
+        sha256: '96c42e418cec19054186b9429c321603cc190bf26a18104e19408117a2a817b0',
+        gzipSize: 208032,
+        gzipSha256: '63a76191dbcc25ba9ddae06c567230bfbcc0fb821a93d70955ad3bd4692a5c66'
+      },
+      {
+        name: 'NVIDIA-LICENSE.txt',
+        size: 67875,
+        sha256: 'f176e5fd245a4ff1d7aee743e345e14b29c4b724f150e4858c4c6a313966d1fb',
+        gzipSize: 16033,
+        gzipSha256: 'e4ac1b5c7511ae7bcb2fa1f841caa22362bc712b28725bcdf7f19eb37f575e17'
+      },
+      {
+        name: 'libcublas.so.13',
+        size: 54177976,
+        sha256: '25cde432108543626df85d887c730bf2cab96803ca16f9654e4abc8d2b45833e',
+        gzipSize: 48040991,
+        gzipSha256: '9e264fae9af7566c232513e857f793bfce530bc6d76ec45a2c6521c50ecbf8e1'
+      },
+      {
+        name: 'libcublasLt.so.13',
+        size: 541607888,
+        sha256: '1489aeb75d55ee55782798343ac66f57771d561cc1fe1e0491568deefa0e6515',
+        gzipSize: 374967107,
+        gzipSha256: '32e5eec359a2d9cb33ed858af2c15ca1c52d52997ca89928ea941a28b4b9ee28'
+      }
+    ]
+  }
 };
