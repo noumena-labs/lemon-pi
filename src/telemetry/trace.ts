@@ -12,7 +12,7 @@ function traceDirectory(): string | null {
   while (true) {
     const manifest = path.join(root, 'package.json');
     try {
-      if (existsSync(manifest) && JSON.parse(readFileSync(manifest, 'utf8')).name === '@sipphq/pi-warp') return directory = path.join(root, '.pi-warp/traces');
+      if (existsSync(manifest) && JSON.parse(readFileSync(manifest, 'utf8')).name === '@sipphq/lemon-pi') return directory = path.join(root, '.pi-warp/traces');
     } catch { /* A malformed manifest on the way up is not ours. */ }
     const parent = path.dirname(root);
     if (parent === root) return directory;
@@ -39,7 +39,7 @@ export function traceProblem(): string | undefined {
   const id = process.env.WARP_TRACE_ID;
   if (!id) return undefined;
   if (!/^[a-zA-Z0-9_-]{1,100}$/.test(id)) return 'Tracing disabled: invalid WARP_TRACE_ID (use 1-100 letters, digits, _ or -)';
-  if (!traceDirectory()) return 'Tracing disabled: pi-warp package root not found';
+  if (!traceDirectory()) return 'Tracing disabled: lemon-pi package root not found';
   return undefined;
 }
 

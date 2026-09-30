@@ -41,7 +41,7 @@ export const warpUsage = `Warp — local .uma models
   /warp info                    Status of the selected model and the last request
   /warp prefs                   Preload and models folder
 Commands act on the model Pi is using; --model <model> names another for config.
-Any subcommand without arguments opens a menu. From a shell: pi-warp <command>.`;
+Any subcommand without arguments opens a menu. From a shell: lemon-pi <command>.`;
 
 /** Pi's startup model, saved in the agent directory's settings.json. */
 export async function saveStartupDefault(cwd: string, agentDir: string, id: string): Promise<void> {

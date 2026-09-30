@@ -1,7 +1,8 @@
 {
-  "name": "@sipphq/pi-warp",
+  "name": "@sipphq/lemon-pi",
+  "private": true,
   "version": "0.1.0",
-  "description": "Native local Warp provider bridge for stock Pi",
+  "description": "Run local .uma models in Pi through the Sipp Warp runtime",
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
@@ -9,6 +10,7 @@
   },
   "keywords": [
     "pi-package",
+    "lemon-pi",
     "warp",
     "sipp",
     "local-ai",
@@ -20,7 +22,7 @@
     ]
   },
   "bin": {
-    "pi-warp": "./scripts/warp-cli.mjs"
+    "lemon-pi": "./scripts/warp-cli.mjs"
   },
   "files": [
     "extensions",
@@ -42,23 +44,26 @@
     "prepack": "npm run build",
     "test:native": "node scripts/watchdog.mjs --timeout 60m -- node scripts/native.mjs",
     "bench": "node scripts/watchdog.mjs --timeout 30m -- node scripts/bench.mjs",
-    "vendor:sipp": "node scripts/vendor-sipp.mjs"
+    "vendor:sipp": "node scripts/vendor-sipp.mjs",
+    "release:stage": "node scripts/release-stage.mjs",
+    "release:smoke": "node scripts/release-smoke.mjs"
   },
   "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*"
+    "@earendil-works/pi-agent-core": ">=0.99.0",
+    "@earendil-works/pi-ai": ">=0.99.0",
+    "@earendil-works/pi-coding-agent": ">=0.99.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "0.85.1",
-    "@earendil-works/pi-ai": "0.85.1",
-    "@earendil-works/pi-coding-agent": "0.85.1",
+    "@earendil-works/pi-agent-core": "0.99.1",
+    "@earendil-works/pi-ai": "0.99.1",
+    "@earendil-works/pi-coding-agent": "0.99.1",
     "@types/node": "^22.19.0",
     "typescript": "^5.9.3",
     "vitest": "^4.1.0"
   },
   "dependencies": {
-    "@sipphq/sipp-server": "file:vendor/sipp/sipp-server",
-    "@noble/hashes": "2.0.1"
+    "@noble/hashes": "2.0.1",
+    "@sipphq/sipp-server": "file:vendor/sipp/sipp-server"
   },
   "bundleDependencies": [
     "@sipphq/sipp-server",
@@ -68,7 +73,11 @@
   ],
   "optionalDependencies": {
     "@sipphq/sipp-server-darwin-arm64": "file:vendor/sipp/sipp-server-darwin-arm64",
-    "@sipphq/sipp-server-win32-x64-msvc": "file:vendor/sipp/sipp-server-win32-x64-msvc",
-    "@sipphq/sipp-server-linux-x64-gnu": "file:vendor/sipp/sipp-server-linux-x64-gnu"
+    "@sipphq/sipp-server-linux-x64-gnu": "file:vendor/sipp/sipp-server-linux-x64-gnu",
+    "@sipphq/sipp-server-win32-x64-msvc": "file:vendor/sipp/sipp-server-win32-x64-msvc"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/noumena-labs/lemon-pi.git"
   }
 }

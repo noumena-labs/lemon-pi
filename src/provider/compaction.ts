@@ -80,8 +80,9 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on'>, source: War
         const stream: StreamFn = async (piModel, context, options) => {
           event.signal.throwIfAborted();
           const instructions = `Aim for ${perPart} characters of summary prose; prioritize a complete checkpoint over exact length. Preserve the task, constraints, verified findings, unresolved work, and next actions. Consolidate repeated material and superseded details; do not reproduce source files or repeated file inventories. File-operation lists are appended separately. ${attempt ? 'The previous attempt hit its output token limit; produce a substantially shorter complete checkpoint.' : ''}`;
+          // A later system message adds instructions to the prompt from that point on.
           const responseStream = integration.streamCompaction(piModel, {
-            ...context, systemPrompt: `${context.systemPrompt ?? ''}\n\n${instructions}`,
+            ...context, messages: [...context.messages, { role: 'system', content: instructions, timestamp: Date.now() }],
           }, { ...options, signal: event.signal, toolChoice: 'none',
             ...(model.capabilities.thinkingSwitchable ? { reasoning: undefined } : {}) });
           const response = await responseStream.result();

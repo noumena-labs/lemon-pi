@@ -1,5 +1,5 @@
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
-import type { AssistantMessage, Context, Model, Api, SimpleStreamOptions } from '@earendil-works/pi-ai';
+import type { AssistantMessage, TranscriptContext, Model, Api, SimpleStreamOptions } from '@earendil-works/pi-ai';
 import type { WarpRuntime } from '../runtime/types.js';
 import type { GenerationMetrics } from '../telemetry/metrics.js';
 import { MetricsState } from '../telemetry/state.js';
@@ -16,7 +16,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
   let active: AbortController | undefined;
   let settled: Promise<void> = Promise.resolve();
 
-  function generate(model: Model<Api>, context: Context, options: SimpleStreamOptions = {}, summary = false) {
+  function generate(model: Model<Api>, context: TranscriptContext, options: SimpleStreamOptions = {}, summary = false) {
     const events = createAssistantMessageEventStream();
     const output: AssistantMessage = {
       role: 'assistant', content: [], api: model.api, provider: model.provider, model: model.id,
@@ -129,9 +129,10 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         output.errorMessage = error instanceof Error ? error.message : String(error);
         if (error && typeof error === 'object' && 'code' in error && error.code === 'context_length_exceeded') {
           const counts = error as { inputTokens?: number; outputTokens?: number; contextWindow?: number };
-          output.diagnostics = [{ type: 'context_length_exceeded', timestamp: Date.now(), details: {
-            inputTokens: counts.inputTokens, outputTokens: counts.outputTokens, contextWindow: counts.contextWindow,
-          } }];
+          // Diagnostic details are JSON: a count Sipp did not report is left out.
+          const details = Object.fromEntries((['inputTokens', 'outputTokens', 'contextWindow'] as const)
+            .flatMap(key => typeof counts[key] === 'number' ? [[key, counts[key]]] : []));
+          output.diagnostics = [{ type: 'context_length_exceeded', timestamp: Date.now(), details }];
         }
         if (metrics) metrics.status = output.stopReason;
         controller?.abort();
@@ -159,9 +160,9 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
     return events;
   }
 
-  const stream = (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => generate(model, context, options);
+  const stream = (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => generate(model, context, options);
   return { stream, streamSimple: stream,
-    streamCompaction: (model: Model<Api>, context: Context, options?: SimpleStreamOptions) => generate(model, context, options, true),
+    streamCompaction: (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => generate(model, context, options, true),
     setCompactionBlocked: (blocked: boolean) => { compactionBlocked = blocked; },
     isCompactionBlocked: () => compactionBlocked,
     state,

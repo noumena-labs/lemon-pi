@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { convertContext } from '../src/provider/messages.js';
-import { assistant, context, model } from './fixtures.js';
+import { assistant, context, model, tool, transcript } from './fixtures.js';
 
 describe('context conversion', () => {
   it('preserves system, ordered turns, calls and results without mutating input', () => {
@@ -9,35 +9,46 @@ describe('context conversion', () => {
       { role: 'user', content: [{ type: 'text', text: 'Summarize' }], timestamp: 3 });
     const before = structuredClone(input);
     const request = convertContext(input, model.id, model.maxTokens, model.capabilities);
-    expect(request.systemPrompt).toBe(input.systemPrompt);
+    expect(request.systemPrompt).toBe('Use local tools.');
     expect(request.messages.map(message => message.role)).toEqual(['user', 'assistant', 'toolResult', 'user']);
     expect(request.messages[1]).toMatchObject({ content: assistant().content });
     expect(request.messages[2]).toMatchObject({ toolCallId: 'call-1', toolName: 'read', isError: false, content: [{ type: 'text', text: 'hello' }] });
     expect(input).toEqual(before);
   });
+  it('replays Pi\'s system messages into one prompt and tool set, and sends none of them as a turn', () => {
+    const request = convertContext(transcript({ systemPrompt: 'Base prompt.', tools: [tool], messages: [
+      { role: 'user', content: 'hi', timestamp: 1 },
+      { role: 'system', content: 'Also be brief.', toolsRemoved: [{ name: 'read' }], timestamp: 2 },
+      { role: 'user', content: 'again', timestamp: 3 },
+    ] }), model.id, 128, model.capabilities);
+    expect(request.systemPrompt).toContain('Base prompt.');
+    expect(request.systemPrompt).toContain('Also be brief.');
+    expect(request.tools).toEqual([]);
+    expect(request.messages.map(message => message.role)).toEqual(['user', 'user']);
+  });
   it('omits images from user messages and tool results, as Pi tells a text-only model it will', () => {
     const image = { type: 'image' as const, data: 'AA==', mimeType: 'image/png' };
-    const request = convertContext({ messages: [
+    const request = convertContext(transcript({ messages: [
       { role: 'user', content: [{ type: 'text', text: 'Look' }, image, image], timestamp: 1 },
       { role: 'toolResult', content: [{ type: 'text', text: 'Read image file [image/png]' }, image], timestamp: 1, toolCallId: '1', toolName: 'read', isError: false },
-    ] }, model.id, 128, model.capabilities);
+    ] }), model.id, 128, model.capabilities);
     expect(request.messages[0]).toMatchObject({ content: [{ type: 'text', text: 'Look' }, { type: 'text', text: '(image omitted: model does not support images)' }] });
     expect(request.messages[1]).toMatchObject({ content: [{ type: 'text', text: 'Read image file [image/png]' }, { type: 'text', text: '(tool image omitted: model does not support images)' }] });
   });
   it('keeps its own thinking, turns another model\'s into text and drops opaque parts', () => {
     const message = assistant();
     message.content = [{ type: 'thinking', thinking: 'plan' }];
-    expect(convertContext({ messages: [message] }, model.id, 128, model.capabilities).messages[0]).toMatchObject({ content: [{ type: 'thinking', thinking: 'plan' }] });
+    expect(convertContext(transcript({ messages: [message] }), model.id, 128, model.capabilities).messages[0]).toMatchObject({ content: [{ type: 'thinking', thinking: 'plan' }] });
     const foreign = { ...assistant(), api: 'anthropic-messages', provider: 'anthropic', model: 'claude', content: [
       { type: 'thinking' as const, thinking: 'signed plan', thinkingSignature: 'opaque' }, { type: 'thinking' as const, thinking: '', thinkingSignature: 'opaque', redacted: true },
       { type: 'toolCall' as const, id: 'call-1', name: 'read', arguments: { path: 'a' }, thoughtSignature: 'opaque', namespace: 'tools' }] };
-    expect(convertContext({ messages: [foreign] }, model.id, 128, model.capabilities).messages[0]).toEqual({ role: 'assistant', content: [
+    expect(convertContext(transcript({ messages: [foreign] }), model.id, 128, model.capabilities).messages[0]).toEqual({ role: 'assistant', content: [
       { type: 'text', text: 'signed plan' }, { type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'a' } }] });
   });
   it('leaves aborted and failed turns out of the history', () => {
     const partial = { ...assistant(), stopReason: 'aborted' as const, content: [{ type: 'text' as const, text: 'Half an ans' }] };
     const failed = { ...assistant(), stopReason: 'error' as const, content: [] };
-    const request = convertContext({ messages: [{ role: 'user', content: 'Explain', timestamp: 1 }, partial, failed, { role: 'user', content: 'Shorter, please', timestamp: 2 }] },
+    const request = convertContext(transcript({ messages: [{ role: 'user', content: 'Explain', timestamp: 1 }, partial, failed, { role: 'user', content: 'Shorter, please', timestamp: 2 }] }),
       model.id, 128, model.capabilities);
     expect(request.messages.map(message => message.role)).toEqual(['user', 'user']);
   });

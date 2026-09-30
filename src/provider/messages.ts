@@ -1,4 +1,4 @@
-import type { Context, SimpleStreamOptions } from '@earendil-works/pi-ai';
+import { getCurrentSystemPrompt, getCurrentTools, type Message, type SimpleStreamOptions, type SystemMessage, type TranscriptContext } from '@earendil-works/pi-ai';
 import type { WarpCapabilities, WarpContent, WarpMessage, WarpRequest } from '../runtime/types.js';
 import { convertTools } from './tools.js';
 
@@ -23,10 +23,13 @@ function textOnly(content: readonly { type: string; text?: string }[], placehold
 /**
  * History as a Warp model reads it. An aborted or failed turn is incomplete, so it is left out and the model
  * resumes from the last finished one. Another model's reasoning is kept as text, and opaque signatures and
- * provider metadata, which no Warp model can use, are dropped.
+ * provider metadata, which no Warp model can use, are dropped. System messages carry the prompt and tools,
+ * which Sipp takes separately: convertContext replays them.
  */
-export function convertMessages(context: Context, capabilities: WarpCapabilities, model?: string): WarpMessage[] {
-  return context.messages.filter(message => message.role !== 'assistant' || (message.stopReason !== 'error' && message.stopReason !== 'aborted')).map((message): WarpMessage => {
+export function convertMessages(context: TranscriptContext, capabilities: WarpCapabilities, model?: string): WarpMessage[] {
+  const conversation = context.messages.filter((message): message is Exclude<Message, SystemMessage> =>
+    message.role !== 'system' && (message.role !== 'assistant' || (message.stopReason !== 'error' && message.stopReason !== 'aborted')));
+  return conversation.map((message): WarpMessage => {
     if (message.role === 'user') {
       return { role: 'user', content: typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : textOnly(message.content, userImagePlaceholder) };
     }
@@ -47,17 +50,18 @@ export function convertMessages(context: Context, capabilities: WarpCapabilities
   });
 }
 
-export function convertContext(context: Context, model: string, maxTokens: number, capabilities: WarpCapabilities, options: SimpleStreamOptions = {}): WarpRequest {
+export function convertContext(context: TranscriptContext, model: string, maxTokens: number, capabilities: WarpCapabilities, options: SimpleStreamOptions = {}): WarpRequest {
   if (options.toolChoice !== undefined && options.toolChoice !== 'auto' && options.toolChoice !== 'none') throw new Error('Unsupported tool choice: Sipp supports auto and none only');
   // Pi chooses between auto and none; none means the model is offered nothing to call.
-  const tools = options.toolChoice === 'none' ? [] : convertTools(context.tools);
+  const tools = options.toolChoice === 'none' ? [] : convertTools(getCurrentTools(context.messages));
   if (tools.length && !capabilities.tools) throw new Error('Unsupported capability: runtime does not expose structured tools. This UMA artifact declares no tool-call family ([model] chat in its forge.toml); rebake it with one, or use npm run dev -- --safe-mode for text chat.');
   if (options.reasoning && !capabilities.thinking) throw new Error('Unsupported capability: reasoning');
   const limit = options.maxTokens ?? maxTokens;
   if (!Number.isSafeInteger(limit) || limit <= 0 || limit > maxTokens) throw new Error(`maxTokens must be an integer between 1 and ${maxTokens}`);
   if (options.temperature !== undefined && (!Number.isFinite(options.temperature) || options.temperature < 0)) throw new Error('temperature must be finite and nonnegative');
   return {
-    model, systemPrompt: context.systemPrompt, messages: convertMessages(context, capabilities, model), tools,
+    // Sipp takes one leading prompt: every system message replayed in order, as Pi does for such models.
+    model, systemPrompt: getCurrentSystemPrompt(context.messages) || undefined, messages: convertMessages(context, capabilities, model), tools,
     maxTokens: limit, temperature: options.temperature, thinking: options.reasoning, toolChoice: options.toolChoice,
   };
 }
