@@ -9,8 +9,10 @@ export function createWarpProvider(runtime: WarpRuntime, model?: WarpModel | (()
   const provider = createProvider<'warp-local'>({
     id: 'warp', name: 'Warp', models: [],
     auth: { apiKey: { name: 'Local Warp configuration', async resolve() {
-      // Pi requires an auth strategy; empty auth supports keyless local execution.
-      return models().length ? { auth: {}, source: 'local Warp configuration' } : undefined;
+      // Pi requires an auth strategy; empty auth supports keyless local execution. It holds with no models too:
+      // Pi checks auth again only after a re-registration settles, so a Warp that started without a usable model
+      // would otherwise refuse to switch to the first one set up.
+      return { auth: {}, source: 'local Warp configuration' };
     } } },
     api: streams,
   });

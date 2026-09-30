@@ -1,15 +1,45 @@
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import path from 'node:path';
 import type { NativeRuntimeConfig } from '@sipphq/sipp-server';
 import { sippStoreDir } from './paths.js';
 
 export type SippNative = typeof import('@sipphq/sipp-server');
 
+/** The CUDA runtime library the vendored Windows binding links; it changes with the CUDA major Sipp is built for. */
+export const cudaRuntimeDll = 'cublas64_13.dll';
+
+/**
+ * Windows finds the binding's CUDA libraries through PATH, and a terminal opened before CUDA was installed
+ * still has the old PATH. When no PATH entry holds the runtime, the installed toolkits are searched (CUDA_PATH
+ * first, then the newest) and the one that has it is put in front, for this process only. Returns whether the
+ * runtime is reachable.
+ */
+export function ensureCudaRuntimeOnPath(env: NodeJS.ProcessEnv = process.env, exists: (file: string) => boolean = existsSync,
+  toolkits = (root: string) => { try { return readdirSync(root); } catch { return []; } }): boolean {
+  const entries = (env.PATH ?? env.Path ?? '').split(path.win32.delimiter).filter(Boolean);
+  if (entries.some(entry => exists(path.win32.join(entry, cudaRuntimeDll)))) return true;
+  const root = path.win32.join(env.ProgramFiles ?? 'C:\\Program Files', 'NVIDIA GPU Computing Toolkit', 'CUDA');
+  const versions = toolkits(root).filter(name => /^v\d+/.test(name)).sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  const found = [env.CUDA_PATH, ...versions.map(name => path.win32.join(root, name))].filter((home): home is string => !!home)
+    .flatMap(home => [path.win32.join(home, 'bin', 'x64'), path.win32.join(home, 'bin')])
+    .find(directory => exists(path.win32.join(directory, cudaRuntimeDll)));
+  if (!found) return false;
+  env.PATH = [found, ...entries].join(path.win32.delimiter);
+  return true;
+}
+
 /** Load the vendored binding for the artifact's backend. */
 export async function loadSipp(backend: 'cuda' | 'metal' = process.platform === 'darwin' ? 'metal' : 'cuda'): Promise<SippNative> {
   process.env.SIPP_NODE_BACKEND = backend;
   delete process.env.NAPI_RS_NATIVE_LIBRARY_PATH;
-  const module = await import('@sipphq/sipp-server');
-  return ('default' in module ? module.default : module) as SippNative;
+  const reachable = process.platform === 'win32' && backend === 'cuda' ? ensureCudaRuntimeOnPath() : true;
+  try {
+    const module = await import('@sipphq/sipp-server');
+    return ('default' in module ? module.default : module) as SippNative;
+  } catch (error) {
+    if (!reachable) throw new Error(`Warp needs the CUDA 13 runtime (${cudaRuntimeDll}), which is neither on PATH nor in an installed CUDA toolkit. Install the CUDA 13 toolkit, then start Pi again.`, { cause: error });
+    throw error;
+  }
 }
 
 /** A client on the shared model registry, so registration hashes are reused across projects. */

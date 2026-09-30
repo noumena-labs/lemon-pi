@@ -73,7 +73,7 @@ it('names the selected model everywhere and configures it without an ID', async 
     expect(script.menus[0]!.options.map(option => option.split(/\s+/)[0])).toEqual(['models', 'hub', 'config', 'info', 'prefs', 'help']);
     expect(script.messages()).toContain('Pi is using no model, not a Warp model — pick a Warp model to configure.');
     expect(script.menus[1]!.title).toBe('Models · Pi is using no model');
-    expect(script.menus[1]!.options.map(option => option.trim().split(/\s+/)[0])).toEqual(['fixture-family', 'tiny.uma', 'Add', 'Remove']);
+    expect(script.menus[1]!.options.map(option => option.trim().split(/\s+/)[0])).toEqual(['fixture-family', 'tiny.uma', 'Add', 'Unlist', 'Delete']);
     expect(warp.setModel).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'fixture-family' }));
     expect(script.messages()).toContain('Using fixture-family.');
     expect(script.menus[2]!.title).toBe('Settings · fixture-family (one.uma) · selected · not loaded');
@@ -133,9 +133,9 @@ it('names the selected model everywhere and configures it without an ID', async 
     await handler('config max-tokens', ctx);
     expect(script.last()).toContain('Now: 777.');
     // Removing asks which model and confirms; the file stays.
-    script.picks.push('  Remove a model', '  fixture-family');
+    script.picks.push('  Unlist a model', '  fixture-family');
     await handler('models', ctx);
-    expect(script.last()).toBe('Removed fixture-family from Warp; one.uma was kept.');
+    expect(script.last()).toBe('Unlisted fixture-family; one.uma was kept.');
     expect((await readCatalog(filename)).configurations.map(config => config.model.id)).toEqual(['tiny-model']);
     // Preferences are global and say so.
     script.picks.push('prefs', 'preload', 'off');

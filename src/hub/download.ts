@@ -27,6 +27,12 @@ function running(pid: number): boolean {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code === 'EPERM'; }
 }
 
+/** The live process downloading into `target`, if any. */
+export async function downloadingProcess(target: string): Promise<number | undefined> {
+  const pid = Number((await readFile(`${target}.lock`, 'utf8').catch(() => '')).trim());
+  return pid && running(pid) ? pid : undefined;
+}
+
 /**
  * One transfer per target, across processes: the holder's pid is kept in `<target>.lock`. The lock file exists
  * before its pid is written, so an empty one is still being created. Only the process holding

@@ -52,8 +52,8 @@ typed reply name the Warp model it acts on.
 1. **Select a local model.** `/warp models` lists the models Warp has set up, then the `.uma` files in
    the models folder that are not set up yet. Pick one to use it. A downloaded file is set up first:
    Warp fits its context window to the GPU (loading it once to measure), or takes a window you
-   enter. `Add a file…` sets up a `.uma` from anywhere; `Remove a model…` forgets one and keeps its
-   file.
+   enter. `Add a file…` sets up a `.uma` from anywhere; `Unlist a model…` takes one off the list and keeps its
+   file; `Delete a downloaded model…` deletes a downloaded one from disk.
 2. **Find and download models from Hugging Face.** `/warp hub` lists the public `noumenalabs` `.uma`
    repositories, with a search row. Picking one downloads it into the models folder. It does not set
    it up or load it; select it with `/warp models` when you want it.
@@ -71,7 +71,8 @@ Esc backs out without changing anything. Arguments run the same actions directly
 ```text
 models [<model>]                           List local models, or select one
 models add <file.uma> [--context N | --vram F]   Set up a local file
-models remove <model>                      Forget a model; its file is kept
+models unlist <model>                      Take a model off the list; its file is kept
+models delete <model>                      Delete a downloaded model from disk (and from Warp); hub downloads it again
 hub [<query>]                              Public .uma repositories on Hugging Face (noumenalabs)
 hub <org/repo>[/<file.uma>] [--revision R] Download into the models folder
 hub cancel                                 Stop the running download; its partial file is kept for resuming
