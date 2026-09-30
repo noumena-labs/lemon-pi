@@ -8,16 +8,17 @@ src/provider/           Pi-facing: provider, streaming, message conversion, cata
 src/runtime/            Sipp-facing: coordinator, SippWarpRuntime, UMA reader, fitting, readiness
 src/telemetry/          Last-request metrics and opt-in diagnostic traces
 scripts/dev.mjs         npm run setup | dev | doctor
-scripts/warp-cli.mjs    the pi-warp shell command (shipped)
+scripts/warp-cli.mjs    the lemon-pi shell command (shipped)
 scripts/native.mjs      opt-in CUDA acceptance suites
 scripts/bench.mjs       Sipp throughput benchmark and Forge comparison
 scripts/watchdog.mjs    RAM/VRAM/time guard for native runs
 scripts/vendor-sipp.mjs replace vendor/sipp from ../Sipp-Internal
+scripts/release-*.mjs   stage and smoke-test the npm release packages (see README, Releasing)
 scripts/lib/            shared script helpers (env, Pi RPC client, Sipp install)
 ```
 
 Pi loads `extensions/warp.ts` from TypeScript source, so `npm run dev` does not build. The scripts and
-the `pi-warp` CLI use the compiled `dist/`; `npm run setup`, `npm run warp` and the native suites
+the `lemon-pi` CLI use the compiled `dist/`; `npm run setup`, `npm run warp` and the native suites
 build it first.
 
 ## Tests

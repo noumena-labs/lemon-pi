@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { it, expect, vi } from 'vitest';
+import { normalizeContext } from '@earendil-works/pi-ai';
 import type { ExtensionAPI, ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { readCatalog } from '../src/provider/catalog.js';
 import { registerWarpCatalog } from '../src/provider/management.js';
@@ -196,7 +197,7 @@ it('keeps the loaded model across a replaced session and releases it at quit', a
       const pi = { on: (name: string, handler: (event: unknown, ctx: unknown) => Promise<void>) => { handlers.set(name, handler); }, registerProvider: vi.fn(), registerCommand: vi.fn() } as unknown as ExtensionAPI;
       const registered = registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: factory });
       const [model] = registered.integration.provider.getModels();
-      expect((await registered.integration.provider.streamSimple(model!, { messages: [{ role: 'user', content: 'hello', timestamp: 1 }] }).result()).stopReason).toBe('stop');
+      expect((await registered.integration.provider.streamSimple(model!, normalizeContext({ messages: [{ role: 'user', content: 'hello', timestamp: 1 }] })).result()).stopReason).toBe('stop');
       return { registered, shutdown: (reason: string) => handlers.get('session_shutdown')!({ type: 'session_shutdown', reason }, {}) };
     };
     const first = await session();

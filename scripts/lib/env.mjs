@@ -1,4 +1,5 @@
 import { access, readFile, mkdir, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
@@ -53,15 +54,18 @@ export function runNode(args, options = {}) {
     child.once('exit', (code, signal) => { cleanup(); resolve(code ?? (signal ? 1 : 0)); });
   });
 }
+/** npm's CLI script beside this Node, so it runs under the same Node on every platform; undefined when none is found. */
+export function npmCli() {
+  return [process.env.npm_execpath,
+    path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'),
+    path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/bin/npm-cli.js')]
+    .find(candidate => candidate && /npm-cli\.js$/.test(candidate) && existsSync(candidate));
+}
 export async function ensureDependencies() {
   checkNode();
   if (await dependenciesPresent()) return;
   console.log('Installing locked dependencies, including repository-vendored Sipp copies.');
-  const candidates = [process.env.npm_execpath,
-    path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js'),
-    path.resolve(path.dirname(process.execPath), '../lib/node_modules/npm/bin/npm-cli.js')].filter(Boolean);
-  let npm;
-  for (const candidate of candidates) if (await exists(candidate)) { npm = candidate; break; }
+  const npm = npmCli();
   if (!npm) throw new Error('Run npm ci --legacy-peer-deps, then npm run setup.');
   if (await runNode([npm, 'ci', '--legacy-peer-deps', '--no-audit', '--no-fund']) !== 0) throw new Error('Dependency installation failed.');
 }

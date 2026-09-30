@@ -1,4 +1,4 @@
-import type { AssistantMessage, AssistantMessageEventStream, ToolCall } from '@earendil-works/pi-ai';
+import type { AssistantMessage, AssistantMessageEventStream, JsonObject, ToolCall } from '@earendil-works/pi-ai';
 import type { WarpRuntimeEvent } from '../runtime/events.js';
 import type { WarpCapabilities } from '../runtime/types.js';
 
@@ -56,14 +56,14 @@ export class ContentStream {
       call.json += event.delta;
       try {
         const parsed: unknown = JSON.parse(call.json);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) block.arguments = parsed as Record<string, unknown>;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) block.arguments = parsed as JsonObject;
       } catch { /* JSON may span several deltas. Final parsing is strict. */ }
       this.stream.push({ type: 'toolcall_delta', contentIndex: call.index, delta: event.delta, partial: this.output });
       return;
     }
     const parsed: unknown = JSON.parse(call.json);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(`Tool arguments must be a JSON object: ${event.id}`);
-    block.arguments = parsed as Record<string, unknown>;
+    block.arguments = parsed as JsonObject;
     call.ended = true;
     this.stream.push({ type: 'toolcall_end', contentIndex: call.index, toolCall: block, partial: this.output });
   }

@@ -3,7 +3,7 @@ import { WarpRuntimeCoordinator } from '../src/runtime/coordinator.js';
 import type { WarpConfiguration } from '../src/provider/models.js';
 import { createWarpProvider } from '../src/provider/provider.js';
 import { FakeRuntime } from './fake-runtime.js';
-import { model, context } from './fixtures.js';
+import { model, context, rawContext, transcript } from './fixtures.js';
 
 function configuration(id: string, tools = true): WarpConfiguration {
   return { artifactPath: id + '.uma', backend: 'cuda', model: { ...model, id, revision: id + '-revision', capabilities: { tools, thinking: false } },
@@ -21,7 +21,7 @@ it('loads lazily, releases before switching or fitting, and routes model-specifi
   expect(log).toEqual([]);
   const [one, two] = integration.provider.getModels();
   expect((await integration.provider.streamSimple(one!, context).result()).stopReason).toBe('stop');
-  expect((await integration.provider.streamSimple(two!, { ...context, tools: [] }).result()).stopReason).toBe('stop');
+  expect((await integration.provider.streamSimple(two!, transcript({ ...rawContext, tools: [] })).result()).stopReason).toBe('stop');
   await runtime.maintenance(async () => { log.push('fit'); });
   expect(log).toEqual(['load one', 'dispose one', 'load two', 'dispose two', 'fit']);
   expect((await integration.provider.streamSimple(two!, context).result()).errorMessage).toContain('tool');

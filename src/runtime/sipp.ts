@@ -1,5 +1,7 @@
 import { existsSync, mkdirSync, readdirSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { NativeRuntimeConfig } from '@sipphq/sipp-server';
 import { sippStoreDir } from './paths.js';
 
@@ -28,13 +30,36 @@ export function ensureCudaRuntimeOnPath(env: NodeJS.ProcessEnv = process.env, ex
   return true;
 }
 
-/** Load the vendored binding for the artifact's backend. */
+/**
+ * The Sipp binding. An install from npm carries Sipp's router in its `sipp/` folder, and npm installed the
+ * `@sipphq/lemon-pi-<platform>` package it loads beside lemon-pi; a development checkout uses the
+ * repository-vendored `@sipphq/sipp-server` instead.
+ */
+export function resolveRuntime(from: string = import.meta.url): { name: 'bundled' | 'vendored'; entry: string } {
+  // The nearest package.json above this file is lemon-pi's own root.
+  for (let directory = path.dirname(fileURLToPath(from)); ; directory = path.dirname(directory)) {
+    if (existsSync(path.join(directory, 'package.json'))) {
+      const router = path.join(directory, 'sipp', 'router.js');
+      if (existsSync(router)) return { name: 'bundled', entry: router };
+      break;
+    }
+    if (path.dirname(directory) === directory) break;
+  }
+  try { return { name: 'vendored', entry: createRequire(from).resolve('@sipphq/sipp-server') }; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'MODULE_NOT_FOUND') throw error;
+    throw new Error('The Warp runtime is missing from this lemon-pi install. Reinstall it: pi install npm:@sipphq/lemon-pi');
+  }
+}
+
+/** Load the binding for the artifact's backend. */
 export async function loadSipp(backend: 'cuda' | 'metal' = process.platform === 'darwin' ? 'metal' : 'cuda'): Promise<SippNative> {
   process.env.SIPP_NODE_BACKEND = backend;
   delete process.env.NAPI_RS_NATIVE_LIBRARY_PATH;
   const reachable = process.platform === 'win32' && backend === 'cuda' ? ensureCudaRuntimeOnPath() : true;
+  const { entry } = resolveRuntime();
   try {
-    const module = await import('@sipphq/sipp-server');
+    const module = await import(pathToFileURL(entry).href);
     return ('default' in module ? module.default : module) as SippNative;
   } catch (error) {
     if (!reachable) throw new Error(`Warp needs the CUDA 13 runtime (${cudaRuntimeDll}), which is neither on PATH nor in an installed CUDA toolkit. Install the CUDA 13 toolkit, then start Pi again.`, { cause: error });

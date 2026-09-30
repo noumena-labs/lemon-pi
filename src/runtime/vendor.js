@@ -17,6 +17,11 @@ export function vendorTargets(manifest) {
 }
 
 export function packageDirectories(manifest) { return ['sipp-server', ...vendorTargets(manifest)]; }
+/** The target built for this machine's os and cpu, or undefined where none is. */
+export function hostTarget(platform = process.platform, arch = process.arch) {
+  const found = Object.entries(targets).find(([, target]) => target.os === platform && target.cpu === arch);
+  return found && { name: found[0], ...found[1] };
+}
 export function nativePath(name) {
   const target = targets[name];
   if (!target) throw new Error(`Unsupported Sipp target: ${name}`);

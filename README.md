@@ -1,9 +1,13 @@
-# Warp for Pi
+# lemon-pi: Warp for Pi
+
+> **Using lemon-pi?** Install it with `pi install npm:@sipphq/lemon-pi`; the
+> [user guide](release/README.md) covers requirements, your first model and everyday commands.
+> This README is for developing lemon-pi.
 
 A [Pi](https://github.com/earendil-works/pi) package that runs sealed `.uma` models locally through the
 repository-vendored Sipp/Warp runtime. Stock Pi keeps its TUI, prompts, tools and sessions; Warp
-supplies inference. Requires Node >=22.19.0 and either Windows x64 with CUDA or macOS arm64 with Metal.
-Linux x64 GNU can be added from an internal CUDA build. Public Sipp packages do not contain the UMA API used here.
+supplies inference. Requires Node >=22.19.0 and Windows x64 or Linux x64 with CUDA 13, or macOS arm64
+with Metal. Public Sipp packages do not contain the UMA API used here.
 
 ## Start here
 
@@ -102,10 +106,10 @@ the Pi footer's tok/s is a session-wide average and includes prefill and tool ti
 
 ### From the shell
 
-The same grammar runs as `pi-warp` (`npm run warp -- <command>` in this checkout, against
+The same grammar runs as `lemon-pi` (`npm run warp -- <command>` in this checkout, against
 `.pi-warp/agent`). It targets `PI_CODING_AGENT_DIR` or Pi's default agent directory;
 `--agent-dir <dir>` selects another. Without a running Pi, "the selected model" is Pi's startup
-model: `pi-warp models <model>` sets it and `pi-warp config …` changes its settings. Loading and
+model: `lemon-pi models <model>` sets it and `lemon-pi config …` changes its settings. Loading and
 unloading need Pi; a shell download runs in the foreground (Ctrl+C stops it and keeps the partial
 file) and needs `/<file.uma>` when a repository has several variants. Shell GPU fitting refuses while
 a Pi process is active for that agent. Pi re-reads `warp.json` at session start and before each
@@ -210,5 +214,37 @@ native packages with existing vendored targets, rewrites their platform dependen
 the replacement with rollback. `--staged --in-place` copies already staged packages when Windows
 denies the directory rename. The manifest records the source revision and dirty state. Native
 binaries use Git LFS; `.uma` files stay outside Git.
+
+## Releasing
+
+Users install one package, `@sipphq/lemon-pi`. A release publishes it together with one package per
+platform, staged from this checkout without compiling anything:
+
+| Package | Contents |
+| --- | --- |
+| `@sipphq/lemon-pi` | The Pi package: the extension, runtime and CLI as compiled JavaScript, and Sipp's router (`sipp/`); [release/README.md](release/README.md) is its README |
+| `@sipphq/lemon-pi-<platform>` | One vendored native binary; npm installs only the one matching the machine, as an optional dependency of lemon-pi |
+
+All of them take `version` from package.json. The repository package itself is `private` and is never
+published. `vendor/sipp` keeps the layout the Sipp-Internal import PRs write; only the staged copies
+are renamed.
+
+```sh
+npm run build && npm run release:stage   # .build/release/packages and tarballs, in publish order
+npm run release:smoke                    # install them like Pi does and check this platform
+```
+
+To release:
+
+1. Bump `version` in package.json.
+2. Merge to `main` and wait for **CI** to pass.
+3. Run the **Release lemon-pi** workflow (Actions → Release lemon-pi) with `dry_run` on. It stages the
+   packages, runs `npm publish --dry-run`, and smoke-tests the install on Windows, Linux and macOS runners.
+4. Run it again with `dry_run` off. It publishes the platform packages, then lemon-pi (skipping versions
+   already on npm), tags `lemon-pi-v<version>` and creates a GitHub release.
+
+One-time setup: add an **`NPM_TOKEN`** repository secret (Settings → Secrets and variables → Actions)
+holding an npm automation or granular access token that can publish to the `@sipphq` scope. Git LFS
+must be enabled for the repository; only the release workflow downloads the binaries.
 
 See [architecture](docs/ARCHITECTURE.md) and [development](docs/DEVELOPMENT.md).
