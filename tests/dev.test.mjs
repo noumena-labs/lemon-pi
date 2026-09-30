@@ -1,6 +1,6 @@
 import { mkdtemp, mkdir, rm, writeFile, readFile, readdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { existsSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync } from 'node:fs';
 import path from 'node:path';
 import { beforeAll, expect, it, vi } from 'vitest';
 import { paths, root, build, readJson, writeJson, checkNode, launchArguments, piEnvironment, dependenciesPresent } from '../scripts/lib/env.mjs';
@@ -8,12 +8,21 @@ import { setup, configureModels, launch, parseArgs, setupChoices, registerPackag
 import { assessRepositoryAnswer, parseArgs as parseNativeArgs } from '../scripts/native.mjs';
 import { writeUmaFixture } from './uma-fixture.ts';
 import { PiRpc } from '../scripts/lib/pi-rpc.mjs';
+import { nativePath } from '../src/runtime/vendor.js';
 
 beforeAll(async () => { await build(); });
 
 const hostTarget = process.platform === 'darwin' && process.arch === 'arm64' ? 'sipp-server-darwin-arm64'
   : process.platform === 'win32' && process.arch === 'x64' ? 'sipp-server-win32-x64-msvc'
     : process.platform === 'linux' && process.arch === 'x64' ? 'sipp-server-linux-x64-gnu' : undefined;
+// CI checks out the native binaries as Git LFS pointers, which setup rightly refuses to install.
+const hostBinary = hostTarget && path.join(root, 'vendor/sipp', nativePath(hostTarget));
+function isLfsPointer(file) {
+  const handle = openSync(file, 'r'), buffer = Buffer.alloc(64);
+  try { readSync(handle, buffer, 0, 64, 0); } finally { closeSync(handle); }
+  return buffer.toString().startsWith('version https://git-lfs.github.com/spec/v1');
+}
+const hostBinaryPulled = !!hostBinary && existsSync(hostBinary) && !isLfsPointer(hostBinary);
 
 async function temporary(action) {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-dev space-'));
@@ -27,7 +36,7 @@ async function temporary(action) {
 const gpuFit = () => vi.fn(async (_artifact, vramFraction) => ({ gpu: 'Test GPU', totalBytes: 16 * 2 ** 30, weightBytes: 4 * 2 ** 30, deviceBytes: 0, contextWindow: vramFraction < 0.75 ? 8192 : 16384 }));
 const quiet = () => [vi.spyOn(console, 'log').mockImplementation(() => {}), vi.spyOn(console, 'warn').mockImplementation(() => {})];
 
-it.skipIf(!hostTarget || !existsSync(path.join(root, 'vendor/sipp', hostTarget)))('sets up a fresh environment and preserves sessions and the catalog on repeat setup', async () => temporary(async location => {
+it.skipIf(!hostBinaryPulled)('sets up a fresh environment and preserves sessions and the catalog on repeat setup', async () => temporary(async location => {
   const spies = quiet();
   try {
     const artifact = path.join(location.root, 'fixture.uma');
