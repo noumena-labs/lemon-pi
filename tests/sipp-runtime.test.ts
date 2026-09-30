@@ -1,5 +1,4 @@
 import { expect, it, vi } from 'vitest';
-import { cudaLinuxLibraries, cudaMissingMessage, cudaRuntimeDll, ensureCudaRuntimeOnPath, otherCudaToolkits, preloadCudaLibraries } from '../src/runtime/sipp.js';
 import { SippWarpRuntime, type SippModule } from '../src/runtime/sipp-warp.js';
 import type { WarpConfiguration } from '../src/provider/models.js';
 import type { WarpRequest } from '../src/runtime/types.js';
@@ -205,53 +204,4 @@ it('registers through the shared model store, warms once, and rebinds without re
   expect(h.add).toHaveBeenCalledTimes(1);
   expect(() => h.runtime.rebind({ ...configuration.model, contextWindow: 4096 })).toThrow('keep its loaded window');
   await h.runtime.dispose();
-});
-
-it('finds the CUDA runtime in an installed toolkit when a stale PATH lacks it', () => {
-  const toolkit = String.raw`C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA`, windows = String.raw`C:\Windows`;
-  const cuda13 = String.raw`${toolkit}\v13.0\bin\x64`, cuda12 = String.raw`${toolkit}\v12.4\bin`;
-  const present = new Set([[cuda13, cudaRuntimeDll].join('\\')]);
-  const exists = (file: string) => present.has(file);
-  const toolkits = () => ['v12.4', 'v13.0'];
-  // A terminal opened before CUDA 13 was installed: the newest toolkit that has the runtime goes first, for this process.
-  const stale = { PATH: `${cuda12};${windows}`, ProgramFiles: String.raw`C:\Program Files` };
-  expect(ensureCudaRuntimeOnPath(stale, exists, toolkits)).toBe(true);
-  expect(stale.PATH).toBe(`${cuda13};${cuda12};${windows}`);
-  // A PATH that already reaches it is left alone.
-  const current = { PATH: `${cuda13};${windows}` };
-  expect(ensureCudaRuntimeOnPath(current, exists, toolkits)).toBe(true);
-  expect(current.PATH).toBe(`${cuda13};${windows}`);
-  // Without CUDA 13 anywhere, nothing changes and loading reports the missing runtime.
-  const missing = { PATH: windows, ProgramFiles: String.raw`C:\Program Files` };
-  expect(ensureCudaRuntimeOnPath(missing, () => false, () => ['v12.4'])).toBe(false);
-  expect(missing.PATH).toBe(windows);
-});
-
-it('preloads the CUDA 13 libraries from an installed toolkit the Linux loader cannot reach', () => {
-  const cuda13 = '/usr/local/cuda-13.0/lib64', cuda12 = '/usr/local/cuda-12.4/lib64';
-  const present = new Set([...cudaLinuxLibraries.map(library => `${cuda13}/${library}`), `${cuda12}/libcublas.so.12`]);
-  const exists = (file: string) => present.has(file);
-  const toolkits = () => ['cuda-12.4', 'cuda-13.0', 'cuda'];
-  const opened: string[] = [];
-  const open = (file: string) => { opened.push(file); throw new Error(`Module did not self-register: '${file}'.`); };
-  // Only CUDA 12 on the loader path: CUDA 13 is loaded by full path, dependencies first.
-  expect(preloadCudaLibraries({ LD_LIBRARY_PATH: cuda12 }, exists, toolkits, () => '', open)).toBe(true);
-  expect(opened).toEqual(cudaLinuxLibraries.map(library => `${cuda13}/${library}`));
-  // Libraries the loader already reaches, through LD_LIBRARY_PATH or the ld.so cache, are left to it.
-  opened.length = 0;
-  expect(preloadCudaLibraries({ LD_LIBRARY_PATH: cuda13 }, exists, toolkits, () => '', open)).toBe(true);
-  expect(preloadCudaLibraries({}, () => false, () => [], () => cudaLinuxLibraries.map(library => `${library}\0`).join(''), open)).toBe(true);
-  expect(opened).toEqual([]);
-  // A library that fails to load for real, and a machine with only CUDA 12, are not reachable.
-  expect(preloadCudaLibraries({}, exists, toolkits, () => '', () => { throw new Error('libcublasLt.so.13: cannot open shared object file'); })).toBe(false);
-  expect(preloadCudaLibraries({ LD_LIBRARY_PATH: cuda12 }, file => file.startsWith(cuda12) && file.endsWith('.so.12'),() => ['cuda-12.4'], () => '', open)).toBe(false);
-});
-
-it('explains that another CUDA major cannot stand in for CUDA 13', () => {
-  expect(otherCudaToolkits('win32', { ProgramFiles: String.raw`C:\Program Files` }, () => ['v12.4', 'v13.0', 'v11.8'])).toEqual(['CUDA 12.4', 'CUDA 11.8']);
-  expect(otherCudaToolkits('linux', {}, () => ['cuda', 'cuda-12.4', 'cuda-13.0', 'bin'])).toEqual(['CUDA 12.4']);
-  expect(cudaMissingMessage('linux', ['CUDA 12.4'])).toBe('Warp needs the CUDA 13 libraries (libcudart.so.13, libcublasLt.so.13, libcublas.so.13), '
-    + 'which are neither on the loader path nor in an installed CUDA toolkit. Found CUDA 12.4, but CUDA libraries only serve their own major version; '
-    + 'CUDA 13 installs beside it. Install the CUDA 13 toolkit (NVIDIA driver 580 or newer), then start Pi again.');
-  expect(cudaMissingMessage('win32', [])).toContain(`the CUDA 13 runtime (${cudaRuntimeDll})`);
 });
