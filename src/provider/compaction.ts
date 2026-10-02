@@ -3,17 +3,16 @@ import type { ExtensionAPI, SessionBeforeCompactEvent } from '@earendil-works/pi
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import type { WarpModel } from '../runtime/types.js';
 import type { createWarpProvider } from './provider.js';
+import { keepRecentTokens, reserveCeiling } from './models.js';
 
 class SummaryTokenLimit extends Error {}
 
 /** Re-cut retained history through Pi's public boundary logic when switching to a smaller window. */
 export function preparationForModel(event: SessionBeforeCompactEvent, model: WarpModel): SessionBeforeCompactEvent['preparation'] {
   const original = event.preparation;
-  const keepRecentTokens = Math.min(original.settings.keepRecentTokens, Math.max(1, Math.floor(model.contextWindow / 4)));
-  const headroom = Math.max(1, Math.floor(model.contextWindow / 8));
   const settings = { ...original.settings,
-    reserveTokens: Math.min(original.settings.reserveTokens, Math.max(1, model.contextWindow - keepRecentTokens - headroom)),
-    keepRecentTokens };
+    reserveTokens: Math.min(original.settings.reserveTokens, reserveCeiling(model.contextWindow)),
+    keepRecentTokens: Math.min(original.settings.keepRecentTokens, keepRecentTokens(model.contextWindow)) };
   const preparation = { ...original, settings, fileOps: { read: new Set(original.fileOps.read), written: new Set(original.fileOps.written), edited: new Set(original.fileOps.edited) } };
   if (settings.keepRecentTokens === original.settings.keepRecentTokens || !event.branchEntries.some(entry => entry.id === original.firstKeptEntryId)) return preparation;
   const entries = event.branchEntries;

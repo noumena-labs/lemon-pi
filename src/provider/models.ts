@@ -80,14 +80,27 @@ export function defaultMaxTokens(contextWindow: number): number {
 }
 
 /**
+ * Recent tokens a compaction keeps verbatim. Pi cuts no earlier than the previous checkpoint's kept tail, so
+ * a compaction finds something to summarize only once the history after that tail outgrows this; an eighth of
+ * the window leaves that history room to do so before the input and output allowance outgrow a small window.
+ */
+export function keepRecentTokens(contextWindow: number): number {
+  return Math.max(1, Math.floor(contextWindow / 8));
+}
+
+/**
  * Pi's compaction defaults (16384 reserved, 20000 kept) assume a very large window; these scale the same two
  * settings to a local one. The reserve holds the output limit plus room for the messages Pi only estimates,
- * so a turn is compacted before its output allowance stops fitting.
+ * so a turn is compacted before its output allowance stops fitting; it never takes more than five eighths of
+ * the window, so a compaction is not due again as soon as it finishes.
  */
 export function compactionSettings(contextWindow: number, maxTokens: number): { reserveTokens: number; keepRecentTokens: number } {
-  const keepRecentTokens = Math.floor(contextWindow / 4);
-  const headroom = Math.max(1, Math.floor(contextWindow / 8));
-  return { reserveTokens: Math.min(Math.max(Math.floor(contextWindow / 8), maxTokens + 4096), contextWindow - keepRecentTokens - headroom), keepRecentTokens };
+  return { reserveTokens: Math.min(Math.max(Math.floor(contextWindow / 8), maxTokens + 4096), reserveCeiling(contextWindow)), keepRecentTokens: keepRecentTokens(contextWindow) };
+}
+
+/** The most a model's window lets compaction reserve: all but a quarter for history and an eighth for headroom. */
+export function reserveCeiling(contextWindow: number): number {
+  return Math.max(1, contextWindow - Math.floor(contextWindow / 4) - Math.max(1, Math.floor(contextWindow / 8)));
 }
 
 export async function readConfiguration(filename: string, modelId?: string): Promise<WarpConfiguration> {

@@ -2,12 +2,15 @@ import { mkdir, mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it } from 'vitest';
+import type { AssistantMessage } from '@earendil-works/pi-ai';
 import { createAgentSession, DefaultResourceLoader, SessionManager, SettingsManager } from '@earendil-works/pi-coding-agent';
 import { readCatalog } from '../src/provider/catalog.js';
 import { registerWarpCatalog } from '../src/provider/management.js';
-import { toPiModel } from '../src/provider/models.js';
+import { compactionSettings, toPiModel } from '../src/provider/models.js';
 import { FakeRuntime } from './fake-runtime.js';
 import { writeUmaFixture } from './uma-fixture.js';
+
+type AssistantContent = AssistantMessage['content'];
 
 it('stock Pi stops a growing read loop on summary failure and resumes after manual compaction', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'warp-compaction-'));
@@ -94,6 +97,62 @@ it('stock Pi stops a growing read loop on summary failure and resumes after manu
     }
   } finally {
     session?.dispose();
+    await runtime.dispose();
+    if (path.dirname(directory) !== path.resolve(tmpdir()) || !path.basename(directory).startsWith('warp-compaction-')) throw new Error('Unsafe temporary path');
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+it('finds history to summarise after a checkpoint in a small fitted window', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'warp-compaction-'));
+  const runtime = new FakeRuntime([{ type: 'text', delta: 'Checkpoint: the review continues from the kept tool calls.' }]);
+  const filename = path.join(directory, 'agent/extensions/warp.json');
+  await mkdir(path.dirname(filename), { recursive: true });
+  await writeUmaFixture(path.join(directory, 'model.uma'), { tools: true, thinking: true });
+  await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'small-window', artifactPath: '../../model.uma', contextWindow: 9216 }] }));
+  const catalog = await readCatalog(filename);
+  const model = catalog.configurations[0]!.model;
+  expect(model.maxTokens).toBe(2304);
+  // The shape of a session that overflowed a 9,216-token window: the previous checkpoint kept one long reply,
+  // and the tool calls after it stayed below a quarter of the window while the prompt grew.
+  const seed = () => {
+    const manager = SessionManager.inMemory(directory);
+    const usage = { input: 4000, output: 100, cacheRead: 0, cacheWrite: 0, totalTokens: 4100, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+    const assistant = (content: AssistantContent, stopReason: 'stop' | 'toolUse' | 'length') => manager.appendMessage({ role: 'assistant', content, api: 'warp-local', provider: 'warp', model: model.id, usage, stopReason, timestamp: Date.now() });
+    manager.appendMessage({ role: 'user', content: 'Review the repository.', timestamp: Date.now() });
+    const kept = assistant([{ type: 'text', text: 'Findings so far. '.repeat(410) }], 'length');
+    manager.appendCompaction('Earlier review checkpoint.', kept, 6152);
+    for (let call = 1; call <= 3; call++) {
+      assistant([{ type: 'text', text: (call === 1 ? 'Reasoned plan for the next file. '.repeat(160) : 'Next file.') }, { type: 'toolCall', id: `read-${call}`, name: 'read', arguments: { path: `file-${call}.ts` } }], 'toolUse');
+      manager.appendMessage({ role: 'toolResult', toolCallId: `read-${call}`, toolName: 'read', content: [{ type: 'text', text: `export const value${call} = ${call};\n`.repeat(call === 3 ? 20 : 2) }], isError: false, timestamp: Date.now() });
+    }
+    return manager;
+  };
+  const open = async (settings: SettingsManager) => {
+    const loader = new DefaultResourceLoader({ cwd: directory, agentDir: directory, settingsManager: settings,
+      noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+      extensionFactories: [pi => { registerWarpCatalog(pi, filename, catalog, undefined, { runtimeFactory: () => runtime }); }] });
+    await loader.reload();
+    const { session } = await createAgentSession({ cwd: directory, agentDir: directory, resourceLoader: loader,
+      sessionManager: seed(), settingsManager: settings, model: toPiModel(model), thinkingLevel: 'high', tools: ['read'] });
+    await session.bindExtensions({});
+    return session;
+  };
+  const sessions: Awaited<ReturnType<typeof open>>[] = [];
+  try {
+    // A quarter of the window keeps everything after the previous checkpoint's tail: Pi finds nothing to summarise.
+    const quarter = await open(SettingsManager.inMemory({ compaction: { enabled: true, reserveTokens: 5760, keepRecentTokens: 2304 }, retry: { enabled: false } }));
+    sessions.push(quarter);
+    await expect(quarter.compact()).rejects.toThrow('Nothing to compact');
+    const warp = await open(SettingsManager.inMemory({ compaction: { enabled: true, ...compactionSettings(model.contextWindow, model.maxTokens) }, retry: { enabled: false } }));
+    sessions.push(warp);
+    await warp.compact();
+    const checkpoints = warp.sessionManager.getBranch().filter(entry => entry.type === 'compaction');
+    expect(checkpoints).toHaveLength(2);
+    expect(checkpoints[1]).toMatchObject({ summary: expect.stringContaining('Checkpoint: the review continues') });
+    expect(runtime.requests.some(request => request.systemPrompt?.includes('characters of summary prose'))).toBe(true);
+  } finally {
+    for (const session of sessions) session.dispose();
     await runtime.dispose();
     if (path.dirname(directory) !== path.resolve(tmpdir()) || !path.basename(directory).startsWith('warp-compaction-')) throw new Error('Unsafe temporary path');
     await rm(directory, { recursive: true, force: true });

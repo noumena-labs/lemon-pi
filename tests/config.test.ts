@@ -100,8 +100,8 @@ it('allows a response long enough to reason and write a file, within a quarter o
 });
 
 it('scales Pi compaction settings to the local window and reserves the output limit with room to spare', () => {
-  expect(compactionSettings(131072, 16384)).toEqual({ reserveTokens: 20480, keepRecentTokens: 32768 });
-  expect(compactionSettings(131072, 2048)).toEqual({ reserveTokens: 16384, keepRecentTokens: 32768 });
-  expect(compactionSettings(8192, 1024)).toEqual({ reserveTokens: 5120, keepRecentTokens: 2048 });
-  expect(compactionSettings(4096, 1024)).toEqual({ reserveTokens: 2560, keepRecentTokens: 1024 });
+  expect(compactionSettings(131072, 16384)).toEqual({ reserveTokens: 20480, keepRecentTokens: 16384 });
+  expect(compactionSettings(131072, 2048)).toEqual({ reserveTokens: 16384, keepRecentTokens: 16384 });
+  expect(compactionSettings(8192, 1024)).toEqual({ reserveTokens: 5120, keepRecentTokens: 1024 });
+  expect(compactionSettings(4096, 1024)).toEqual({ reserveTokens: 2560, keepRecentTokens: 512 });
 });

@@ -55,12 +55,20 @@ threshold allows, so there is nothing left to summarise; below 16K they compact 
 Scale them to the window in Pi's `settings.json`:
 
 ```text
-keepRecentTokens = contextWindow / 4
+keepRecentTokens = contextWindow / 8
 reserveTokens    = min(max(contextWindow / 8, maxTokens + 4096),
-                       contextWindow - keepRecentTokens - contextWindow / 8)
+                       contextWindow - contextWindow / 4 - contextWindow / 8)
 ```
 
 `compactionSettings()` in `src/provider/models.ts` computes this initial rule.
+Pi never cuts earlier than the previous checkpoint's kept tail, so a compaction finds
+something to summarise only once the history after that tail outgrows `keepRecentTokens`.
+At a quarter of a 9,216-token window (2,304) that history - a few tool calls and replies whose
+reasoning Pi does not replay - stayed below it while the prompt plus the output limit outgrew
+the window: Pi wanted to compact before every request, found nothing to summarise, skipped
+it without a message, and its overflow recovery did the same. An eighth leaves that history
+room to grow past the limit first. The reserve keeps its quarter-window ceiling, so this
+change does not move the threshold.
 Fresh development agents receive values for the smallest configured window;
 later setup runs preserve Pi settings. Warp also narrows summary boundaries for the
 selected model when a session switches context sizes, keeping at least one eighth of

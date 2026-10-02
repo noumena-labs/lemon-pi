@@ -37,7 +37,7 @@ it('leaves prompt headroom when compacting after a switch to a small context', (
   const h = harness();
   h.event.preparation.settings = { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 };
   expect(preparationForModel(h.event, { ...model, contextWindow: 4096, maxTokens: 1024 }).settings)
-    .toMatchObject({ reserveTokens: 2560, keepRecentTokens: 1024 });
+    .toMatchObject({ reserveTokens: 2560, keepRecentTokens: 512 });
 });
 
 it.each(['manual', 'threshold', 'overflow'] as const)('uses stock Pi %s compaction with summary-only thinking disabled and preserves boundary and metadata', async reason => {
