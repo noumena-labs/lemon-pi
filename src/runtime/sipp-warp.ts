@@ -115,45 +115,63 @@ export class SippWarpRuntime implements WarpRuntime {
     try {
       await this.initialize(signal);
       const input = this.chatInput(request);
-      const options = { emitTokens: true, maxTokens: request.maxTokens, temperature: request.temperature };
-      diagnosticTrace('sipp-request', { configuration: this.configuration, request: { input, options } }, traceId);
-      const run = this.client!.chat(input, { ...options, endpoint: this.endpoint });
-      this.run = run;
-      const response = run.response;
-      void response.catch(() => {});
-      let text = '', thinking = '';
-      for await (const batch of run.tokens) {
-        guard();
-        if (batch.kind !== 'text' && batch.kind !== 'thinking') throw new Error(`Unknown Sipp stream kind: ${batch.kind}`);
-        if (!batch.text) continue;
-        if (batch.kind === 'thinking') { thinking += batch.text; onEvent({ type: 'thinking', delta: batch.text }); }
-        else { text += batch.text; onEvent({ type: 'text', delta: batch.text }); }
+      let emitted = false;
+      const forward: typeof onEvent = event => { emitted = true; onEvent(event); };
+      try {
+        return await this.complete(input, request.maxTokens, request.temperature, guard, forward, traceId);
+      } catch (error) {
+        // Sipp refuses a request whose input and output allowance together outgrow the window. While the input
+        // alone fits, the response gets the room that is left: a length stop below the model's limit is one Pi
+        // compacts and retries, and an input that no longer fits is left to Pi's overflow recovery.
+        if (emitted || !(error && typeof error === 'object' && 'code' in error && error.code === 'context_length_exceeded')) throw error;
+        const budget = await this.client!.prepareChat(input, { endpoint: this.endpoint, maxTokens: 1 }); guard();
+        const room = budget.contextWindow - budget.inputTokens;
+        if (room < 1 || room >= request.maxTokens) throw error;
+        return await this.complete(input, room, request.temperature, guard, forward, traceId);
       }
-      const final = await response; guard();
-      diagnosticTrace('sipp-response', { ...final, endpoint: undefined }, traceId);
-      const calls = final.toolCalls ?? [];
-      if (!Array.isArray(calls) || (final.finishReason === 'tool_use') !== (calls.length > 0)) throw new Error('Sipp calls and finish reason disagree');
-      const ids = new Set<string>();
-      for (const call of calls) {
-        if (!call || typeof call.id !== 'string' || !call.id || ids.has(call.id) || typeof call.name !== 'string' || !call.name || !call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments)) throw new Error('Malformed Sipp tool call or duplicate ID');
-        ids.add(call.id);
-      }
-      if (!final.text.startsWith(text)) throw new Error('Sipp final text differs from streamed text');
-      if (!(final.thinking ?? '').startsWith(thinking)) throw new Error('Sipp final reasoning differs from streamed reasoning');
-      if ((final.thinking ?? '').length > thinking.length) onEvent({ type: 'thinking', delta: final.thinking.slice(thinking.length) });
-      if (final.text.length > text.length) onEvent({ type: 'text', delta: final.text.slice(text.length) });
-      for (const call of calls) onEvent({ type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments });
-      const usage: WarpUsage = { inputTokens: final.usage?.inputTokens, outputTokens: final.usage?.outputTokens,
-        totalTokens: final.usage?.totalTokens, cacheReadTokens: final.localStats?.cacheHits };
-      for (const key of Object.keys(usage) as (keyof WarpUsage)[]) if (usage[key] === undefined) delete usage[key];
-      const nativeStats = final.localStats;
-      if (final.finishReason === 'tool_use') return { stopReason: 'toolUse', usage, nativeStats };
-      if (final.finishReason !== 'stop' && final.finishReason !== 'length') throw new Error(`Unexpected Sipp finish reason: ${final.finishReason}`);
-      return { stopReason: final.finishReason, usage, nativeStats };
     } catch (error) {
       this.run?.cancel('caller_cancelled');
       throw error;
     } finally { signal.removeEventListener('abort', cancel); this.run = undefined; }
+  }
+  /** One Sipp chat run, streamed to Pi as it decodes. */
+  private async complete(input: ReturnType<SippWarpRuntime['chatInput']>, maxTokens: number, temperature: number | undefined, guard: () => void,
+    onEvent: Parameters<WarpRuntime['generate']>[1]['onEvent'], traceId: string | undefined): Promise<WarpResult> {
+    const options = { emitTokens: true, maxTokens, temperature };
+    diagnosticTrace('sipp-request', { configuration: this.configuration, request: { input, options } }, traceId);
+    const run = this.client!.chat(input, { ...options, endpoint: this.endpoint });
+    this.run = run;
+    const response = run.response;
+    void response.catch(() => {});
+    let text = '', thinking = '';
+    for await (const batch of run.tokens) {
+      guard();
+      if (batch.kind !== 'text' && batch.kind !== 'thinking') throw new Error(`Unknown Sipp stream kind: ${batch.kind}`);
+      if (!batch.text) continue;
+      if (batch.kind === 'thinking') { thinking += batch.text; onEvent({ type: 'thinking', delta: batch.text }); }
+      else { text += batch.text; onEvent({ type: 'text', delta: batch.text }); }
+    }
+    const final = await response; guard();
+    diagnosticTrace('sipp-response', { ...final, endpoint: undefined }, traceId);
+    const calls = final.toolCalls ?? [];
+    if (!Array.isArray(calls) || (final.finishReason === 'tool_use') !== (calls.length > 0)) throw new Error('Sipp calls and finish reason disagree');
+    const ids = new Set<string>();
+    for (const call of calls) {
+      if (!call || typeof call.id !== 'string' || !call.id || ids.has(call.id) || typeof call.name !== 'string' || !call.name || !call.arguments || typeof call.arguments !== 'object' || Array.isArray(call.arguments)) throw new Error('Malformed Sipp tool call or duplicate ID');
+      ids.add(call.id);
+    }
+    if (!final.text.startsWith(text)) throw new Error('Sipp final text differs from streamed text');
+    if (!(final.thinking ?? '').startsWith(thinking)) throw new Error('Sipp final reasoning differs from streamed reasoning');
+    if ((final.thinking ?? '').length > thinking.length) onEvent({ type: 'thinking', delta: final.thinking.slice(thinking.length) });
+    if (final.text.length > text.length) onEvent({ type: 'text', delta: final.text.slice(text.length) });
+    for (const call of calls) onEvent({ type: 'tool-call', id: call.id, name: call.name, arguments: call.arguments });
+    const usage: WarpUsage = { inputTokens: final.usage?.inputTokens, outputTokens: final.usage?.outputTokens,
+      totalTokens: final.usage?.totalTokens, cacheReadTokens: final.localStats?.cacheHits };
+    for (const key of Object.keys(usage) as (keyof WarpUsage)[]) if (usage[key] === undefined) delete usage[key];
+    const nativeStats = final.localStats;
+    if (final.finishReason === 'tool_use') return { stopReason: 'toolUse', usage, nativeStats };
+    if (final.finishReason !== 'stop' && final.finishReason !== 'length') throw new Error(`Unexpected Sipp finish reason: ${final.finishReason}`);
+    return { stopReason: final.finishReason, usage, nativeStats };
   }
   async dispose(): Promise<void> {
     this.disposed = true; this.run?.cancel('server_shutdown');

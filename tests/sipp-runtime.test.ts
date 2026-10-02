@@ -10,9 +10,11 @@ function harness(config: WarpConfiguration = configuration) {
   type Response = { text: string; thinking?: string; toolCalls?: { id: string; name: string; arguments: Record<string, unknown> }[]; finishReason: string; usage: { outputTokens: number } };
   type Run = { cancel: typeof cancel; response: Promise<Response>; tokens: AsyncIterable<{ kind?: string; text: string }> };
   const chat = vi.fn((_input: unknown, _options?: unknown): Run => ({ cancel, response: Promise.resolve({ text: 'hello!', thinking: '', toolCalls: [], finishReason: 'stop', usage: { outputTokens: 2 } }), tokens: (async function* () { yield { kind: 'text', text: 'hello' }; })() }));
-  const native = { SippClient: class { models = { add: addModel }; add = add; remove = remove; chat = chat; }, Endpoint: { local }, getActiveBackend: () => 'cuda' } as unknown as SippModule;
+  // By default the input alone outgrows the window, so an overflow is not retried.
+  const prepareChat = vi.fn(async (_input: unknown, _options?: unknown) => ({ inputTokens: 9000, outputTokens: 1, contextWindow: 8192, fits: false }));
+  const native = { SippClient: class { models = { add: addModel }; add = add; remove = remove; chat = chat; prepareChat = prepareChat; }, Endpoint: { local }, getActiveBackend: () => 'cuda' } as unknown as SippModule;
   const load = vi.fn(async () => native);
-  return { runtime: new SippWarpRuntime(config, load), load, native, cancel, remove, local, addModel, add, chat };
+  return { runtime: new SippWarpRuntime(config, load), load, native, cancel, remove, local, addModel, add, chat, prepareChat };
 }
 const declaring: WarpConfiguration = { ...configuration, model: { ...configuration.model, capabilities: { tools: true, thinking: true, thinkingSwitchable: true } } };
 const read = { name: 'read', description: 'Read a file.', parameters: { type: 'object', properties: { path: { type: 'string' } } } };
@@ -101,6 +103,22 @@ it('keeps the loaded endpoint across a context overflow so Pi can compact and re
   await expect(h.runtime.generate(request, options)).rejects.toBe(overflow);
   await h.runtime.generate(request, options);
   expect(h.add).toHaveBeenCalledTimes(1); expect(h.remove).not.toHaveBeenCalled();
+  await h.runtime.dispose();
+});
+it('retries an overflow with the output room the input leaves, and not once a response has streamed', async () => {
+  const h = harness(), onEvent = vi.fn(), signal = new AbortController().signal;
+  const overflow = () => Object.assign(new Error('context_length_exceeded: 8180 input + 32 output tokens exceeds 8192 context tokens'), { code: 'context_length_exceeded' });
+  h.prepareChat.mockResolvedValue({ inputTokens: 8180, outputTokens: 1, contextWindow: 8192, fits: true });
+  h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () {})(), response: Promise.reject(overflow()) }));
+  h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () { yield { kind: 'text', text: 'cut' }; })(), response: Promise.resolve({ text: 'cut', finishReason: 'length', usage: { outputTokens: 12 } }) }));
+  expect(await h.runtime.generate(request, { signal, onEvent })).toEqual({ stopReason: 'length', usage: { outputTokens: 12 } });
+  expect(h.prepareChat).toHaveBeenCalledWith(h.chat.mock.calls[0]![0], expect.objectContaining({ endpoint: expect.anything() }));
+  expect(h.chat.mock.calls.map(call => (call[1] as { maxTokens: number }).maxTokens)).toEqual([32, 12]);
+  expect(onEvent.mock.calls.map(call => call[0].delta).join('')).toBe('cut');
+  const streamed = overflow();
+  h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () { yield { kind: 'text', text: 'partial' }; throw streamed; })(), response: Promise.reject(streamed) }));
+  await expect(h.runtime.generate(request, { signal, onEvent })).rejects.toBe(streamed);
+  expect(h.chat).toHaveBeenCalledTimes(3); expect(h.prepareChat).toHaveBeenCalledTimes(1);
   await h.runtime.dispose();
 });
 it('removes an endpoint that finishes loading after dispose', async () => {

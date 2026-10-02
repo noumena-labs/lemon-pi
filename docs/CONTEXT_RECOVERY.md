@@ -41,6 +41,7 @@ memory. Lower `--vram`, or free the GPU.
 | --- | --- | --- |
 | Threshold compaction before each assistant turn | last reported usage, plus a characters/4 estimate of newer messages, exceeds `contextWindow - reserveTokens` | exact `usage` from Warp on every successful response; the allocated `contextWindow` |
 | Overflow recovery: drop the failed response, compact, retry once | the error message reads as a context overflow | Sipp's error text, unchanged: `context_length_exceeded: N input + M output tokens exceeds C context tokens`, with the counts attached as a `context_length_exceeded` diagnostic |
+| Length recovery: compact, retry once | a `length` stop below the model's `maxTokens` | a response limited to the room the input leaves, when the input fits but the output limit does not (see Output limit) |
 
 Warp checks the rendered request against the window before it allocates a session, so an
 overflow costs one tokenization. The loaded endpoint is released only when the Pi session
@@ -88,8 +89,12 @@ whole allowance thinking and never reach its tool call.
 
 A response that reaches the limit does not end the run. Pi already handles the other kind of
 `length` stop, one that ended *below* the limit because the window was full: it compacts and
-retries. Warp never produces that kind, because it refuses up front a request whose input and
-output limit do not fit together. For a stop *at* the limit, `src/provider/continuation.ts`
+retries. Sipp refuses up front a request whose input and output limit do not fit together;
+when the input alone fits, `src/runtime/sipp-warp.ts` measures it exactly with `prepareChat`
+and runs the request again with the room that is left as its limit, so a response that would
+have fit is not lost, and one that fills the window ends in that recoverable kind of stop. A
+request whose input alone outgrows the window keeps Sipp's overflow error for Pi's overflow
+recovery. For a stop *at* the limit, `src/provider/continuation.ts`
 listens for `agent_end`, tells the model it was cut off, and triggers another turn with
 `pi.sendMessage(..., { triggerTurn: true, deliverAs: "followUp" })`; Pi compacts before that
 turn if the window needs it. The message differs when the whole allowance went to reasoning:
