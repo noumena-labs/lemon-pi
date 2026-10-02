@@ -92,10 +92,13 @@ export function keepRecentTokens(contextWindow: number): number {
  * Pi's compaction defaults (16384 reserved, 20000 kept) assume a very large window; these scale the same two
  * settings to a local one. The reserve holds the output limit plus room for the messages Pi only estimates,
  * so a turn is compacted before its output allowance stops fitting; it never takes more than five eighths of
- * the window, so a compaction is not due again as soon as it finishes.
+ * the window. That room is 4096 tokens, or an eighth of a window too small to spare it: a fixed 4096 held every
+ * window under about 11K at the ceiling, where compaction is due at three eighths of the window - less than the
+ * system prompt, a checkpoint and the kept tail fill - so a compaction was due again as soon as it finished.
  */
 export function compactionSettings(contextWindow: number, maxTokens: number): { reserveTokens: number; keepRecentTokens: number } {
-  return { reserveTokens: Math.min(Math.max(Math.floor(contextWindow / 8), maxTokens + 4096), reserveCeiling(contextWindow)), keepRecentTokens: keepRecentTokens(contextWindow) };
+  const estimated = Math.min(4096, Math.floor(contextWindow / 8));
+  return { reserveTokens: Math.min(Math.max(Math.floor(contextWindow / 8), maxTokens + estimated), reserveCeiling(contextWindow)), keepRecentTokens: keepRecentTokens(contextWindow) };
 }
 
 /** The most a model's window lets compaction reserve: all but a quarter for history and an eighth for headroom. */

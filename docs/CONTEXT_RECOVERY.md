@@ -57,7 +57,7 @@ Scale them to the window in Pi's `settings.json`:
 
 ```text
 keepRecentTokens = contextWindow / 8
-reserveTokens    = min(max(contextWindow / 8, maxTokens + 4096),
+reserveTokens    = min(max(contextWindow / 8, maxTokens + min(4096, contextWindow / 8)),
                        contextWindow - contextWindow / 4 - contextWindow / 8)
 ```
 
@@ -75,7 +75,13 @@ later setup runs preserve Pi settings. Warp also narrows summary boundaries for 
 selected model when a session switches context sizes, keeping at least one eighth of
 the window for a new prompt.
 `reserveTokens` has to cover the output limit plus whatever the next tool result adds,
-because Pi only estimates messages newer than the last response.
+because Pi only estimates messages newer than the last response. That allowance is 4,096
+tokens, or an eighth of a window too small to spare it. A fixed 4,096 held every window under
+about 11K at the ceiling, where compaction is due at three eighths of the window: in a 9,216-token
+window that was 3,456 tokens, less than Pi's system prompt (about 1,600), a checkpoint and the
+kept tail fill, so a compaction was due again as soon as it finished and ran before every turn.
+The scaled allowance moves that threshold to 5,760; an estimate it misses ends in the length
+recovery above, not an overflow.
 
 ## Output limit
 

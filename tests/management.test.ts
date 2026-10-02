@@ -137,7 +137,9 @@ it('names the selected model everywhere and configures it without an ID', async 
     edited.models.find((entry: { id: string }) => entry.id === 'tiny-model').maxTokens = 777;
     await writeFile(filename, JSON.stringify(edited));
     await handler('config max-tokens', ctx);
-    expect(script.last()).toContain('Now: 777.');
+    const [limit, reloaded] = script.messages().slice(-2);
+    expect(limit).toContain('Now: 777.');
+    expect(reloaded).toBe("Warp updated Pi's compaction limits for tiny-model to fit their context windows; reloading Pi to apply them.");
     // Removing asks which model and confirms; the file stays.
     script.picks.push('  Unlist a model', '  fixture-family');
     await handler('models', ctx);
@@ -288,13 +290,13 @@ it("keeps Pi's compaction limits in step with each model's window and reloads Pi
 
     // A fitted window: Pi keeps an eighth of it and reserves room for a reply, then reloads to use them.
     await handler(`models add "${path.join(dir, 'one.uma')}"`, ctx);
-    expect(await overrides()).toEqual({ 'anthropic/claude': { keepRecentTokens: 1 }, 'warp/fixture-family': { reserveTokens: 5760, keepRecentTokens: 1152 } });
+    expect(await overrides()).toEqual({ 'anthropic/claude': { keepRecentTokens: 1 }, 'warp/fixture-family': { reserveTokens: 3456, keepRecentTokens: 1152 } });
     expect(JSON.parse(await readFile(settingsPath, 'utf8')).theme).toBe('dark');
     expect(reload).toHaveBeenCalledTimes(1);
     expect(script.messages()).toContain("Warp updated Pi's compaction limits for fixture-family to fit their context windows; reloading Pi to apply them.");
     // A stated window updates them too; a command that changes no window reloads nothing.
     await handler('config --model fixture-family context 16384', ctx);
-    expect((await overrides())['warp/fixture-family']).toEqual({ reserveTokens: 8192, keepRecentTokens: 2048 });
+    expect((await overrides())['warp/fixture-family']).toEqual({ reserveTokens: 6144, keepRecentTokens: 2048 });
     expect(reload).toHaveBeenCalledTimes(2);
     await handler('info', ctx);
     expect(reload).toHaveBeenCalledTimes(2);

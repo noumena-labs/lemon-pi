@@ -102,6 +102,15 @@ it('allows a response long enough to reason and write a file, within a quarter o
 it('scales Pi compaction settings to the local window and reserves the output limit with room to spare', () => {
   expect(compactionSettings(131072, 16384)).toEqual({ reserveTokens: 20480, keepRecentTokens: 16384 });
   expect(compactionSettings(131072, 2048)).toEqual({ reserveTokens: 16384, keepRecentTokens: 16384 });
-  expect(compactionSettings(8192, 1024)).toEqual({ reserveTokens: 5120, keepRecentTokens: 1024 });
-  expect(compactionSettings(4096, 1024)).toEqual({ reserveTokens: 2560, keepRecentTokens: 512 });
+  expect(compactionSettings(8192, 1024)).toEqual({ reserveTokens: 2048, keepRecentTokens: 1024 });
+  expect(compactionSettings(4096, 1024)).toEqual({ reserveTokens: 1536, keepRecentTokens: 512 });
+});
+
+it('leaves a small window room after a compaction for what the compaction keeps', () => {
+  // A fitted 9,216-token window: Pi's system prompt and four tools measured 1,597 tokens. Reserving 5,760 made
+  // compaction due at 3,456, below what one leaves behind, so it ran before every turn.
+  const { reserveTokens, keepRecentTokens } = compactionSettings(9216, 2304);
+  expect({ reserveTokens, keepRecentTokens }).toEqual({ reserveTokens: 3456, keepRecentTokens: 1152 });
+  const checkpoint = Math.min(Math.floor(0.8 * reserveTokens), 2304);
+  expect(9216 - reserveTokens).toBeGreaterThan(1597 + checkpoint + keepRecentTokens);
 });
