@@ -120,7 +120,12 @@ Instructions prioritize the task, constraints, verified findings, unresolved wor
 actions, consolidating repeated details rather than copying source files. This is prompt
 guidance: complete summaries exceeding the target are accepted without truncation or retry.
 A summary that hits its output token limit gets one fresh attempt with half the prose target
-and the same generation token allowance. Empty output, tool calls, provider errors and cancellation do
+and the same generation token allowance. Pi updates a previous checkpoint with a prompt that
+preserves every item it holds and adds the new ones, so each checkpoint is longer than the last
+until one no longer fits the allowance; asked again for a shorter one under that prompt, it still
+cannot drop anything. The retry therefore hands the previous checkpoint over as history and
+summarises it with the new messages under Pi's initial-summary prompt, so the checkpoint is
+rewritten and can shrink. Empty output, tool calls, provider errors and cancellation do
 not retry. Incomplete checkpoints are never saved.
 
 If compaction fails, the extension preserves history and stops the active run. A provider

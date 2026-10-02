@@ -80,6 +80,27 @@ it('retries a token-cap stop once and accepts a complete retry beyond the shorte
   expect(h.abort).not.toHaveBeenCalled();
 });
 
+it('rewrites rather than extends the previous checkpoint when an update reaches the token cap', async () => {
+  const runtime = new FakeRuntime();
+  const generate = runtime.generate.bind(runtime);
+  runtime.generate = async (request, options) => {
+    const first = runtime.requests.length === 0;
+    runtime.steps = [{ type: 'text', delta: first ? 'Partial checkpoint' : 'Consolidated checkpoint.' }];
+    runtime.result = { stopReason: first ? 'length' : 'stop' };
+    return generate(request, options);
+  };
+  const h = harness(runtime);
+  expect((await h.run())?.compaction?.summary).toContain('Consolidated checkpoint.');
+  const [update, rewrite] = runtime.requests.map(request => JSON.stringify(request.messages));
+  expect(update).toContain('<previous-summary>');
+  expect(update).toContain('PRESERVE all existing information');
+  // The retry still summarises the previous checkpoint and the new messages, as history to condense.
+  expect(rewrite).not.toContain('<previous-summary>');
+  expect(rewrite).not.toContain('PRESERVE all existing information');
+  expect(rewrite).toContain('Previously read old.ts.');
+  expect(rewrite).toContain('Audit the source files.');
+});
+
 it.each(['length', 'empty', 'error', 'tool'] as const)('stops after %s failure, gates normal generation, and allows manual recovery', async failure => {
   const runtime = new FakeRuntime(failure === 'error' ? [{ type: 'error', message: 'native failed' }] : failure === 'tool'
     ? [{ type: 'tool-call', id: 'call', name: 'read', arguments: { path: 'x' } }]

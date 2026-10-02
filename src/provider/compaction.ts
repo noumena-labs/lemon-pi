@@ -43,6 +43,20 @@ export function preparationForModel(event: SessionBeforeCompactEvent, model: War
   return preparation;
 }
 
+/**
+ * The same compaction with the previous checkpoint handed over as history instead of as a summary to update.
+ * Pi's update prompt preserves every previous item and adds the new ones, so in a fixed output limit each
+ * checkpoint is longer than the last until one cannot be written; asked again for a shorter one, it still must
+ * keep all of it. Summarised as history under Pi's initial prompt, the checkpoint is rewritten and can shrink.
+ */
+export function consolidating(preparation: SessionBeforeCompactEvent['preparation']): SessionBeforeCompactEvent['preparation'] {
+  const { previousSummary } = preparation;
+  if (previousSummary === undefined) return preparation;
+  return { ...preparation, previousSummary: undefined, messagesToSummarize: [
+    { role: 'compactionSummary', summary: previousSummary, tokensBefore: preparation.tokensBefore, timestamp: 0 },
+    ...preparation.messagesToSummarize] };
+}
+
 /** Pi owns boundaries and persistence; this hook owns only Warp's summary policy. */
 export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on'>, source: WarpModel | ((id: string) => WarpModel | undefined),
   integration: Pick<ReturnType<typeof createWarpProvider>, 'streamCompaction' | 'setCompactionBlocked' | 'isCompactionBlocked'>): void {
@@ -95,7 +109,7 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on'>, source: War
           return responseStream;
         };
         try {
-          const result = await compact(preparation, ctx.model, undefined, undefined, event.customInstructions,
+          const result = await compact(attempt ? consolidating(preparation) : preparation, ctx.model, undefined, undefined, event.customInstructions,
             event.signal, model.capabilities.thinkingSwitchable ? 'off' : ctx.thinkingLevel, stream);
           event.signal.throwIfAborted();
           return { compaction: result };
