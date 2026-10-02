@@ -271,6 +271,34 @@ it('treats the model in use as unselected once it is unlisted, in every menu', a
   } finally { await shutdown?.(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
 });
 
+it("selects the Warp model Pi started without because Warp's auth had not settled", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-restore-'));
+  const filename = path.join(dir, 'agent/extensions/warp.json');
+  vi.stubEnv('SIPP_MODELS_DIR', path.join(dir, 'models'));
+  let shutdown: (() => Promise<void>) | undefined;
+  try {
+    await mkdir(path.dirname(filename), { recursive: true });
+    await writeUmaFixture(path.join(dir, 'one.uma'));
+    await writeFile(filename, JSON.stringify({ version: 2, models: [{ artifactPath: '../../one.uma', contextWindow: 8192 }] }));
+    const state = await registered(dir, filename);
+    shutdown = state.shutdown;
+    const start = (ctx: object) => state.handlers.get('session_start')!({ type: 'session_start' }, ctx);
+    const placeholder = { provider: 'unknown', id: 'unknown', api: 'unknown' };
+    const resumed = { getBranch: () => [{ type: 'model_change', provider: 'warp', modelId: 'fixture-family' }] };
+    // A model Pi did resolve stays, whichever provider it belongs to.
+    await start({ ...state.ctx, model: { provider: 'other', id: 'other-model' }, sessionManager: resumed });
+    expect(state.setModel).not.toHaveBeenCalled();
+    // Pi's placeholder: the resumed session's Warp model is selected.
+    await start(Object.assign(state.ctx, { model: placeholder, sessionManager: resumed }));
+    expect(state.setModel).toHaveBeenLastCalledWith(expect.objectContaining({ provider: 'warp', id: 'fixture-family' }));
+    // With no selection in the session, the settings default is.
+    state.setModel.mockClear();
+    await writeFile(path.join(dir, 'agent/settings.json'), JSON.stringify({ defaultProvider: 'warp', defaultModel: 'fixture-family' }));
+    await start(Object.assign(state.ctx, { model: placeholder, sessionManager: { getBranch: () => [] } }));
+    expect(state.setModel).toHaveBeenLastCalledWith(expect.objectContaining({ provider: 'warp', id: 'fixture-family' }));
+  } finally { await shutdown?.(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
+});
+
 it("keeps Pi's compaction limits in step with each model's window and reloads Pi only between turns", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-compaction-limits-'));
   const filename = path.join(dir, 'agent/extensions/warp.json');
