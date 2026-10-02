@@ -16,7 +16,7 @@ On Windows and Linux, installing lemon-pi checks for CUDA 13. When none is insta
 CUDA 13 libraries (about 400 MB, once) into `~/.sipp/cuda`, so the install takes a few minutes longer. An
 installed CUDA 13 toolkit is used instead when there is one. CUDA 12 or older cannot stand in for it.
 
-You also need Pi 0.99 or newer (running on Node.js 22.19 or newer), and disk space for models (the current
+You also need Pi 1.0 or a later 1.x release (running on Node.js 22.19 or newer), and disk space for models (the current
 Qwen build is about 12.5 GB).
 
 ## Install
