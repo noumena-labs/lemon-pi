@@ -137,7 +137,9 @@ it('names the selected model everywhere and configures it without an ID', async 
     edited.models.find((entry: { id: string }) => entry.id === 'tiny-model').maxTokens = 777;
     await writeFile(filename, JSON.stringify(edited));
     await handler('config max-tokens', ctx);
-    expect(script.last()).toContain('Now: 777.');
+    const [limit, reloaded] = script.messages().slice(-2);
+    expect(limit).toContain('Now: 777.');
+    expect(reloaded).toBe("Warp updated Pi's compaction limits for tiny-model to fit their context windows; reloading Pi to apply them.");
     // Removing asks which model and confirms; the file stays.
     script.picks.push('  Unlist a model', '  fixture-family');
     await handler('models', ctx);
@@ -269,6 +271,34 @@ it('treats the model in use as unselected once it is unlisted, in every menu', a
   } finally { await shutdown?.(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
 });
 
+it("selects the Warp model Pi started without because Warp's auth had not settled", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-restore-'));
+  const filename = path.join(dir, 'agent/extensions/warp.json');
+  vi.stubEnv('SIPP_MODELS_DIR', path.join(dir, 'models'));
+  let shutdown: (() => Promise<void>) | undefined;
+  try {
+    await mkdir(path.dirname(filename), { recursive: true });
+    await writeUmaFixture(path.join(dir, 'one.uma'));
+    await writeFile(filename, JSON.stringify({ version: 2, models: [{ artifactPath: '../../one.uma', contextWindow: 8192 }] }));
+    const state = await registered(dir, filename);
+    shutdown = state.shutdown;
+    const start = (ctx: object) => state.handlers.get('session_start')!({ type: 'session_start' }, ctx);
+    const placeholder = { provider: 'unknown', id: 'unknown', api: 'unknown' };
+    const resumed = { getBranch: () => [{ type: 'model_change', provider: 'warp', modelId: 'fixture-family' }] };
+    // A model Pi did resolve stays, whichever provider it belongs to.
+    await start({ ...state.ctx, model: { provider: 'other', id: 'other-model' }, sessionManager: resumed });
+    expect(state.setModel).not.toHaveBeenCalled();
+    // Pi's placeholder: the resumed session's Warp model is selected.
+    await start(Object.assign(state.ctx, { model: placeholder, sessionManager: resumed }));
+    expect(state.setModel).toHaveBeenLastCalledWith(expect.objectContaining({ provider: 'warp', id: 'fixture-family' }));
+    // With no selection in the session, the settings default is.
+    state.setModel.mockClear();
+    await writeFile(path.join(dir, 'agent/settings.json'), JSON.stringify({ defaultProvider: 'warp', defaultModel: 'fixture-family' }));
+    await start(Object.assign(state.ctx, { model: placeholder, sessionManager: { getBranch: () => [] } }));
+    expect(state.setModel).toHaveBeenLastCalledWith(expect.objectContaining({ provider: 'warp', id: 'fixture-family' }));
+  } finally { await shutdown?.(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
+});
+
 it("keeps Pi's compaction limits in step with each model's window and reloads Pi only between turns", async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-compaction-limits-'));
   const filename = path.join(dir, 'agent/extensions/warp.json');
@@ -286,15 +316,15 @@ it("keeps Pi's compaction limits in step with each model's window and reloads Pi
     const { handler, script, ctx, reload } = state;
     const overrides = async () => JSON.parse(await readFile(settingsPath, 'utf8')).compaction.modelOverrides;
 
-    // A fitted window: Pi keeps a quarter of it and reserves room for a reply, then reloads to use them.
+    // A fitted window: Pi keeps an eighth of it and reserves room for a reply, then reloads to use them.
     await handler(`models add "${path.join(dir, 'one.uma')}"`, ctx);
-    expect(await overrides()).toEqual({ 'anthropic/claude': { keepRecentTokens: 1 }, 'warp/fixture-family': { reserveTokens: 5760, keepRecentTokens: 2304 } });
+    expect(await overrides()).toEqual({ 'anthropic/claude': { keepRecentTokens: 1 }, 'warp/fixture-family': { reserveTokens: 3456, keepRecentTokens: 1152 } });
     expect(JSON.parse(await readFile(settingsPath, 'utf8')).theme).toBe('dark');
     expect(reload).toHaveBeenCalledTimes(1);
     expect(script.messages()).toContain("Warp updated Pi's compaction limits for fixture-family to fit their context windows; reloading Pi to apply them.");
     // A stated window updates them too; a command that changes no window reloads nothing.
     await handler('config --model fixture-family context 16384', ctx);
-    expect((await overrides())['warp/fixture-family']).toEqual({ reserveTokens: 8192, keepRecentTokens: 4096 });
+    expect((await overrides())['warp/fixture-family']).toEqual({ reserveTokens: 6144, keepRecentTokens: 2048 });
     expect(reload).toHaveBeenCalledTimes(2);
     await handler('info', ctx);
     expect(reload).toHaveBeenCalledTimes(2);

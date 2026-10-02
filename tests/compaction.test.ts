@@ -37,7 +37,7 @@ it('leaves prompt headroom when compacting after a switch to a small context', (
   const h = harness();
   h.event.preparation.settings = { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 };
   expect(preparationForModel(h.event, { ...model, contextWindow: 4096, maxTokens: 1024 }).settings)
-    .toMatchObject({ reserveTokens: 2560, keepRecentTokens: 1024 });
+    .toMatchObject({ reserveTokens: 2560, keepRecentTokens: 512 });
 });
 
 it.each(['manual', 'threshold', 'overflow'] as const)('uses stock Pi %s compaction with summary-only thinking disabled and preserves boundary and metadata', async reason => {
@@ -78,6 +78,27 @@ it('retries a token-cap stop once and accepts a complete retry beyond the shorte
   expect(runtime.requests[1]?.systemPrompt).toContain('2000 characters');
   expect(runtime.requests.map(r => r.maxTokens)).toEqual([4864, 4864]);
   expect(h.abort).not.toHaveBeenCalled();
+});
+
+it('rewrites rather than extends the previous checkpoint when an update reaches the token cap', async () => {
+  const runtime = new FakeRuntime();
+  const generate = runtime.generate.bind(runtime);
+  runtime.generate = async (request, options) => {
+    const first = runtime.requests.length === 0;
+    runtime.steps = [{ type: 'text', delta: first ? 'Partial checkpoint' : 'Consolidated checkpoint.' }];
+    runtime.result = { stopReason: first ? 'length' : 'stop' };
+    return generate(request, options);
+  };
+  const h = harness(runtime);
+  expect((await h.run())?.compaction?.summary).toContain('Consolidated checkpoint.');
+  const [update, rewrite] = runtime.requests.map(request => JSON.stringify(request.messages));
+  expect(update).toContain('<previous-summary>');
+  expect(update).toContain('PRESERVE all existing information');
+  // The retry still summarises the previous checkpoint and the new messages, as history to condense.
+  expect(rewrite).not.toContain('<previous-summary>');
+  expect(rewrite).not.toContain('PRESERVE all existing information');
+  expect(rewrite).toContain('Previously read old.ts.');
+  expect(rewrite).toContain('Audit the source files.');
 });
 
 it.each(['length', 'empty', 'error', 'tool'] as const)('stops after %s failure, gates normal generation, and allows manual recovery', async failure => {

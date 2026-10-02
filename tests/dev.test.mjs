@@ -49,8 +49,8 @@ it.skipIf(!hostBinaryPulled)('sets up a fresh environment and preserves sessions
     const settings = await readJson(path.join(location.agent, 'settings.json'));
     expect(settings.packages).toContain(root);
     // Shared limits from the smallest model, and each Warp model's own, which Pi prefers.
-    expect(settings.compaction).toEqual({ enabled: true, reserveTokens: 8192, keepRecentTokens: 4096,
-      modelOverrides: { 'warp/fixture-family': { reserveTokens: 8192, keepRecentTokens: 4096 } } });
+    expect(settings.compaction).toEqual({ enabled: true, reserveTokens: 6144, keepRecentTokens: 2048,
+      modelOverrides: { 'warp/fixture-family': { reserveTokens: 6144, keepRecentTokens: 2048 } } });
     expect(settings.defaultModel).toBe('fixture-family');
     await writeFile(path.join(location.agent, 'session-sentinel'), 'keep');
     // A repeat setup loads nothing: the fitted window stays as saved.

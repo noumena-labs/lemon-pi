@@ -69,6 +69,20 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
   const selectedModel = (ctx: ExtensionContext) => ctx.model?.provider === 'warp' && catalog.document.models.some(entry => entry.id === ctx.model!.id) ? ctx.model.id : undefined;
   const piModel = (ctx: ExtensionContext) => ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined;
   const nameOf = (id: string) => runtime.modelFor(id)?.name ?? id;
+  /**
+   * The Warp model Pi would have started with: the branch's latest selection, else the settings default. Pi
+   * restores either only once the provider's auth is known, and Warp's resolves asynchronously after it
+   * registers, so on a busy host Pi can start before it settles and fall back to no model at all.
+   */
+  const intendedModel = (ctx: ExtensionContext) => {
+    const settings = SettingsManager.create(ctx.cwd, agentDir);
+    let selection = { provider: settings.getDefaultProvider(), id: settings.getDefaultModel() };
+    for (const entry of ctx.sessionManager?.getBranch() ?? []) {
+      if (entry.type === 'model_change') selection = { provider: entry.provider, id: entry.modelId };
+      else if (entry.type === 'message' && entry.message.role === 'assistant') selection = { provider: entry.message.provider, id: entry.message.model };
+    }
+    return selection.provider === 'warp' && selection.id ? runtime.modelFor(selection.id) : undefined;
+  };
 
   /** The footer always names the Warp model Pi is using and whether it is loaded; other providers clear it. */
   const showSelection = (ctx: ExtensionContext, id = selectedModel(ctx), state?: string) => {
@@ -332,6 +346,12 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     if (catalog.errors.length) {
       const reasons = catalog.errors.map(error => `${error.id} (${error.message.startsWith('Model file not found') ? 'file not found' : error.message.split(/(?<=\.)\s/)[0]})`);
       ctx.ui.notify(`Warp: ${reasons.length === 1 ? 'a model needs' : `${reasons.length} models need`} attention: ${reasons.join(', ')}. See /warp models.`, 'warning');
+    }
+    // Pi's placeholder when it found no usable model; select the Warp model it would have restored.
+    const intended = !ctx.model || ctx.model.provider === 'unknown' ? intendedModel(ctx) : undefined;
+    if (intended) {
+      try { if (!await pi.setModel(toPiModel(intended))) throw new Error('Pi refused the switch'); }
+      catch (error) { notify(ctx, `Warp could not restore ${nameOf(intended.id)}: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
     }
     if (ctx.model?.provider === 'warp') {
       warnCompaction(ctx, ctx.model.id);

@@ -41,6 +41,7 @@ memory. Lower `--vram`, or free the GPU.
 | --- | --- | --- |
 | Threshold compaction before each assistant turn | last reported usage, plus a characters/4 estimate of newer messages, exceeds `contextWindow - reserveTokens` | exact `usage` from Warp on every successful response; the allocated `contextWindow` |
 | Overflow recovery: drop the failed response, compact, retry once | the error message reads as a context overflow | Sipp's error text, unchanged: `context_length_exceeded: N input + M output tokens exceeds C context tokens`, with the counts attached as a `context_length_exceeded` diagnostic |
+| Length recovery: compact, retry once | a `length` stop below the model's `maxTokens` | a response limited to the room the input leaves, when the input fits but the output limit does not (see Output limit) |
 
 Warp checks the rendered request against the window before it allocates a session, so an
 overflow costs one tokenization. The loaded endpoint is released only when the Pi session
@@ -55,18 +56,32 @@ threshold allows, so there is nothing left to summarise; below 16K they compact 
 Scale them to the window in Pi's `settings.json`:
 
 ```text
-keepRecentTokens = contextWindow / 4
-reserveTokens    = min(max(contextWindow / 8, maxTokens + 4096),
-                       contextWindow - keepRecentTokens - contextWindow / 8)
+keepRecentTokens = contextWindow / 8
+reserveTokens    = min(max(contextWindow / 8, maxTokens + min(4096, contextWindow / 8)),
+                       contextWindow - contextWindow / 4 - contextWindow / 8)
 ```
 
 `compactionSettings()` in `src/provider/models.ts` computes this initial rule.
+Pi never cuts earlier than the previous checkpoint's kept tail, so a compaction finds
+something to summarise only once the history after that tail outgrows `keepRecentTokens`.
+At a quarter of a 9,216-token window (2,304) that history - a few tool calls and replies whose
+reasoning Pi does not replay - stayed below it while the prompt plus the output limit outgrew
+the window: Pi wanted to compact before every request, found nothing to summarise, skipped
+it without a message, and its overflow recovery did the same. An eighth leaves that history
+room to grow past the limit first. The reserve keeps its quarter-window ceiling, so this
+change does not move the threshold.
 Fresh development agents receive values for the smallest configured window;
 later setup runs preserve Pi settings. Warp also narrows summary boundaries for the
 selected model when a session switches context sizes, keeping at least one eighth of
 the window for a new prompt.
 `reserveTokens` has to cover the output limit plus whatever the next tool result adds,
-because Pi only estimates messages newer than the last response.
+because Pi only estimates messages newer than the last response. That allowance is 4,096
+tokens, or an eighth of a window too small to spare it. A fixed 4,096 held every window under
+about 11K at the ceiling, where compaction is due at three eighths of the window: in a 9,216-token
+window that was 3,456 tokens, less than Pi's system prompt (about 1,600), a checkpoint and the
+kept tail fill, so a compaction was due again as soon as it finished and ran before every turn.
+The scaled allowance moves that threshold to 5,760; an estimate it misses ends in the length
+recovery above, not an overflow.
 
 ## Output limit
 
@@ -80,8 +95,12 @@ whole allowance thinking and never reach its tool call.
 
 A response that reaches the limit does not end the run. Pi already handles the other kind of
 `length` stop, one that ended *below* the limit because the window was full: it compacts and
-retries. Warp never produces that kind, because it refuses up front a request whose input and
-output limit do not fit together. For a stop *at* the limit, `src/provider/continuation.ts`
+retries. Sipp refuses up front a request whose input and output limit do not fit together;
+when the input alone fits, `src/runtime/sipp-warp.ts` measures it exactly with `prepareChat`
+and runs the request again with the room that is left as its limit, so a response that would
+have fit is not lost, and one that fills the window ends in that recoverable kind of stop. A
+request whose input alone outgrows the window keeps Sipp's overflow error for Pi's overflow
+recovery. For a stop *at* the limit, `src/provider/continuation.ts`
 listens for `agent_end`, tells the model it was cut off, and triggers another turn with
 `pi.sendMessage(..., { triggerTurn: true, deliverAs: "followUp" })`; Pi compacts before that
 turn if the window needs it. The message differs when the whole allowance went to reasoning:
@@ -101,7 +120,12 @@ Instructions prioritize the task, constraints, verified findings, unresolved wor
 actions, consolidating repeated details rather than copying source files. This is prompt
 guidance: complete summaries exceeding the target are accepted without truncation or retry.
 A summary that hits its output token limit gets one fresh attempt with half the prose target
-and the same generation token allowance. Empty output, tool calls, provider errors and cancellation do
+and the same generation token allowance. Pi updates a previous checkpoint with a prompt that
+preserves every item it holds and adds the new ones, so each checkpoint is longer than the last
+until one no longer fits the allowance; asked again for a shorter one under that prompt, it still
+cannot drop anything. The retry therefore hands the previous checkpoint over as history and
+summarises it with the new messages under Pi's initial-summary prompt, so the checkpoint is
+rewritten and can shrink. Empty output, tool calls, provider errors and cancellation do
 not retry. Incomplete checkpoints are never saved.
 
 If compaction fails, the extension preserves history and stops the active run. A provider
