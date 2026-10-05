@@ -2,7 +2,8 @@ import type { SippClient, EndpointRef, SippTextRun, ChatMessage } from '@sipphq/
 import type { WarpConfiguration } from '../provider/models.js';
 import type { WarpCapabilities, WarpModel, WarpRuntime, WarpRequest, WarpResult, WarpUsage } from './types.js';
 import { inspectNativeReadiness } from './readiness.js';
-import { assertWarpSupports, createClient, loadSipp, warpRuntimeConfig, type SippNative } from './sipp.js';
+import { namedEffort } from './uma.js';
+import { assertWarpSupports, createClient, loadSipp, warpFeatures, warpRuntimeConfig, type SippNative } from './sipp.js';
 import { diagnosticTrace } from '../telemetry/trace.js';
 export type SippModule = Pick<SippNative, 'SippClient' | 'Endpoint' | 'getActiveBackend'> & Parameters<typeof assertWarpSupports>[0];
 const loadNative: (backend: WarpConfiguration['backend']) => Promise<SippModule> = loadSipp;
@@ -30,6 +31,8 @@ export class SippWarpRuntime implements WarpRuntime {
   private run?: SippTextRun;
   private pending?: Promise<WarpResult>;
   private disposed = false;
+  /** What the loaded Sipp build's Warp engine supports beyond generating (`warpFeatures`). */
+  private features: string[] = [];
   private readonly endpointId = 'pi-warp';
   /** Wall time of the completed artifact registration and endpoint load. */
   loadMs?: number;
@@ -52,11 +55,15 @@ export class SippWarpRuntime implements WarpRuntime {
     if (request.tools.length && !this.capabilities.tools) throw new Error('This UMA artifact declares no tool-call family; structured tools are unavailable');
     if (!Number.isSafeInteger(request.maxTokens) || request.maxTokens < 1 || request.maxTokens > configuration.model.maxTokens) throw new Error('Invalid Warp output limit');
   }
-  /** What the template renders: the conversation, the offered tools and whether the model reasons. */
+  /** What the template renders: the conversation, the offered tools, whether the model reasons and how hard. */
   private chatInput(request: WarpRequest) {
+    const effort = namedEffort(this.capabilities, request.thinking);
+    // An older build drops a level it does not know and renders the default; refuse rather than claim the level.
+    if (effort && !this.features.includes('reasoning-effort')) throw new Error(`This Sipp build cannot apply reasoning level ${effort}. Update the vendored Sipp (npm run vendor:sipp), or choose thinking high or off.`);
     return { messages: toSippMessages(request),
       ...(request.tools.length && request.toolChoice !== 'none' ? { tools: request.tools } : {}),
-      ...(this.capabilities.thinking && this.capabilities.thinkingSwitchable ? { reasoning: request.thinking !== undefined } : {}) };
+      ...(this.capabilities.thinking && this.capabilities.thinkingSwitchable ? { reasoning: request.thinking !== undefined } : {}),
+      ...(effort ? { reasoningEffort: effort } : {}) };
   }
   private guard(signal: AbortSignal): void {
     signal.throwIfAborted();
@@ -81,6 +88,7 @@ export class SippWarpRuntime implements WarpRuntime {
     const native = await this.load(configuration.backend); this.guard(signal);
     if (native.getActiveBackend() !== configuration.backend) throw new Error(`Sipp backend mismatch: ${configuration.backend} required`);
     assertWarpSupports(native, configuration.load);
+    this.features = warpFeatures(native);
     const client = createClient(native);
     this.client = client;
     try {

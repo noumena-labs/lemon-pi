@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type { Model } from '@earendil-works/pi-ai';
 import type { WarpModel } from '../runtime/types.js';
-import { readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
+import { namedEffort, readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
 import type { WarpLoadSettings } from '../runtime/sipp.js';
 
 export function assertLocalArtifactPath(value: unknown): asserts value is string {
@@ -65,8 +65,11 @@ export function toPiModel(model: WarpModel): Model<'warp-local'> {
   }
   return { id: model.id, name: `Warp · ${model.name ?? model.id}`, api: 'warp-local', provider: 'warp', baseUrl: '',
     reasoning: model.capabilities.thinking,
-    // Pi's high label represents model-default thinking, never graded effort.
-    ...(model.capabilities.thinking ? { thinkingLevelMap: { off: model.capabilities.thinkingSwitchable ? 'off' : null, minimal: null, low: null, medium: null } } : {}),
+    // Pi's high is the model's default thinking (or the template's own `high`); another level is offered where the artifact's
+    // template declares one of that name. Pi offers xhigh and max only when mapped, and the others unless mapped to null.
+    ...(model.capabilities.thinking ? { thinkingLevelMap: { off: model.capabilities.thinkingSwitchable ? 'off' : null,
+      minimal: namedEffort(model.capabilities, 'minimal') ?? null, low: namedEffort(model.capabilities, 'low') ?? null, medium: namedEffort(model.capabilities, 'medium') ?? null,
+      ...Object.fromEntries((['xhigh', 'max'] as const).flatMap(level => namedEffort(model.capabilities, level) ? [[level, level]] : [])) } } : {}),
     input: ['text'], contextWindow: model.contextWindow, maxTokens: model.maxTokens,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 }
@@ -137,7 +140,9 @@ export async function parseConfiguration(value: unknown, filename: string): Prom
   if (config.id !== undefined && (typeof config.id !== 'string' || !/^[a-z0-9][a-z0-9._-]*$/.test(config.id))) throw new Error('Invalid readable model id');
   const model: WarpModel = { id: (config.id as string | undefined) ?? readableId(metadata.family), name: metadata.family, revision: metadata.modelRevision,
     contextWindow, maxTokens: (config.maxTokens ?? defaultMaxTokens(contextWindow)) as number,
-    capabilities: { tools: metadata.tools, thinking: metadata.thinking, thinkingSwitchable: metadata.thinkingSwitchable } };
+    capabilities: { tools: metadata.tools, thinking: metadata.thinking, thinkingSwitchable: metadata.thinkingSwitchable,
+      ...(metadata.reasoningEfforts ? { reasoningEfforts: metadata.reasoningEfforts } : {}),
+      ...(metadata.defaultReasoningEffort ? { defaultReasoningEffort: metadata.defaultReasoningEffort } : {}) } };
   toPiModel(model);
   if (contextWindow > metadata.maximumContext) throw new Error('contextWindow exceeds UMA maximum context');
   const load = loadSettings(config);

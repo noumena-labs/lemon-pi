@@ -148,7 +148,9 @@ selects a mirror. A file already present with the same hash is reused.
 - **Identity and capabilities come from the artifact.** The ID derives from the UMA family; tools,
   reasoning and continuation are the formats Forge sealed at bake. An artifact without a tool-call
   family refuses Pi's tool definitions; rebake it, or use safe mode for text chat. Pi's `high`
-  thinking level means model-default thinking; only `thinking.switchable` artifacts offer off.
+  thinking level means model-default thinking; only `thinking.switchable` artifacts offer off, and
+  `low`/`medium` are offered where the artifact's template declares levels of those names (Qwen3.8:
+  `low`, `medium`, and `xhigh` as its default).
 - **`context` / `vram`.** Warp allocates a session in full for its window, so the window is fitted:
   the device budget is the weights plus `vramFraction` (default 0.75) of the memory they leave,
   capped at what Sipp gives a load now, and Warp reports the largest window that fits. Sipp keeps

@@ -4,7 +4,7 @@ import type { WarpConfiguration } from '../src/provider/models.js';
 import type { WarpRequest } from '../src/runtime/types.js';
 const configuration: WarpConfiguration = { artifactPath: 'fixture.uma', backend: 'cuda', model: { id: 'revision', contextWindow: 8192, maxTokens: 2048, capabilities: { tools: false, thinking: false } }, metadata: { family: 'fixture', modelRevision: 'revision', artifactIdentity: 'build', backend: 'cuda', maximumContext: 32768, weightBytes: 4096, tools: false, thinking: false, continues: false, tuningDomains: {} } };
 const request: WarpRequest = { model: 'revision', systemPrompt: 'system', tools: [], maxTokens: 32, messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }, { role: 'assistant', content: [{ type: 'text', text: 'hi' }] }, { role: 'user', content: [{ type: 'text', text: 'again' }] }] };
-function harness(config: WarpConfiguration = configuration) {
+function harness(config: WarpConfiguration = configuration, features = ['reasoning-effort']) {
   const cancel = vi.fn(), remove = vi.fn(async () => {}), local = vi.fn(() => ({}));
   const addModel = vi.fn(async () => ({ id: 'managed' })), add = vi.fn(async () => ({}));
   type Response = { text: string; thinking?: string; toolCalls?: { id: string; name: string; arguments: Record<string, unknown> }[]; finishReason: string; usage: { outputTokens: number } };
@@ -12,7 +12,7 @@ function harness(config: WarpConfiguration = configuration) {
   const chat = vi.fn((_input: unknown, _options?: unknown): Run => ({ cancel, response: Promise.resolve({ text: 'hello!', thinking: '', toolCalls: [], finishReason: 'stop', usage: { outputTokens: 2 } }), tokens: (async function* () { yield { kind: 'text', text: 'hello' }; })() }));
   // By default the input alone outgrows the window, so an overflow is not retried.
   const prepareChat = vi.fn(async (_input: unknown, _options?: unknown) => ({ inputTokens: 9000, outputTokens: 1, contextWindow: 8192, fits: false }));
-  const native = { SippClient: class { models = { add: addModel }; add = add; remove = remove; chat = chat; prepareChat = prepareChat; }, Endpoint: { local }, getActiveBackend: () => 'cuda' } as unknown as SippModule;
+  const native = { SippClient: class { models = { add: addModel }; add = add; remove = remove; chat = chat; prepareChat = prepareChat; }, Endpoint: { local }, getActiveBackend: () => 'cuda', warpFeatures: () => features } as unknown as SippModule;
   const load = vi.fn(async () => native);
   return { runtime: new SippWarpRuntime(config, load), load, native, cancel, remove, local, addModel, add, chat, prepareChat };
 }
@@ -163,6 +163,40 @@ it('turns reasoning off when Pi sends no level', async () => {
   const h = harness(declaring), options = { signal: new AbortController().signal, onEvent: vi.fn() };
   await h.runtime.generate(request, options);
   expect(h.chat).toHaveBeenLastCalledWith(expect.objectContaining({ reasoning: false }), expect.anything());
+  await h.runtime.dispose();
+});
+
+it('names the template level Pi asked for, and leaves Pi\'s high to the template\'s default', async () => {
+  const h = harness({ ...declaring, model: { ...declaring.model, capabilities: { tools: true, thinking: true, thinkingSwitchable: true, reasoningEfforts: ['low', 'medium', 'xhigh'], defaultReasoningEffort: 'xhigh' } } });
+  const options = { signal: new AbortController().signal, onEvent: vi.fn() };
+  await h.runtime.generate({ ...request, thinking: 'low' }, options);
+  expect(h.chat.mock.calls[0]?.[0]).toMatchObject({ reasoning: true, reasoningEffort: 'low' });
+  await h.runtime.generate({ ...request, thinking: 'medium' }, options);
+  expect(h.chat.mock.calls[1]?.[0]).toMatchObject({ reasoning: true, reasoningEffort: 'medium' });
+  await h.runtime.generate({ ...request, thinking: 'high' }, options);
+  expect(h.chat.mock.calls[2]?.[0]).not.toHaveProperty('reasoningEffort');
+  await h.runtime.generate(request, options);
+  expect(h.chat.mock.calls[3]?.[0]).toMatchObject({ reasoning: false });
+  expect(h.chat.mock.calls[3]?.[0]).not.toHaveProperty('reasoningEffort');
+  await h.runtime.dispose();
+});
+
+it('refuses a level a Sipp build cannot apply rather than rendering the default under its name', async () => {
+  const levels: WarpConfiguration = { ...declaring, model: { ...declaring.model, capabilities: { tools: true, thinking: true, thinkingSwitchable: true, reasoningEfforts: ['low', 'medium', 'xhigh'], defaultReasoningEffort: 'xhigh' } } };
+  const h = harness(levels, []);
+  const options = { signal: new AbortController().signal, onEvent: vi.fn() };
+  await expect(h.runtime.generate({ ...request, thinking: 'low' }, options)).rejects.toThrow('cannot apply reasoning level low');
+  expect(h.chat).not.toHaveBeenCalled();
+  // The default needs nothing from the build.
+  await h.runtime.generate({ ...request, thinking: 'high' }, options);
+  expect(h.chat).toHaveBeenCalledTimes(1);
+  await h.runtime.dispose();
+});
+
+it('names no level for an artifact whose template declares none', async () => {
+  const h = harness(declaring);
+  await h.runtime.generate({ ...request, thinking: 'low' }, { signal: new AbortController().signal, onEvent: vi.fn() });
+  expect(h.chat.mock.calls[0]?.[0]).not.toHaveProperty('reasoningEffort');
   await h.runtime.dispose();
 });
 

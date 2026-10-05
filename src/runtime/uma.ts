@@ -1,10 +1,11 @@
 import { open, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { blake3 } from '@noble/hashes/blake3.js';
+import type { WarpCapabilities } from './types.js';
 
 /** `weightBytes` is the length of the weight arena, which Warp keeps resident on the device. */
 export interface UmaTuningDomain { minimum: number; maximum: number; default: number }
-export interface UmaMetadata { modelRevision: string; family: string; sourceCheckpoint?: string; artifactIdentity: string; backend: string; maximumContext: number; weightBytes: number; tools: boolean; thinking: boolean; thinkingSwitchable?: boolean; continues: boolean; samplingDefaults?: Record<string, unknown>; tuningDomains: Record<string, UmaTuningDomain> }
+export interface UmaMetadata { modelRevision: string; family: string; sourceCheckpoint?: string; artifactIdentity: string; backend: string; maximumContext: number; weightBytes: number; tools: boolean; thinking: boolean; thinkingSwitchable?: boolean; reasoningEfforts?: string[]; defaultReasoningEffort?: string; continues: boolean; bakedPrompts?: number[]; samplingDefaults?: Record<string, unknown>; tuningDomains: Record<string, UmaTuningDomain> }
 const limit = 32 * 1024 * 1024;
 
 /**
@@ -105,10 +106,38 @@ export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
   }
   const samplingDefaults = serving?.sampling && typeof serving.sampling === 'object' && !Array.isArray(serving.sampling)
     ? serving.sampling as Record<string, unknown> : undefined;
+  // The lengths of the baked prompts the artifact carries (the state of a fixed request opening): a request that starts with
+  // one skips its prefill.
+  const bakedPrompts = Array.isArray(serving?.baked_prompts)
+    ? serving.baked_prompts.map((prompt: { ids?: unknown }) => Array.isArray(prompt?.ids) ? prompt.ids.length : 0).filter((length: number) => length > 0)
+    : [];
+  // The levels the template takes for how hard a turn reasons, which Forge rendered each of at seal.
+  const efforts = serving?.thinking?.efforts;
+  if (efforts !== undefined && !(Array.isArray(efforts) && efforts.every((effort: unknown) => typeof effort === 'string' && effort))) throw new Error('Invalid UMA reasoning efforts');
+  const defaultEffort = serving?.thinking?.default_effort;
+  if (defaultEffort !== undefined && !(typeof defaultEffort === 'string' && Array.isArray(efforts) && efforts.includes(defaultEffort))) throw new Error('Invalid UMA default reasoning effort');
   return { modelRevision: text(manifest?.identity?.model_revision_id, 'model revision'), family: text(manifest?.identity?.model_family_id, 'family'),
     ...(typeof manifest?.identity?.source_checkpoint?.name === 'string' ? { sourceCheckpoint: manifest.identity.source_checkpoint.name } : {}),
     artifactIdentity: text(manifest?.identity?.artifact_build_id, 'artifact identity'), backend: text(target?.backend, 'backend target'), maximumContext: maximumContext as number, weightBytes: weights.len,
     tools: serving?.tools != null, thinking: serving?.thinking != null, thinkingSwitchable: serving?.thinking?.switchable === true,
-    continues: serving?.continues === true, ...(samplingDefaults ? { samplingDefaults } : {}), tuningDomains };
+    ...(efforts?.length ? { reasoningEfforts: efforts as string[] } : {}), ...(defaultEffort ? { defaultReasoningEffort: defaultEffort as string } : {}),
+    continues: serving?.continues === true, ...(bakedPrompts.length ? { bakedPrompts } : {}),
+    ...(samplingDefaults ? { samplingDefaults } : {}), tuningDomains };
 }
 
+/**
+ * The template level a Pi thinking level names, or nothing for the template's default. Pi's `high` is the default unless the
+ * template declares a level named `high`; any other Pi level names the template's level of that name, except the default
+ * itself when Pi's `high` already selects it, so no two Pi levels render alike.
+ */
+export function namedEffort(capabilities: WarpCapabilities, level: string | undefined): string | undefined {
+  const efforts = capabilities.reasoningEfforts ?? [];
+  if (level === undefined || !efforts.includes(level)) return undefined;
+  if (level !== 'high' && !efforts.includes('high') && level === capabilities.defaultReasoningEffort) return undefined;
+  return level;
+}
+
+/** Whether Pi's `high` is the template's default level rather than a level the template names `high`. */
+export function highIsDefault(capabilities: WarpCapabilities): boolean {
+  return !capabilities.reasoningEfforts?.includes('high');
+}

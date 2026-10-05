@@ -13,6 +13,7 @@ scripts/native.mjs      opt-in CUDA acceptance suites
 scripts/bench.mjs       Sipp throughput benchmark and Forge comparison
 scripts/watchdog.mjs    RAM/VRAM/time guard for native runs
 scripts/vendor-sipp.mjs replace vendor/sipp from ../Sipp-Internal
+scripts/pi-opening.mjs  write Pi's opening (tools + shared system prompt) for a Forge baked prompt
 scripts/release-*.mjs   stage and smoke-test the npm release packages (see README, Releasing)
 scripts/lib/            shared script helpers (env, Pi RPC client, Sipp install)
 ```
@@ -93,6 +94,31 @@ Set `WARP_TRACE_ID=<letters, digits, _ or ->` to append every Pi request, Warp r
 and result to `.pi-warp/traces/<id>.jsonl`. Traces contain conversation and source-file content.
 Tracing is best-effort: an invalid ID or a write failure disables it without affecting the request,
 and `/warp info` reports why.
+
+## Pi's opening as a baked prompt
+
+Every Pi session opens with the same tokens: the template's tool block with Pi's coding tools, then
+the preamble, tools and rules sections of Pi's system prompt (about 1,250 tokens for Qwen3.8; the
+`<docs>` section after them names install paths, and everything after it is per project). A Forge
+package can carry the state those tokens leave, so the first turn starts after them:
+
+```sh
+node scripts/pi-opening.mjs ../Sipp-WarpEngine/workspace/<package>/serving/pi-opening.json [request.json]
+```
+
+The package declares `[serving.prefix] opening = "serving/pi-opening.json"`, and `forge bake`
+captures the state it leaves: the baked prompt. Qwen3.8's package seals its template with the
+reasoning-effort line written last in the system turn, so thinking off, `low`, `medium` and `high`
+(the template's `xhigh`) all start with the same 1,213-token baked prompt and share it. Nothing in
+lemon-pi changes: it still sends Pi's whole prompt, and Warp begins a request that starts with the
+baked prompt's ids after them (the turn's cache hit) and runs any other request — another Pi
+version, compaction without tools — from the start. `/warp config details` shows the baked prompt's
+length and the template's reasoning levels. The optional `request.json` is a complete first turn for
+checking the hit on the device (`WARP_TEST_REQUEST` in Warp's `lkl-metal/tests/prefix_state.rs`).
+Qwen3.8 DFlash2 on an M4: first token 6.2–6.8 s instead of about 25 s, same output. The vendored
+runtime must include Warp's baked prompts (`serving.baked_prompts`) and reasoning levels
+(`warpFeatures()` includes `reasoning-effort`); an older one runs every request cold, and lemon-pi
+refuses a `low` or `medium` level it cannot apply.
 
 ## Vendoring Sipp
 
