@@ -1,4 +1,6 @@
 import { stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import path from 'node:path';
 import type { UmaMetadata } from '../runtime/uma.js';
 import type { GpuInfo } from '../runtime/sipp.js';
 import { deviceMarginBytes } from '../runtime/sipp.js';
@@ -37,21 +39,27 @@ export function fitVerdict(metadata: UmaMetadata, gpu: GpuInfo | undefined): Fit
   const supported = metadata.backend === 'metal' ? process.platform === 'darwin' && process.arch === 'arm64'
     : metadata.backend === 'cuda' && ((process.platform === 'win32' || process.platform === 'linux') && process.arch === 'x64');
   if (!supported) return { level: 'refuse', message: `The artifact targets ${metadata.backend}; this host needs a matching vendored Warp runtime.` };
-  if (!gpu) return { level: 'warn', message: `Weights ${gib(metadata.weightBytes)}; the GPU was not checked.` };
+  const weights = gib(metadata.weightBytes);
+  if (!gpu) return { level: 'warn', message: `Weights ${weights}; the GPU was not checked.` };
   // Warp keeps a reserve free beside a session: what the free memory is above the budget a load gets now.
   const reserve = Math.max(deviceMarginBytes, gpu.freeBytes - gpu.budgetBytes);
-  if (metadata.weightBytes >= gpu.totalBytes - reserve) return { level: 'refuse', message: `Weights ${gib(metadata.weightBytes)} do not fit ${gpu.description} (${gib(gpu.totalBytes)}, of which Warp keeps ${gib(reserve)} free).` };
-  if (metadata.weightBytes >= gpu.budgetBytes) return { level: 'warn', message: `Weights ${gib(metadata.weightBytes)}; Warp can use only ${gib(gpu.budgetBytes)} of ${gpu.description} now. Unload other models or close GPU applications before fitting.` };
-  return { level: 'ok', message: `Weights ${gib(metadata.weightBytes)} of ${gib(gpu.totalBytes)} on ${gpu.description}; the rest is fitted to a context window (the UMA allows up to ${metadata.maximumContext} tokens).` };
+  if (metadata.weightBytes >= gpu.totalBytes - reserve) return { level: 'refuse', message: `Weights ${weights} do not fit ${gpu.description} (${gib(gpu.totalBytes)}, of which Warp keeps ${gib(reserve)} free).` };
+  if (metadata.weightBytes >= gpu.budgetBytes) return { level: 'warn', message: `Weights ${weights}; Warp can use only ${gib(gpu.budgetBytes)} of ${gpu.description} now. Unload other models or close GPU applications before fitting.` };
+  return { level: 'ok', message: `Weights ${weights} of ${gib(gpu.totalBytes)} on ${gpu.description}; the rest goes to the context window.` };
 }
 
+/** The download prompt: the file, what the model supports, where it is saved, and whether it fits. */
 export function describeCandidate(candidate: PullCandidate, metadata: UmaMetadata, verdict: FitVerdict): string {
-  return [`${candidate.repo}/${candidate.file.path} @ ${candidate.revision.slice(0, 12)}`,
-    `  ${metadata.family}; revision ${metadata.modelRevision}; build ${metadata.artifactIdentity.slice(0, 16)}`,
-    `  tools: ${metadata.tools}; thinking: ${metadata.thinking}${metadata.thinkingSwitchable ? ' (switchable)' : ''}; max context ${metadata.maximumContext}`,
-    ...(Object.keys(metadata.tuningDomains).length ? [`  tunables: ${Object.keys(metadata.tuningDomains).sort().join(', ')}`] : []),
-    `  file ${gib(candidate.file.size)} -> ${candidate.target}`,
-    `  ${verdict.level === 'ok' ? 'Fits' : verdict.level === 'warn' ? 'Check' : 'Refused'}: ${verdict.message}`].join('\n');
+  const home = homedir();
+  const folder = path.dirname(candidate.target);
+  const features = [...(metadata.tools ? ['tools'] : []), ...(metadata.thinking ? [`thinking${metadata.thinkingSwitchable ? ' (switchable)' : ''}`] : []),
+    `${metadata.maximumContext.toLocaleString('en-US')}-token context`];
+  const tunables = Object.keys(metadata.tuningDomains).sort();
+  const rows: [string, string][] = [['Model', metadata.family], ['Supports', features.join(', ')], ...(tunables.length ? [['Tunables', tunables.join(', ')] as [string, string]] : []),
+    ['Saves to', `${folder.startsWith(home + path.sep) ? `~${folder.slice(home.length)}` : folder}${path.sep}`]];
+  return [`${path.basename(candidate.file.path)} · ${gib(candidate.file.size)}`, `from ${candidate.repo} @ ${candidate.revision.slice(0, 12)}`, '',
+    ...rows.map(([label, value]) => `  ${label.padEnd(9)} ${value}`), '',
+    `${verdict.level === 'ok' ? 'Fits' : verdict.level === 'warn' ? 'Check' : 'Refused'}: ${verdict.message}`].join('\n');
 }
 
 /** Reads the candidate's sealed metadata with range requests: a few megabytes, never the weights. */
