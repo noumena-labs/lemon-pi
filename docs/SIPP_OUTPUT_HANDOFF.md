@@ -7,7 +7,7 @@ A Warp response in pi-warp no longer has a limit of its own. Before each turn
 with `contextWindow - inputTokens` as `maxTokens`. Pi is told `maxTokens = contextWindow`, so every
 `length` stop is a full window, which Pi drops, compacts and retries once (see
 [Context management](CONTEXT_RECOVERY.md#responses)). Two Sipp behaviours sit under that design.
-Sources below are Sipp-Internal at `d8fa4ef`, the `sourceRevision` in `vendor/sipp/manifest.json`.
+Sources below are Sipp-Internal at `4431068`, the `sourceRevision` in `vendor/sipp/manifest.json`.
 
 ## Requested
 
