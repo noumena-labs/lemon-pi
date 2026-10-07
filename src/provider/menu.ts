@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { ExtensionCommandContext } from '@earendil-works/pi-coding-agent';
 import { defaultOrg, searchModels, type HubRepo } from '../hub/hf-api.js';
+import { buildName, unsupportedHost } from '../hub/target.js';
 import { insideModelsDir, listLocalModels, type LocalModel } from '../hub/models-dir.js';
 import { modelsDir } from '../runtime/paths.js';
 import { columnWidth, modelStatus, preloadModes, presets, settingNames, tuningValues, warpUsage, type WarpCatalogService } from './commands.js';
@@ -241,28 +242,24 @@ export function createWarpMenus(host: WarpMenuHost) {
     }
   }
 
-  /** (2) Find models on Hugging Face and download one; setting it up happens in the models picker. */
+  /** (2) Download one of this host's builds from Hugging Face; setting it up happens in the models picker. */
   async function hub(ctx: ExtensionCommandContext, query?: string): Promise<void> {
     const running = host.downloading();
     const repos = query === undefined ? await defaultRepos() : await searchModels({ search: query, signal: AbortSignal.timeout(15_000) });
-    type Choice = { kind: 'cancel' | 'search' | 'enter' } | { kind: 'repo'; id: string };
+    // One row per build, named by model; two builds that share a name are told apart by their paths.
+    const builds = repos.flatMap(repo => repo.files.map(file => ({ spec: `${repo.id}/${file}`, name: buildName(file) })));
+    const label = (build: typeof builds[number]) => builds.some(other => other !== build && other.name === build.name) ? build.spec : build.name;
+    type Choice = { kind: 'cancel' } | { kind: 'build'; spec: string };
     const rows: Array<[string, Choice]> = [
       ...(running ? [[`Cancel downloading ${running.label}${running.percent === undefined ? '' : ` (${running.percent}%)`}`, { kind: 'cancel' }] as [string, Choice]] : []),
-      ['Search…', { kind: 'search' }],
-      ...repos.map((repo): [string, Choice] => [repo.id, { kind: 'repo', id: repo.id }]),
-      ['Enter a repository (org/repo)…', { kind: 'enter' }],
+      ...builds.map((build): [string, Choice] => [label(build), { kind: 'build', spec: build.spec }]),
     ];
-    const heading = query === undefined ? `Hugging Face · ${defaultOrg}${repos.length ? '' : ' (no .uma repositories yet)'}` : `Hugging Face · "${query}" in ${defaultOrg}${repos.length ? '' : ' (no matches)'}`;
+    const empty = unsupportedHost() ?? (query === undefined ? 'no models yet' : 'no matches');
+    const heading = `Hugging Face · ${query === undefined ? defaultOrg : `"${query}" in ${defaultOrg}`}${repos.length ? '' : ` (${empty})`}`;
     const choice = await pick(ctx, heading, rows);
     if (!choice) return;
     if (choice.kind === 'cancel') { host.cancelDownload(); return; }
-    if (choice.kind === 'search') {
-      const next = await ask(ctx, `Search ${defaultOrg} on Hugging Face`, 'model name');
-      if (next) await hub(ctx, next);
-      return;
-    }
-    const spec = choice.kind === 'repo' ? choice.id : await ask(ctx, 'Hugging Face repository', 'org/repo or org/repo/file.uma');
-    if (spec) host.download(ctx, spec);
+    host.download(ctx, choice.spec);
   }
 
   const flows: Record<string, (ctx: ExtensionCommandContext) => Promise<void>> = {

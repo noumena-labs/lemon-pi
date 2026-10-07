@@ -6,6 +6,7 @@ import { listUmaFiles, parseRepoSpec, resolveRevision, resolveUrl, searchModels,
 import { readRemoteUmaMetadata } from './remote-uma.js';
 import { downloadFile, type DownloadProgress } from './download.js';
 import { modelPath, readSidecar } from './models-dir.js';
+import { hostTarget, matchesTarget, unsupportedHost } from './target.js';
 
 const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
 
@@ -15,9 +16,16 @@ export interface FitVerdict { level: 'ok' | 'warn' | 'refuse'; message: string }
 /** Resolves `org/repo[/file.uma]` at a revision to its pinned commit and the `.uma` files there. */
 export async function resolvePull(spec: string, options: { revision?: string; modelsDir: string; signal?: AbortSignal }) {
   const { repo, file } = parseRepoSpec(spec);
+  // Each build runs on one target, so only this host's are offered or accepted.
+  const target = hostTarget();
+  const unsupported = unsupportedHost(target);
+  if (unsupported) throw new Error(`${unsupported}.`);
   const revision = await resolveRevision(repo, options.revision, options.signal);
-  const files = await listUmaFiles(repo, revision, options.signal);
-  if (!files.length) throw new Error(`${repo} has no .uma files at ${options.revision ?? 'main'}`);
+  const all = await listUmaFiles(repo, revision, options.signal);
+  if (!all.length) throw new Error(`${repo} has no .uma files at ${options.revision ?? 'main'}`);
+  const files = all.filter(entry => matchesTarget(entry.path, target));
+  if (file !== undefined && !matchesTarget(file, target)) throw new Error(`${file} is built for a different machine${files.length ? `; download ${repo}/${files[0]!.path}${files.length > 1 ? ' or another of its builds' : ''} instead` : ''}.`);
+  if (!files.length) throw new Error(`${repo} has no build for this machine.`);
   const chosen = file === undefined ? files.length === 1 ? files[0] : undefined : files.find(entry => entry.path === file);
   if (file !== undefined && !chosen) throw new Error(`${repo} has no ${file}; it has ${files.map(entry => entry.path).join(', ')}`);
   const candidate = (entry: UmaFile): PullCandidate => ({ repo, revision, file: entry, url: resolveUrl(repo, revision, entry.path), target: modelPath(options.modelsDir, repo, entry.path) });
@@ -68,10 +76,11 @@ export function formatProgress(progress: DownloadProgress, label: string): strin
   return `${label}: ${progress.phase === 'verifying' ? 'verifying partial ' : ''}${(progress.received / 2 ** 30).toFixed(2)}/${(progress.total / 2 ** 30).toFixed(2)} GiB ${percent}% · ${(progress.bytesPerSecond / 2 ** 20).toFixed(0)} MiB/s${eta}`;
 }
 
-/** The `/warp hub` listing: public repositories in the default organization that hold `.uma` files. */
+/** The `/warp hub` listing: public repositories in the default organization that hold a `.uma` build for this host. */
 export async function hubText(options: { query?: string; signal?: AbortSignal }): Promise<string> {
   const repos = await searchModels({ ...(options.query ? { search: options.query } : {}), ...(options.signal ? { signal: options.signal } : {}) });
-  if (!repos.length) return `No public .uma repositories in ${defaultOrg}${options.query ? ` matching "${options.query}"` : ''}.`;
-  return [`.uma repositories in ${defaultOrg}${options.query ? ` matching "${options.query}"` : ''}:`, ...repos.map(repo => `  ${repo.id}: ${repo.files.join(', ')}`),
+  const scope = `${defaultOrg}${options.query ? ` matching "${options.query}"` : ''}`;
+  if (!repos.length) return `${unsupportedHost() ?? `No public .uma repositories in ${scope}`}.`;
+  return [`.uma repositories in ${scope}:`, ...repos.map(repo => `  ${repo.id}: ${repo.files.join(', ')}`),
     'Download one with /warp hub <org/repo>[/<file.uma>]; then set it up and use it with /warp models.'].join('\n');
 }
