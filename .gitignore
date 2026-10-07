@@ -11,3 +11,4 @@ warp.local.json
 vendor/.sipp-staging-*/
 .DS_Store
 .build/
+chicken-cross.html

@@ -38,7 +38,7 @@ it('waits for non-cooperative cancellation before model switching and maintenanc
     async dispose() { log.push('dispose ' + config.model.id); },
   }));
   const controller = new AbortController();
-  const request = { model: 'one', messages: [], tools: [], maxTokens: 1 };
+  const request = { model: 'one', messages: [], tools: [] };
   const first = runtime.generate(request, { signal: controller.signal, onEvent() {} });
   await started; controller.abort();
   const second = runtime.generate({ ...request, model: 'two' }, { signal: new AbortController().signal, onEvent() {} });
@@ -64,11 +64,11 @@ function tracked(log: string[]) {
     log.push('load ' + config.model.id);
     const fake = new FakeRuntime([{ type: 'text', delta: config.model.id }]);
     fake.dispose = async () => { log.push('dispose ' + config.model.id); };
-    fake.rebind = model => { log.push(`rebind ${model.id} ${model.maxTokens}`); };
+    fake.rebind = model => { log.push(['rebind', model.id, model.name].filter(Boolean).join(' ')); };
     return fake;
   };
 }
-const request = (model: string) => ({ model, messages: [], tools: [], maxTokens: 1 });
+const request = (model: string) => ({ model, messages: [], tools: [] });
 const run = (runtime: WarpRuntimeCoordinator, model: string, signal = new AbortController().signal) => runtime.generate(request(model), { signal, onEvent() {} });
 
 it('keeps the resident model across catalog edits that do not change what is loaded', async () => {
@@ -77,11 +77,11 @@ it('keeps the resident model across catalog edits that do not change what is loa
   const runtime = new WarpRuntimeCoordinator([one], tracked(log));
   await run(runtime, 'one');
   expect(runtime.isResident('one')).toBe(true);
-  // A new output limit and an unchanged reload rebuild the configuration objects but keep the load key.
-  await runtime.update([{ ...one, model: { ...one.model, maxTokens: 128 } }]);
-  await runtime.update([structuredClone({ ...one, model: { ...one.model, maxTokens: 128 } })]);
+  // A new display name and an unchanged reload rebuild the configuration objects but keep the load key.
+  await runtime.update([{ ...one, model: { ...one.model, name: 'renamed' } }]);
+  await runtime.update([structuredClone({ ...one, model: { ...one.model, name: 'renamed' } })]);
   await run(runtime, 'one');
-  expect(log).toEqual(['load one', 'rebind one 128', 'rebind one 128']);
+  expect(log).toEqual(['load one', 'rebind one renamed', 'rebind one renamed']);
   // A different window is a different session: unload before the next load.
   await runtime.update([{ ...one, model: { ...one.model, contextWindow: 2048 } }]);
   expect(runtime.isResident('one')).toBe(false);
@@ -128,7 +128,7 @@ it('preloads once, lets a waiting request cancel promptly, and yields to another
 
 it('serves entries that share a load key from one model, and retries a failed release', async () => {
   const log: string[] = [];
-  const one = configuration('one'), alias = { ...one, model: { ...one.model, id: 'alias', maxTokens: 128 } };
+  const one = configuration('one'), alias = { ...one, model: { ...one.model, id: 'alias' } };
   let failures = 1;
   const runtime = new WarpRuntimeCoordinator([one, alias, configuration('two')], config => {
     const fake = tracked(log)(config);
@@ -139,7 +139,7 @@ it('serves entries that share a load key from one model, and retries a failed re
   // Another entry for the same artifact, window and settings is the loaded model under its own ID.
   expect(runtime.isResident('alias')).toBe(true);
   await run(runtime, 'alias');
-  expect(log).toEqual(['load one', 'rebind alias 128']);
+  expect(log).toEqual(['load one', 'rebind alias']);
   // A failed release keeps the model from serving or being replaced; the next unload retries it.
   await expect(run(runtime, 'two')).rejects.toThrow('release failed');
   expect(runtime.isResident('one')).toBe(false);

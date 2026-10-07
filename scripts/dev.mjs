@@ -84,7 +84,7 @@ export async function registerPackage(location, packageRoot = root) {
   await configureDevObservability(location);
 }
 
-/** Shared dev defaults only; downloaded packages and personal state remain local. */
+/** Shared dev defaults only; downloaded packages and personal state remain local. Retired defaults are dropped. */
 export async function configureDevObservability(location) {
   const defaults = await readJson(new URL('./dev-observability.json', import.meta.url));
   const settingsPath = path.join(location.agent, 'settings.json');
@@ -92,7 +92,7 @@ export async function configureDevObservability(location) {
   const packages = settings.packages ?? [];
   if (!Array.isArray(packages)) throw new Error(`${settingsPath}: packages must be an array`);
   const identity = source => source.replace(/@[^@/]+$/, '');
-  const managed = new Set(defaults.packages.map(identity));
+  const managed = new Set([...defaults.packages, ...(defaults.retired ?? [])].map(identity));
   const otherPackages = packages.filter(entry => !managed.has(identity(typeof entry === 'string' ? entry : entry.source)));
   const next = { ...settings, packages: [...otherPackages, ...defaults.packages], hideThinkingBlock: settings.hideThinkingBlock ?? defaults.hideThinkingBlock };
   if (JSON.stringify(settings) !== JSON.stringify(next)) await writeJson(settingsPath, next);
@@ -111,7 +111,7 @@ export async function configureModels(location, options, fit) {
   const changes = { ...(options.context === undefined ? {} : { context: options.context }), ...(options.vram === undefined ? {} : { vram: options.vram }) };
   const report = entry => {
     const configuration = service.catalog.configurations.find(config => config.model.id === entry.id);
-    if (configuration) console.log(`${configuration.model.id}: ${configuration.model.contextWindow} context tokens; ${configuration.model.maxTokens} output tokens`);
+    if (configuration) console.log(`${configuration.model.id}: ${configuration.model.contextWindow} context tokens`);
   };
   let failures = 0;
   if (options.artifact) report(await service.add(options.artifact, process.cwd(), changes));
@@ -133,7 +133,7 @@ export async function configureModels(location, options, fit) {
     if (!next.defaultModel && !next.defaultProvider) Object.assign(next, { defaultProvider: 'warp', defaultModel: saved.configurations[0].model.id });
     if (next.compaction === undefined) {
       const smallest = saved.configurations.reduce((left, right) => left.model.contextWindow <= right.model.contextWindow ? left : right);
-      next.compaction = { enabled: true, ...api.compactionSettings(smallest.model.contextWindow, smallest.model.maxTokens) };
+      next.compaction = { enabled: true, ...api.compactionSettings(smallest.model.contextWindow) };
     }
     if (JSON.stringify(next) !== JSON.stringify(settings)) await writeJson(settingsPath, next);
   }

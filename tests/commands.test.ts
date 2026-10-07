@@ -107,10 +107,10 @@ it('configures the selected model without naming it, and another one with --mode
   expect(vram).toContain('Default: 0.75. Allowed: a fraction above 0 and at most 1.');
   expect(vram).toContain('Saving it refits the context window');
   expect(vram).toContain('Change: /warp config vram <value> · reset: /warp config vram reset');
-  expect(await executeWarpCommand(['config', '--model', 'qwen', 'max-tokens'], service, { cwd: dir })).toContain('Change: /warp config --model qwen38-fixture max-tokens <value>');
-  expect(await executeWarpCommand(['config', 'max-tokens', '1024'], service, env)).toBe('Saved qwen38-fixture: max-tokens 1,024; context 2,048 tokens (stated).');
+  expect(await executeWarpCommand(['config', '--model', 'qwen', 'gpu'], service, { cwd: dir })).toContain('Change: /warp config --model qwen38-fixture gpu <value>');
+  expect(await executeWarpCommand(['config', 'gpu', '1'], service, env)).toBe('Saved qwen38-fixture: gpu 1; context 2,048 tokens (stated).');
   expect(await executeWarpCommand(['config', 'vram', '0.5'], service, env)).toBe('Saved qwen38-fixture: vram 0.5; context 4,096 tokens (fitted from vram 0.5).');
-  expect(await executeWarpCommand(['config', 'max-tokens', 'reset'], service, env)).toBe('Reset qwen38-fixture: max-tokens 1,024 (auto); context 4,096 tokens (fitted from vram 0.5).');
+  expect(await executeWarpCommand(['config', 'gpu', 'reset'], service, env)).toBe('Reset qwen38-fixture: gpu 0; context 4,096 tokens (fitted from vram 0.5).');
   await expect(executeWarpCommand(['config', 'kv_format', '2'], service, env)).rejects.toThrow('kv_format must');
   await expect(executeWarpCommand(['config', 'mtp_rows', '5'], service, env)).rejects.toThrow('mtp_rows must');
   await expect(executeWarpCommand(['config', 'bogus', '1'], service, env)).rejects.toThrow('Unknown setting bogus');
@@ -241,7 +241,7 @@ it('completes model names, settings for the selected model, allowed values and H
   expect(models[1]!.value).toBe('models "two words.uma"');
   expect((await complete('models add ', { localModels: async () => ['D:/models/two words.uma'] }))!.map(item => item.value)).toEqual(['models add "D:/models/two words.uma"']);
   const settings = (await complete('config '))!;
-  expect(settings.slice(0, 7).map(item => item.label)).toEqual(['context', 'vram', 'max-tokens', 'kv-cache-bytes', 'host-memory', 'gpu', 'path']);
+  expect(settings.slice(0, 6).map(item => item.label)).toEqual(['context', 'vram', 'kv-cache-bytes', 'host-memory', 'gpu', 'path']);
   expect(settings[0]).toMatchObject({ value: 'config context ', description: '2,048 tokens (stated) — conversation window; prompt and response must fit' });
   expect(settings.map(item => item.label)).toEqual(expect.arrayContaining(['kv_format', 'details', 'default', 'load', 'unload', '--model']));
   expect(await labels('config vram ')).toEqual(['0.5', '0.75', '0.9', 'reset']);
@@ -251,7 +251,7 @@ it('completes model names, settings for the selected model, allowed values and H
   expect(await labels('config preset ')).toEqual(['speed', 'context', 'default']);
   expect((await complete('config kv-cache-bytes a'))!.map(item => item.value)).toEqual(['config kv-cache-bytes auto']);
   expect(await labels('config --model ')).toEqual(['qwen38-fixture']);
-  expect(await labels('config --model qwen38-fixture max-tokens ')).toEqual(['auto', 'reset']);
+  expect(await labels('config --model qwen38-fixture gpu ')).toEqual(['0', '1', 'reset']);
   expect(await labels('hub ', { repos: async () => [{ id: 'noumenalabs/tiny-uma', files: ['tiny-cuda.uma'] }] })).toEqual(['cancel', 'noumenalabs/tiny-uma']);
   expect(await labels('hub noumenalabs/tiny-uma --')).toEqual(['--revision']);
   expect(await labels('prefs preload ')).toEqual(['tui', 'always', 'off', 'reset']);

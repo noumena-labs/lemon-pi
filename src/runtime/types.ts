@@ -10,7 +10,6 @@ export interface WarpModel {
   /** Semantic UMA identity, independent of the public Pi model ID. */
   revision?: string;
   contextWindow: number;
-  maxTokens: number;
   capabilities: WarpCapabilities;
 }
 
@@ -35,7 +34,8 @@ export interface WarpRequest {
   systemPrompt?: string;
   messages: WarpMessage[];
   tools: WarpTool[];
-  maxTokens: number;
+  /** A response's own limit, as Pi sets for summaries; without one it may use the rest of the window. */
+  maxTokens?: number;
   temperature?: number;
   thinking?: string;
   toolChoice?: 'auto' | 'none' | 'required' | { name: string };
@@ -85,7 +85,7 @@ export interface WarpRuntime {
   }): Promise<WarpResult>;
   /** Load ahead of the first request; the endpoint then serves generation without a load. */
   warm?(signal: AbortSignal): Promise<void>;
-  /** Adopt a new Pi-facing identity or output limit for the same loaded artifact and window. */
+  /** Adopt a new Pi-facing identity for the same loaded artifact and window. */
   rebind?(model: WarpModel): void;
   dispose(): Promise<void>;
 }

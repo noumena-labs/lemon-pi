@@ -1,18 +1,18 @@
 import { readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { compactionSettings, defaultMaxTokens } from './models.js';
+import { compactionSettings } from './models.js';
 
 /** Pi reads per-model compaction limits from `compaction.modelOverrides`, keyed `provider/modelId`. */
 const prefix = 'warp/';
 
 /**
- * Keeps Pi's compaction limits for each Warp model in step with its context window and response limit, in the
- * agent directory's settings.json. Pi's defaults keep 20,000 recent tokens, so in a smaller window it finds
+ * Keeps Pi's compaction limits for each Warp model in step with its context window, in the agent directory's
+ * settings.json. Pi's defaults keep 20,000 recent tokens, so in a smaller window it finds
  * nothing to compact and a request that outgrows the window fails instead. Entries for models Warp no longer
  * lists are removed; other providers' entries and settings are left alone. Pi reads the file at startup and on
  * /reload. Returns the models whose limits changed.
  */
-export async function syncCompactionSettings(agentDir: string, models: ReadonlyArray<{ id?: string; contextWindow?: number; maxTokens?: number }>): Promise<string[]> {
+export async function syncCompactionSettings(agentDir: string, models: ReadonlyArray<{ id?: string; contextWindow?: number }>): Promise<string[]> {
   const filename = path.join(agentDir, 'settings.json');
   let settings: Record<string, unknown> = {};
   try { settings = JSON.parse((await readFile(filename, 'utf8')).replace(/^﻿/, '')) as Record<string, unknown>; }
@@ -22,7 +22,7 @@ export async function syncCompactionSettings(agentDir: string, models: ReadonlyA
   const current = { ...(compaction.modelOverrides as Record<string, unknown> | undefined) };
   const next: Record<string, unknown> = Object.fromEntries(Object.entries(current).filter(([key]) => !key.startsWith(prefix)));
   for (const model of models) {
-    if (model.id && model.contextWindow) next[prefix + model.id] = compactionSettings(model.contextWindow, model.maxTokens ?? defaultMaxTokens(model.contextWindow));
+    if (model.id && model.contextWindow) next[prefix + model.id] = compactionSettings(model.contextWindow);
   }
 
   const changed = [...new Set([...Object.keys(current), ...Object.keys(next)])]

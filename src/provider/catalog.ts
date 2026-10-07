@@ -10,7 +10,6 @@ export interface CatalogEntry extends Record<string, unknown> {
   id?: string;
   artifactPath: string;
   contextWindow?: number;
-  maxTokens?: number;
   vramFraction?: number;
   /** Prefix-state pool: bytes, or `auto` for Sipp's own sizing; absent means 0 (off). */
   kvCacheBytes?: number | 'auto';

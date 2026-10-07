@@ -5,7 +5,7 @@ import { SippWarpRuntime } from './sipp-warp.js';
 /**
  * One lease covers generation, preloading, unloading and fitting, including delayed cancellation cleanup.
  * The resident model is identified by its load key, so catalog edits that do not change what is loaded
- * (an ID, an output limit, an unchanged reload) keep it instead of paying another load.
+ * (an ID, an unchanged reload) keep it instead of paying another load.
  */
 export class WarpRuntimeCoordinator implements WarpRuntime {
   get identity() { return { engine: 'Warp', backend: this.resident?.runtime.identity.backend ?? this.configurations.values().next().value?.backend ?? 'cuda' }; }

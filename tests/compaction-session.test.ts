@@ -35,7 +35,7 @@ it('stock Pi stops a growing read loop on summary failure and resumes after manu
   const filename = path.join(directory, 'agent/extensions/warp.json');
   await mkdir(path.dirname(filename), { recursive: true });
   await writeUmaFixture(path.join(directory, 'model.uma'), { tools: true, thinking: true });
-  await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'compaction-fixture', artifactPath: '../../model.uma', contextWindow: 19456, maxTokens: 4864 }] }));
+  await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'compaction-fixture', artifactPath: '../../model.uma', contextWindow: 19456 }] }));
   const catalog = await readCatalog(filename);
   const model = catalog.configurations[0]!.model;
   const settings = SettingsManager.inMemory({ compaction: { enabled: true, reserveTokens: 8960, keepRecentTokens: 2000 }, retry: { enabled: false } });
@@ -103,6 +103,62 @@ it('stock Pi stops a growing read loop on summary failure and resumes after manu
   }
 });
 
+it('stock Pi drops a response that filled the window, compacts and retries it', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'warp-compaction-'));
+  const runtime = new FakeRuntime();
+  let normalCalls = 0, summaryCalls = 0;
+  const generate = runtime.generate.bind(runtime);
+  runtime.generate = async (request, options) => {
+    if (runtime.requests.length >= 10) throw new Error('Fixture exceeded its request limit');
+    if (request.systemPrompt?.includes('characters of summary prose')) {
+      summaryCalls++;
+      runtime.steps = [{ type: 'text', delta: 'Checkpoint: fixture.txt was read twice; write the report next.' }];
+      runtime.result = { stopReason: 'stop', usage: { inputTokens: 2000, outputTokens: 20 } };
+    } else if (++normalCalls <= 2) {
+      runtime.steps = [{ type: 'tool-call', id: `read-${normalCalls}`, name: 'read', arguments: { path: 'fixture.txt' } }];
+      runtime.result = { stopReason: 'toolUse', usage: { inputTokens: 2000 * normalCalls, outputTokens: 100 } };
+    } else if (normalCalls === 3) {
+      // Reasoning that ran until the window was full: far past the compaction reserve, so no limit stopped it.
+      runtime.steps = [{ type: 'thinking', delta: 'Drafting the whole report in reasoning. '.repeat(400) }];
+      runtime.result = { stopReason: 'length', usage: { inputTokens: 6000, outputTokens: 13456 } };
+    } else {
+      runtime.steps = [{ type: 'text', delta: 'Report written.' }];
+      runtime.result = { stopReason: 'stop', usage: { inputTokens: 3000, outputTokens: 4 } };
+    }
+    return generate(request, options);
+  };
+  const filename = path.join(directory, 'agent/extensions/warp.json');
+  await mkdir(path.dirname(filename), { recursive: true });
+  await writeUmaFixture(path.join(directory, 'model.uma'), { tools: true, thinking: true });
+  await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'window-fixture', artifactPath: '../../model.uma', contextWindow: 19456 }] }));
+  const catalog = await readCatalog(filename);
+  const model = catalog.configurations[0]!.model;
+  const settings = SettingsManager.inMemory({ compaction: { enabled: true, reserveTokens: 8960, keepRecentTokens: 1000 }, retry: { enabled: false } });
+  const loader = new DefaultResourceLoader({ cwd: directory, agentDir: directory, settingsManager: settings,
+    noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    extensionFactories: [pi => { registerWarpCatalog(pi, filename, catalog, undefined, { runtimeFactory: () => runtime }); }] });
+  let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | undefined;
+  try {
+    await writeFile(path.join(directory, 'fixture.txt'), 'Source evidence.\n'.repeat(250));
+    await loader.reload();
+    ({ session } = await createAgentSession({ cwd: directory, agentDir: directory, resourceLoader: loader,
+      sessionManager: SessionManager.inMemory(directory), settingsManager: settings, model: toPiModel(model), thinkingLevel: 'high', tools: ['read'] }));
+    await session.bindExtensions({});
+    await session.prompt('Read fixture.txt twice, then write a report.');
+    expect(normalCalls).toBe(4);
+    expect(summaryCalls).toBe(1);
+    expect(runtime.requests.filter(request => !request.systemPrompt?.includes('characters of summary prose')).map(request => request.maxTokens)).toEqual([undefined, undefined, undefined, undefined]);
+    expect(JSON.stringify(runtime.requests.at(-1)!.messages)).not.toContain('Drafting the whole report');
+    expect(session.messages.some(message => message.role === 'custom')).toBe(false);
+    expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Report written.' }] });
+  } finally {
+    session?.dispose();
+    await runtime.dispose();
+    if (path.dirname(directory) !== path.resolve(tmpdir()) || !path.basename(directory).startsWith('warp-compaction-')) throw new Error('Unsafe temporary path');
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 it('finds history to summarise after a checkpoint in a small fitted window', async () => {
   const directory = await mkdtemp(path.join(tmpdir(), 'warp-compaction-'));
   const runtime = new FakeRuntime([{ type: 'text', delta: 'Checkpoint: the review continues from the kept tool calls.' }]);
@@ -112,7 +168,6 @@ it('finds history to summarise after a checkpoint in a small fitted window', asy
   await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'small-window', artifactPath: '../../model.uma', contextWindow: 9216 }] }));
   const catalog = await readCatalog(filename);
   const model = catalog.configurations[0]!.model;
-  expect(model.maxTokens).toBe(2304);
   // The shape of a session that overflowed a 9,216-token window: the previous checkpoint kept one long reply,
   // and the tool calls after it stayed below a quarter of the window while the prompt grew.
   const seed = () => {
@@ -144,7 +199,7 @@ it('finds history to summarise after a checkpoint in a small fitted window', asy
     const quarter = await open(SettingsManager.inMemory({ compaction: { enabled: true, reserveTokens: 5760, keepRecentTokens: 2304 }, retry: { enabled: false } }));
     sessions.push(quarter);
     await expect(quarter.compact()).rejects.toThrow('Nothing to compact');
-    const warp = await open(SettingsManager.inMemory({ compaction: { enabled: true, ...compactionSettings(model.contextWindow, model.maxTokens) }, retry: { enabled: false } }));
+    const warp = await open(SettingsManager.inMemory({ compaction: { enabled: true, ...compactionSettings(model.contextWindow) }, retry: { enabled: false } }));
     sessions.push(warp);
     await warp.compact();
     const checkpoints = warp.sessionManager.getBranch().filter(entry => entry.type === 'compaction');

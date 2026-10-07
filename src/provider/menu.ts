@@ -162,7 +162,6 @@ export function createWarpMenus(host: WarpMenuHost) {
     const presets: Record<string, Array<[string, string | symbol]>> = {
       context: [['Enter a window in tokens…', custom], [`Fit to the GPU again (vram ${entry.vramFraction ?? 0.75})`, reset]],
       vram: [['0.5', '0.5'], ['0.75 (default)', '0.75'], ['0.9', '0.9'], ['Another fraction…', custom]],
-      'max-tokens': [['auto — a quarter of the context, at most 16,384', 'auto'], ['Enter a limit…', custom]],
       'kv-cache-bytes': [['0 — off, fastest decode (default)', '0'], ['auto — Sipp sizes the pool', 'auto'], ['Enter a size (e.g. 1GiB)…', custom]],
       'host-memory': [['1GiB (default)', reset], ['2GiB', '2GiB'], ['4GiB', '4GiB'], ['Enter a size…', custom]],
       gpu: [['0 (default)', reset], ['Enter a CUDA device number…', custom]],

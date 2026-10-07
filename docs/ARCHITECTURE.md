@@ -63,7 +63,7 @@ Test-only code is excluded from package contents.
 
 Configuration is `extensions/warp.json` under Pi's agent directory, the convention Pi's own
 extensions follow; Pi has no per-extension settings. The version-2 catalog holds separate
-artifact paths and context and output limits for each model; it accepts version 2 only.
+artifact paths and context windows for each model; it accepts version 2 only.
 The metadata reader validates the UMA header/schema, bounded table
 and metadata ranges, non-overlap, required fields and BLAKE3 section digests. It reads
 manifest, target, model_interface and execution_space (for tuning domains), never the weight arena. Pi's readable model ID comes
@@ -102,7 +102,8 @@ as stream errors. No fallback runtime or model download is used.
 - `new SippClient()`, `client.models.add([umaPath])`, `Endpoint.local(model, { runtime })` and
   `client.add(id, endpoint)`; `client.remove(id)` releases the endpoint.
 - `client.chat({ messages, tools, reasoning }, { endpoint, maxTokens, temperature, emitTokens: true })`: the input
-  is what the template renders, the options how the run goes. `client.prepareChat` takes the same arguments.
+  is what the template renders, the options how the run goes. `client.prepareChat` takes the same arguments;
+  each turn measures its input with it and runs with the room the window leaves as `maxTokens`.
   `run.tokens` yields `text`/`thinking` batches; `run.response` carries final text, thinking,
   `toolCalls`, `finishReason` (`stop`, `length`, `tool_use`), usage and `localStats`.
 - `run.cancel('caller_cancelled')` cancels. `getActiveBackend()` verifies CUDA after pinning
