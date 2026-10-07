@@ -223,7 +223,7 @@ async function switchSuite(artifacts) {
   const load = file => import(pathToFileURL(path.join(root, 'dist/src', file)).href);
   const [{ parseCatalog }, { WarpRuntimeCoordinator }, { createWarpProvider }, { loadSipp, gpuInfo }] = await Promise.all(
     ['provider/catalog.js', 'runtime/coordinator.js', 'provider/provider.js', 'runtime/sipp.js'].map(load));
-  const catalog = await parseCatalog({ version: 2, models: artifacts.map(artifactPath => ({ artifactPath, contextWindow: 4096, maxTokens: 64 })) }, path.join(root, 'native-model-check.json'));
+  const catalog = await parseCatalog({ version: 2, models: artifacts.map(artifactPath => ({ artifactPath, contextWindow: 4096 })) }, path.join(root, 'native-model-check.json'));
   assert(!catalog.errors.length, catalog.errors.map(error => error.message).join('\n'));
   const runtime = new WarpRuntimeCoordinator(catalog.configurations);
   const integration = createWarpProvider(runtime, () => catalog.configurations.map(config => config.model));
@@ -233,7 +233,7 @@ async function switchSuite(artifacts) {
     for (const index of [0, 1, 0]) {
       const model = models[index];
       console.log(`Generating with ${model.id} (previous endpoint must be released first)…`);
-      const response = await integration.provider.streamSimple(model, { messages: [{ role: 'user', content: 'Say hello in one sentence.', timestamp: Date.now() }], tools: [] }, { signal: AbortSignal.timeout(300000) }).result();
+      const response = await integration.provider.streamSimple(model, { messages: [{ role: 'user', content: 'Say hello in one sentence.', timestamp: Date.now() }], tools: [] }, { maxTokens: 64, signal: AbortSignal.timeout(300000) }).result();
       assert(['stop', 'length'].includes(response.stopReason), response.errorMessage ?? response.stopReason);
       console.log(JSON.stringify({ model: model.id, stopReason: response.stopReason, usage: response.usage, gpu: gpuInfo(sipp) }));
     }

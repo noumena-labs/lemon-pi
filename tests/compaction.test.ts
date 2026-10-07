@@ -6,7 +6,7 @@ import { createWarpProvider } from '../src/provider/provider.js';
 import { FakeRuntime } from './fake-runtime.js';
 import { context, model as fixtureModel } from './fixtures.js';
 
-const model = { ...fixtureModel, contextWindow: 19456, maxTokens: 4864, capabilities: { tools: true, thinking: true, thinkingSwitchable: true } };
+const model = { ...fixtureModel, contextWindow: 19456, capabilities: { tools: true, thinking: true, thinkingSwitchable: true } };
 const preparation = (): Parameters<typeof compact>[0] => ({
   firstKeptEntryId: 'kept', tokensBefore: 11032, isSplitTurn: false,
   messagesToSummarize: [{ role: 'user', content: 'Audit the source files. Preserve the pending findings.', timestamp: 1 }],
@@ -36,7 +36,7 @@ function harness(runtime = new FakeRuntime([{ type: 'text', delta: 'Complete che
 it('leaves prompt headroom when compacting after a switch to a small context', () => {
   const h = harness();
   h.event.preparation.settings = { enabled: true, reserveTokens: 16384, keepRecentTokens: 20000 };
-  expect(preparationForModel(h.event, { ...model, contextWindow: 4096, maxTokens: 1024 }).settings)
+  expect(preparationForModel(h.event, { ...model, contextWindow: 4096 }).settings)
     .toMatchObject({ reserveTokens: 2560, keepRecentTokens: 512 });
 });
 
@@ -47,11 +47,12 @@ it.each(['manual', 'threshold', 'overflow'] as const)('uses stock Pi %s compacti
     summary: 'Old checkpoint', fromHook: true, details: { readFiles: ['old.ts'], modifiedFiles: ['changed.ts'] } }];
   const result = await h.run();
   expect(result?.compaction).toMatchObject({ firstKeptEntryId: 'kept', tokensBefore: 11032, details: { readFiles: ['new.ts', 'old.ts'], modifiedFiles: ['changed.ts'] } });
-  expect(h.runtime.requests[0]).toMatchObject({ maxTokens: 4864, thinking: undefined, tools: [] });
+  // Pi bounds a summary by its reserve; a normal turn is bounded by the window alone.
+  expect(h.runtime.requests[0]).toMatchObject({ maxTokens: 7168, thinking: undefined, tools: [] });
   expect(h.runtime.requests[0]?.systemPrompt).toContain('4000 characters');
   await h.saved();
   await h.normal();
-  expect(h.runtime.requests[1]).toMatchObject({ thinking: 'high', maxTokens: 4864 });
+  expect(h.runtime.requests[1]).toMatchObject({ thinking: 'high', maxTokens: undefined });
   expect(h.event.preparation.fileOps.read.has('old.ts')).toBe(false);
 });
 
@@ -76,7 +77,7 @@ it('retries a token-cap stop once and accepts a complete retry beyond the shorte
   expect((await h.run())?.compaction?.summary).toContain(checkpoint);
   expect(runtime.requests).toHaveLength(2);
   expect(runtime.requests[1]?.systemPrompt).toContain('2000 characters');
-  expect(runtime.requests.map(r => r.maxTokens)).toEqual([4864, 4864]);
+  expect(runtime.requests.map(r => r.maxTokens)).toEqual([7168, 7168]);
   expect(h.abort).not.toHaveBeenCalled();
 });
 
@@ -155,7 +156,7 @@ it('divides the prose target across history and turn prefix, applying instructio
   expect((await h.run())?.compaction?.summary).toContain('Turn Context');
   expect(h.runtime.requests).toHaveLength(2);
   expect(h.runtime.requests.every(r => r.systemPrompt?.includes('2000 characters'))).toBe(true);
-  expect(h.runtime.requests.map(r => r.maxTokens)).toEqual([4864, 4480]);
+  expect(h.runtime.requests.map(r => r.maxTokens)).toEqual([7168, 4480]);
 });
 
 it('leaves other active models to their own compaction policy', async () => {

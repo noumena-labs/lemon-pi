@@ -3,7 +3,7 @@ import type { ExtensionAPI, SessionBeforeCompactEvent } from '@earendil-works/pi
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import type { WarpModel } from '../runtime/types.js';
 import type { createWarpProvider } from './provider.js';
-import { keepRecentTokens, reserveCeiling } from './models.js';
+import { keepRecentTokens, reserveCeiling, responseReserve } from './models.js';
 
 class SummaryTokenLimit extends Error {}
 
@@ -87,7 +87,7 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on'>, source: War
       }
       for (let attempt = 0; attempt < 2; attempt++) {
         event.signal.throwIfAborted();
-        const target = Math.max(1, Math.floor(Math.min(4000, model.maxTokens) / (attempt + 1)));
+        const target = Math.max(1, Math.floor(Math.min(4000, responseReserve(model.contextWindow)) / (attempt + 1)));
         const parts = preparation.isSplitTurn && preparation.turnPrefixMessages.length > 0 && preparation.messagesToSummarize.length > 0 ? 2 : 1;
         const perPart = Math.max(1, Math.floor(target / parts));
         const stream: StreamFn = async (piModel, context, options) => {

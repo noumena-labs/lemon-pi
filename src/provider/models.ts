@@ -36,8 +36,8 @@ function tuningShape(value: unknown): Record<string, number> {
 export interface WarpConfiguration { artifactPath: string; backend: 'cuda' | 'metal'; model: WarpModel; metadata: UmaMetadata; vramFraction?: number; load?: WarpLoadSettings }
 
 /**
- * What a loaded endpoint depends on. Configurations with equal keys share one resident model, so a new ID or
- * output limit rebinds it instead of reloading the weights and session.
+ * What a loaded endpoint depends on. Configurations with equal keys share one resident model, so a new ID
+ * rebinds it instead of reloading the weights and session.
  */
 export function loadKey(configuration: WarpConfiguration): string {
   const artifact = path.resolve(configuration.artifactPath);
@@ -60,22 +60,23 @@ export function loadSettings(config: Record<string, unknown>): WarpLoadSettings 
 }
 
 export function toPiModel(model: WarpModel): Model<'warp-local'> {
-  if (!model.id || !Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0 || !Number.isSafeInteger(model.maxTokens) || model.maxTokens <= 0 || model.maxTokens > model.contextWindow) {
-    throw new Error('Warp model requires an ID and explicit positive contextWindow/maxTokens limits (maxTokens <= contextWindow)');
-  }
+  if (!model.id || !Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0) throw new Error('Warp model requires an ID and an explicit positive contextWindow');
   return { id: model.id, name: `Warp · ${model.name ?? model.id}`, api: 'warp-local', provider: 'warp', baseUrl: '',
     reasoning: model.capabilities.thinking,
     // Pi's high label represents model-default thinking, never graded effort.
     ...(model.capabilities.thinking ? { thinkingLevelMap: { off: model.capabilities.thinkingSwitchable ? 'off' : null, minimal: null, low: null, medium: null } } : {}),
-    input: ['text'], contextWindow: model.contextWindow, maxTokens: model.maxTokens,
+    // A response may use whatever the window leaves, so every length stop is one the window ended, which Pi
+    // compacts and retries.
+    input: ['text'], contextWindow: model.contextWindow, maxTokens: model.contextWindow,
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } };
 }
 
 /**
- * Output tokens one response may use. A turn that reasons and then writes a file in a single tool call
- * needs thousands; Warp allocates nothing for them, they only have to fit the window beside the input.
+ * Output tokens compaction keeps room for. A turn that reasons and then writes a file in a single tool call
+ * needs thousands. It does not bound a response, which may use the whole window: Warp allocates nothing for
+ * output, and a response that fills the window is one Pi compacts and retries.
  */
-export function defaultMaxTokens(contextWindow: number): number {
+export function responseReserve(contextWindow: number): number {
   return Math.min(16384, Math.max(1, Math.floor(contextWindow / 4)));
 }
 
@@ -90,15 +91,15 @@ export function keepRecentTokens(contextWindow: number): number {
 
 /**
  * Pi's compaction defaults (16384 reserved, 20000 kept) assume a very large window; these scale the same two
- * settings to a local one. The reserve holds the output limit plus room for the messages Pi only estimates,
- * so a turn is compacted before its output allowance stops fitting; it never takes more than five eighths of
+ * settings to a local one. The reserve holds the response reserve plus room for the messages Pi only estimates,
+ * so a turn is compacted before that room stops fitting; it never takes more than five eighths of
  * the window. That room is 4096 tokens, or an eighth of a window too small to spare it: a fixed 4096 held every
  * window under about 11K at the ceiling, where compaction is due at three eighths of the window - less than the
  * system prompt, a checkpoint and the kept tail fill - so a compaction was due again as soon as it finished.
  */
-export function compactionSettings(contextWindow: number, maxTokens: number): { reserveTokens: number; keepRecentTokens: number } {
+export function compactionSettings(contextWindow: number): { reserveTokens: number; keepRecentTokens: number } {
   const estimated = Math.min(4096, Math.floor(contextWindow / 8));
-  return { reserveTokens: Math.min(Math.max(Math.floor(contextWindow / 8), maxTokens + estimated), reserveCeiling(contextWindow)), keepRecentTokens: keepRecentTokens(contextWindow) };
+  return { reserveTokens: Math.min(Math.max(Math.floor(contextWindow / 8), responseReserve(contextWindow) + estimated), reserveCeiling(contextWindow)), keepRecentTokens: keepRecentTokens(contextWindow) };
 }
 
 /** The most a model's window lets compaction reserve: all but a quarter for history and an eighth for headroom. */
@@ -136,7 +137,7 @@ export async function parseConfiguration(value: unknown, filename: string): Prom
   const contextWindow = config.contextWindow as number;
   if (config.id !== undefined && (typeof config.id !== 'string' || !/^[a-z0-9][a-z0-9._-]*$/.test(config.id))) throw new Error('Invalid readable model id');
   const model: WarpModel = { id: (config.id as string | undefined) ?? readableId(metadata.family), name: metadata.family, revision: metadata.modelRevision,
-    contextWindow, maxTokens: (config.maxTokens ?? defaultMaxTokens(contextWindow)) as number,
+    contextWindow,
     capabilities: { tools: metadata.tools, thinking: metadata.thinking, thinkingSwitchable: metadata.thinkingSwitchable } };
   toPiModel(model);
   if (contextWindow > metadata.maximumContext) throw new Error('contextWindow exceeds UMA maximum context');

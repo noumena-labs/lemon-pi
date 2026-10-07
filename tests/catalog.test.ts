@@ -16,14 +16,14 @@ async function fixture(run: (dir: string, filename: string) => Promise<void>) {
 }
 it('preserves catalog overrides and readable metadata-derived IDs on save', async () => fixture(async (dir, filename) => {
   await writeUmaFixture(path.join(dir, 'arbitrary.uma'), { family: 'Qwen-Example', checkpoint: 'Original-IQ3.gguf' });
-  const source = JSON.stringify({ version: 2, models: [{ artifactPath: 'arbitrary.uma', contextWindow: 8192, maxTokens: 1234, custom: 'preserved' }] });
+  const source = JSON.stringify({ version: 2, models: [{ artifactPath: 'arbitrary.uma', contextWindow: 8192, custom: 'preserved' }] });
   await writeFile(filename, source);
   const catalog = await readCatalog(filename);
   expect(catalog.configurations[0]?.model).toMatchObject({ id: 'qwen-example', revision: 'registration-fixture' });
   expect(catalog.configurations[0]?.metadata.sourceCheckpoint).toBe('Original-IQ3.gguf');
   expect(await readFile(filename, 'utf8')).toBe(source);
   const saved = await saveCatalog(filename, catalog.document, catalog);
-  expect(saved.document.models[0]).toMatchObject({ id: 'qwen-example', maxTokens: 1234, custom: 'preserved' });
+  expect(saved.document.models[0]).toMatchObject({ id: 'qwen-example', custom: 'preserved' });
   expect((await readCatalog(filename)).document.version).toBe(2);
   await writeFile(filename, JSON.stringify({ artifactPath: 'arbitrary.uma', contextWindow: 8192 }));
   await expect(readCatalog(filename)).rejects.toThrow('version 2');
@@ -56,7 +56,7 @@ it('rejects failed edits and concurrent changes without overwriting the last con
   await writeUmaFixture(path.join(dir, 'one.uma'));
   await writeFile(filename, JSON.stringify({ version: 2, models: [{ artifactPath: 'one.uma', contextWindow: 8192 }] }));
   const catalog = await readCatalog(filename), source = await readFile(filename, 'utf8');
-  await expect(saveCatalog(filename, { ...catalog.document, models: [{ ...catalog.document.models[0]!, maxTokens: 99999 }] }, catalog)).rejects.toThrow('limits');
+  await expect(saveCatalog(filename, { ...catalog.document, models: [{ ...catalog.document.models[0]!, contextWindow: 99999 }] }, catalog)).rejects.toThrow('exceeds');
   expect(await readFile(filename, 'utf8')).toBe(source);
   await writeFile(filename, source + '\n');
   await expect(saveCatalog(filename, catalog.document, catalog)).rejects.toThrow('changed on disk');

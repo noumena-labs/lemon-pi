@@ -50,7 +50,7 @@ export class SippWarpRuntime implements WarpRuntime {
     if (request.model !== configuration.model.id) throw new Error('Requested model does not match UMA identity');
     if (request.toolChoice !== undefined && request.toolChoice !== 'auto' && request.toolChoice !== 'none') throw new Error('Unsupported tool choice: Sipp supports auto and none only');
     if (request.tools.length && !this.capabilities.tools) throw new Error('This UMA artifact declares no tool-call family; structured tools are unavailable');
-    if (!Number.isSafeInteger(request.maxTokens) || request.maxTokens < 1 || request.maxTokens > configuration.model.maxTokens) throw new Error('Invalid Warp output limit');
+    if (request.maxTokens !== undefined && (!Number.isSafeInteger(request.maxTokens) || request.maxTokens < 1)) throw new Error('Invalid Warp output limit');
   }
   /** What the template renders: the conversation, the offered tools and whether the model reasons. */
   private chatInput(request: WarpRequest) {
@@ -115,20 +115,12 @@ export class SippWarpRuntime implements WarpRuntime {
     try {
       await this.initialize(signal);
       const input = this.chatInput(request);
-      let emitted = false;
-      const forward: typeof onEvent = event => { emitted = true; onEvent(event); };
-      try {
-        return await this.complete(input, request.maxTokens, request.temperature, guard, forward, traceId);
-      } catch (error) {
-        // Sipp refuses a request whose input and output allowance together outgrow the window. While the input
-        // alone fits, the response gets the room that is left: a length stop below the model's limit is one Pi
-        // compacts and retries, and an input that no longer fits is left to Pi's overflow recovery.
-        if (emitted || !(error && typeof error === 'object' && 'code' in error && error.code === 'context_length_exceeded')) throw error;
-        const budget = await this.client!.prepareChat(input, { endpoint: this.endpoint, maxTokens: 1 }); guard();
-        const room = budget.contextWindow - budget.inputTokens;
-        if (room < 1 || room >= request.maxTokens) throw error;
-        return await this.complete(input, room, request.temperature, guard, forward, traceId);
-      }
+      // A response may use whatever the window leaves: Warp allocates nothing for output, so the window is the
+      // only bound. A response that fills it ends below Pi's limit, which Pi compacts and retries; an input that
+      // alone outgrows the window still asks for one token, so Sipp refuses it for Pi's overflow recovery.
+      const budget = await this.client!.prepareChat(input, { endpoint: this.endpoint, maxTokens: 1 }); guard();
+      const room = budget.contextWindow - budget.inputTokens;
+      return await this.complete(input, Math.max(1, Math.min(request.maxTokens ?? room, room)), request.temperature, guard, onEvent, traceId);
     } catch (error) {
       this.run?.cancel('caller_cancelled');
       throw error;

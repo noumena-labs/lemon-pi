@@ -50,18 +50,17 @@ export function convertMessages(context: TranscriptContext, capabilities: WarpCa
   });
 }
 
-export function convertContext(context: TranscriptContext, model: string, maxTokens: number, capabilities: WarpCapabilities, options: SimpleStreamOptions = {}): WarpRequest {
+export function convertContext(context: TranscriptContext, model: string, capabilities: WarpCapabilities, options: SimpleStreamOptions = {}): WarpRequest {
   if (options.toolChoice !== undefined && options.toolChoice !== 'auto' && options.toolChoice !== 'none') throw new Error('Unsupported tool choice: Sipp supports auto and none only');
   // Pi chooses between auto and none; none means the model is offered nothing to call.
   const tools = options.toolChoice === 'none' ? [] : convertTools(getCurrentTools(context.messages));
   if (tools.length && !capabilities.tools) throw new Error('Unsupported capability: runtime does not expose structured tools. This UMA artifact declares no tool-call family ([model] chat in its forge.toml); rebake it with one, or use npm run dev -- --safe-mode for text chat.');
   if (options.reasoning && !capabilities.thinking) throw new Error('Unsupported capability: reasoning');
-  const limit = options.maxTokens ?? maxTokens;
-  if (!Number.isSafeInteger(limit) || limit <= 0 || limit > maxTokens) throw new Error(`maxTokens must be an integer between 1 and ${maxTokens}`);
   if (options.temperature !== undefined && (!Number.isFinite(options.temperature) || options.temperature < 0)) throw new Error('temperature must be finite and nonnegative');
   return {
     // Sipp takes one leading prompt: every system message replayed in order, as Pi does for such models.
     model, systemPrompt: getCurrentSystemPrompt(context.messages) || undefined, messages: convertMessages(context, capabilities, model), tools,
-    maxTokens: limit, temperature: options.temperature, thinking: options.reasoning, toolChoice: options.toolChoice,
+    // Pi sets a limit only for summaries; a turn's response may use whatever the window leaves.
+    maxTokens: options.maxTokens, temperature: options.temperature, thinking: options.reasoning, toolChoice: options.toolChoice,
   };
 }
