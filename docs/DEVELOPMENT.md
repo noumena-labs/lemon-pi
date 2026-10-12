@@ -126,3 +126,11 @@ refuses a `low` or `medium` level it cannot apply.
 `cargo xtask build node --backend cuda`). It records the source revision and whether the checkout
 was dirty; that describes the source at staging time, not proven binary provenance. Re-vendor from
 a clean checkout when the build is meant to be reproducible.
+
+Before merging a vendor PR, check that the manifest's `sourceRevision` pins the Warp commit you expect (0.1.5 shipped
+an SDK 27 build from before the M5 Metal fix) and that the darwin binary comes from the newest Xcode:
+
+```bash
+git -C ../Sipp-Internal ls-tree <sourceRevision> vendor/Sipp-WarpEngine
+vtool -show-build vendor/sipp/sipp-server-darwin-arm64/native/sipp_node_metal.darwin-arm64.node | grep sdk
+```

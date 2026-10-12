@@ -113,7 +113,7 @@ function fraction(value: string): number {
   return number;
 }
 /** `null` resets a load setting, or one UMA tunable, to its default. */
-export interface ModelChanges { context?: number; vram?: number; maxTokens?: number | 'auto'; artifactPath?: string;
+export interface ModelChanges { context?: number; vram?: number; artifactPath?: string;
   kvCacheBytes?: number | 'auto' | null; hostMemoryBytes?: number | null; gpu?: number | null;
   tuning?: Record<string, number | null>;
   /** The GPU a tune measured `tuning` on; a hand-set tunable clears it. */
@@ -235,8 +235,6 @@ export class WarpCatalogService {
       assertLocalArtifactPath(changes.artifactPath);
       next.artifactPath = path.resolve(path.dirname(this.filename), changes.artifactPath);
     }
-    if (changes.maxTokens === 'auto') delete next.maxTokens;
-    else if (changes.maxTokens !== undefined) next.maxTokens = changes.maxTokens;
     for (const key of ['kvCacheBytes', 'hostMemoryBytes', 'gpu'] as const) {
       if (changes[key] === null) delete next[key];
       else if (changes[key] !== undefined) (next as Record<string, unknown>)[key] = changes[key];
@@ -364,7 +362,7 @@ export class WarpCatalogService {
     if (guide) {
       const fitted = entry.vramFraction !== undefined;
       const refit = guide.refits === 'set' || (guide.refits === 'fitted' && fitted);
-      const allowed = name === 'context' ? `a token count up to ${count(metadata.maximumContext)} (the UMA maximum)` : name === 'max-tokens' ? `auto, or a token count up to ${count(entry.contextWindow ?? metadata.maximumContext)}` : guide.allowed;
+      const allowed = name === 'context' ? `a token count up to ${count(metadata.maximumContext)} (the UMA maximum)` : guide.allowed;
       return [`${name} — ${guide.summary}`,
         `Now: ${this.settingValue(id, name)}${name === 'vram' && fitted ? ` → context ${count(entry.contextWindow!)} tokens` : ''}.`,
         guide.what,
@@ -404,7 +402,6 @@ export class WarpCatalogService {
     const config = this.current.configurations.find(value => value.model.id === entry.id);
     if (name === 'context') return entry.contextWindow === undefined ? 'not set' : `${count(entry.contextWindow)} tokens${entry.vramFraction === undefined ? ' (stated)' : ` (fitted from vram ${entry.vramFraction})`}`;
     if (name === 'vram') return entry.vramFraction === undefined ? 'off (context is stated)' : String(entry.vramFraction);
-    if (name === 'max-tokens') return entry.maxTokens !== undefined ? count(entry.maxTokens) : config ? `${count(config.model.maxTokens)} (auto)` : 'auto';
     if (name === 'kv-cache-bytes') return entry.kvCacheBytes === undefined || entry.kvCacheBytes === 0 ? '0 (off)' : entry.kvCacheBytes === 'auto' ? 'auto' : gibibytes(entry.kvCacheBytes);
     if (name === 'host-memory') return entry.hostMemoryBytes === undefined ? '1 GiB (default)' : gibibytes(entry.hostMemoryBytes);
     if (name === 'gpu') return String(entry.gpu ?? 0);
@@ -602,7 +599,6 @@ async function configCommand(args: string[], service: WarpCatalogService, env: W
   if (value === 'reset') {
     if (setting === 'path') throw new Error('path has no default; set another file with /warp config path <file.uma>');
     if (setting === 'context' || setting === 'vram') await service.refit(id);
-    else if (setting === 'max-tokens') await service.configure(id, { maxTokens: 'auto' });
     else if (setting === 'kv-cache-bytes' || setting === 'host-memory' || setting === 'gpu') await service.configure(id, { [setting === 'kv-cache-bytes' ? 'kvCacheBytes' : setting === 'host-memory' ? 'hostMemoryBytes' : 'gpu']: null });
     else await service.configure(id, await service.tuningChange(id, setting, null));
     return `Reset ${name}: ${setting} ${service.settingValue(id, setting)}${setting === 'context' ? '' : `; context ${service.settingValue(id, 'context')}`}.`;
@@ -610,7 +606,6 @@ async function configCommand(args: string[], service: WarpCatalogService, env: W
   let changes: ModelChanges;
   if (setting === 'context') changes = { context: positive(value, setting) };
   else if (setting === 'vram') changes = { vram: fraction(value) };
-  else if (setting === 'max-tokens') changes = { maxTokens: value === 'auto' ? 'auto' : positive(value, setting) };
   else if (setting === 'path') { assertLocalArtifactPath(value); changes = { artifactPath: path.resolve(env.cwd, value) }; }
   else if (setting === 'kv-cache-bytes') changes = { kvCacheBytes: value === 'auto' ? 'auto' : parseBytes(value, setting) };
   else if (setting === 'host-memory') { const bytes = parseBytes(value, setting); if (!bytes) throw new Error('host-memory must be above 0'); changes = { hostMemoryBytes: bytes }; }
@@ -725,7 +720,6 @@ function valueChoices(service: WarpCatalogService, id: string | undefined, name:
   const config = id ? service.catalog.configurations.find(value => value.model.id === id) : undefined;
   const reset = name === 'path' ? [] : [{ value: 'reset', description: name === 'context' || name === 'vram' ? 'fit to the GPU again (a load)' : 'back to the default' }];
   if (name === 'vram') return [...vramChoices, ...reset];
-  if (name === 'max-tokens') return [{ value: 'auto', description: 'min(16,384, context / 4)' }, ...reset];
   if (name === 'kv-cache-bytes') return [{ value: '0', description: 'off: fastest decode (default)' }, { value: 'auto', description: 'Sipp sizes the pool' }, { value: '1GiB' }, { value: '2GiB' }, ...reset];
   if (name === 'host-memory') return [...['2GiB', '4GiB'].map(value => ({ value })), ...reset];
   if (name === 'gpu') return [{ value: '0', description: 'first CUDA device' }, { value: '1' }, ...reset];

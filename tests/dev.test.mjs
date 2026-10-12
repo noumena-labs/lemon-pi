@@ -121,7 +121,7 @@ it('loads the production Pi Package from an unrelated working directory containi
   await writeUmaFixture(path.join(location.state, 'missing.uma'), { revision: 'package-fixture' });
   const project = path.join(location.root, 'some project');
   await mkdir(project);
-  await writeJson(location.descriptor, { version: 2, models: [{ artifactPath: path.relative(path.dirname(location.descriptor), path.join(location.state, 'missing.uma')), backend: 'cuda', contextWindow: 4096, maxTokens: 128 }] });
+  await writeJson(location.descriptor, { version: 2, models: [{ artifactPath: path.relative(path.dirname(location.descriptor), path.join(location.state, 'missing.uma')), backend: 'cuda', contextWindow: 4096 }] });
   expect(await probeRegistration(location.agent, 'fixture-family', project)).toContain('registered /warp');
 }), 30000);
 
@@ -140,11 +140,11 @@ it('registers the package once beside shared observability and uses stable absol
   expect(env.PI_CODING_AGENT_SESSION_DIR).toBeUndefined();
 }));
 
-it('reconciles shared observability pins without duplicating packages or overwriting personal settings', async () => temporary(async location => {
+it('reconciles shared observability pins, drops retired ones, and keeps personal settings', async () => temporary(async location => {
   const filename = path.join(location.agent, 'settings.json');
   await writeJson(filename, {
-    packages: [root, 'npm:personal-extension', 'git:github.com/leon-zym/pi-turn-metrics',
-      { source: 'npm:pi-context-inspector@1.0.0', extensions: [] }],
+    packages: [root, 'npm:personal-extension', 'git:github.com/leon-zym/pi-turn-metrics@2fb2deb154b585b40b9a870dd826d4e0c5f192f9',
+      'npm:pi-token-speed@0.10.2', { source: 'npm:pi-context-inspector@1.0.0', extensions: [] }],
     hideThinkingBlock: true, compaction: { enabled: false }, theme: 'light',
   });
   await configureDevObservability(location);
@@ -285,8 +285,8 @@ it('runs the /warp grammar from the shell, treating Pi\'s startup model as the s
     // No startup model yet: config needs one selected or named.
     expect(await run('config')).toBe(2);
     expect(printed(err)).toContain('No Warp model is selected');
-    expect(await run('config', '--model', '1', 'max-tokens', '512')).toBe(0);
-    expect(printed(out)).toContain('Saved fixture-family: max-tokens 512');
+    expect(await run('config', '--model', '1', 'gpu', '1')).toBe(0);
+    expect(printed(out)).toContain('Saved fixture-family: gpu 1');
     // Selecting a model from the shell makes it Pi's startup model, which config then acts on.
     expect(await run('models', 'fixture')).toBe(0);
     expect((await readJson(path.join(location.agent, 'settings.json'))).defaultModel).toBe('fixture-family');

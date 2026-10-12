@@ -1,7 +1,7 @@
 import { normalizeContext, type AssistantMessage, type Context, type Tool } from '@earendil-works/pi-ai';
 import type { WarpModel } from '../src/runtime/types.js';
 
-export const model: WarpModel = { id: 'fixture', contextWindow: 4096, maxTokens: 256, capabilities: { tools: true, thinking: true } };
+export const model: WarpModel = { id: 'fixture', contextWindow: 4096, capabilities: { tools: true, thinking: true } };
 export const tool: Tool = { name: 'read', description: 'Read a fixture', parameters: {
   type: 'object', properties: { path: { type: 'string' }, options: { type: 'object', properties: { lines: { type: 'integer' } } } }, required: ['path'],
 } as Tool['parameters'] };

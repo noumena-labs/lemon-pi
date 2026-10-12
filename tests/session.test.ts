@@ -33,7 +33,7 @@ it('runs Pi read and edit tools through the production registration, aborts and 
     const filename = path.join(directory, 'agent/extensions/warp.json');
     await mkdir(path.dirname(filename), { recursive: true });
     await writeUmaFixture(path.join(directory, 'model.uma'), { tools: true });
-    await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'session-fixture', artifactPath: '../../model.uma', contextWindow: 8192, maxTokens: 1024 }] }));
+    await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'session-fixture', artifactPath: '../../model.uma', contextWindow: 8192 }] }));
     await writeFile(path.join(directory, 'message.txt'), 'The marker is violet-comet-42.\n');
     await writeFile(path.join(directory, 'greeting.js'), 'export const greeting = "Hello";\n');
     const catalog = await readCatalog(filename);

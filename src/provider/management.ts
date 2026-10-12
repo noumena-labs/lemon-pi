@@ -9,7 +9,6 @@ import { fitContext } from '../runtime/fitting.js';
 import { WarpRuntimeCoordinator } from '../runtime/coordinator.js';
 import { forgetResident, residentCoordinator } from '../runtime/residency.js';
 import { createWarpProvider } from './provider.js';
-import { continueTruncatedResponses } from './continuation.js';
 import { registerWarpCompaction } from './compaction.js';
 import { syncCompactionSettings } from './compaction-settings.js';
 import { inspectNativeReadiness } from '../runtime/readiness.js';
@@ -57,7 +56,6 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
   const integration = createWarpProvider(runtime, () => catalog.configurations.map(config => config.model));
   const publish = () => pi.registerProvider(integration.provider);
   publish();
-  continueTruncatedResponses(pi, id => runtime.modelFor(id));
   registerWarpCompaction(pi, id => runtime.modelFor(id), integration);
 
   // A replaced session's context is stale; its status line and notices are best-effort.
@@ -279,13 +277,13 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     const preload = catalogSettings(catalog.document).preload;
     const lines: string[] = [];
     if (config && id) {
-      const { capabilities: caps, contextWindow, maxTokens } = config.model;
+      const { capabilities: caps, contextWindow } = config.model;
       const when = preload === 'always' || (preload === 'tui' && ctx.mode === 'tui') ? 'loads in the background when selected' : 'loads on the first prompt';
       const state = loaded === id ? `yes (load ${seconds(runtime.residentModel!.loadMs!)})` : loading === id ? 'loading now' : `no — ${loaded ? `${nameOf(loaded)} is loaded; ` : ''}it ${when}`;
       const used = ctx.getContextUsage()?.tokens;
       lines.push(`Warp · using ${nameOf(id)} · ${path.basename(config.artifactPath)}`,
         `  Loaded       ${state}`,
-        `  Context      ${used === undefined || used === null ? 'unknown' : count(used)} of ${count(contextWindow)} tokens used · responses up to ${count(maxTokens)} tokens`,
+        `  Context      ${used === undefined || used === null ? 'unknown' : count(used)} of ${count(contextWindow)} tokens used`,
         `  Model        tools ${caps.tools ? 'yes' : 'no'} · thinking ${caps.thinking ? caps.thinkingSwitchable ? 'yes (can be turned off)' : 'yes (always on)' : 'no'}`);
       const tuning = Object.entries(config.load?.tuning ?? {});
       if (tuning.length) lines.push(`  Tuning       ${tuning.map(([name, value]) => `${name} ${value}`).join(', ')}${((tunedOn) => tunedOn ? ` (measured on ${tunedOn})` : '')(catalog.document.models.find(entry => entry.id === id)?.tunedOn)}`);

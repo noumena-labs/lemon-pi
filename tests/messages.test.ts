@@ -8,7 +8,7 @@ describe('context conversion', () => {
     input.messages.push(assistant(), { role: 'toolResult', toolCallId: 'call-1', toolName: 'read', content: [{ type: 'text', text: 'hello' }], isError: false, timestamp: 2 },
       { role: 'user', content: [{ type: 'text', text: 'Summarize' }], timestamp: 3 });
     const before = structuredClone(input);
-    const request = convertContext(input, model.id, model.maxTokens, model.capabilities);
+    const request = convertContext(input, model.id, model.capabilities);
     expect(request.systemPrompt).toBe('Use local tools.');
     expect(request.messages.map(message => message.role)).toEqual(['user', 'assistant', 'toolResult', 'user']);
     expect(request.messages[1]).toMatchObject({ content: assistant().content });
@@ -20,7 +20,7 @@ describe('context conversion', () => {
       { role: 'user', content: 'hi', timestamp: 1 },
       { role: 'system', content: 'Also be brief.', toolsRemoved: [{ name: 'read' }], timestamp: 2 },
       { role: 'user', content: 'again', timestamp: 3 },
-    ] }), model.id, 128, model.capabilities);
+    ] }), model.id, model.capabilities);
     expect(request.systemPrompt).toContain('Base prompt.');
     expect(request.systemPrompt).toContain('Also be brief.');
     expect(request.tools).toEqual([]);
@@ -31,33 +31,36 @@ describe('context conversion', () => {
     const request = convertContext(transcript({ messages: [
       { role: 'user', content: [{ type: 'text', text: 'Look' }, image, image], timestamp: 1 },
       { role: 'toolResult', content: [{ type: 'text', text: 'Read image file [image/png]' }, image], timestamp: 1, toolCallId: '1', toolName: 'read', isError: false },
-    ] }), model.id, 128, model.capabilities);
+    ] }), model.id, model.capabilities);
     expect(request.messages[0]).toMatchObject({ content: [{ type: 'text', text: 'Look' }, { type: 'text', text: '(image omitted: model does not support images)' }] });
     expect(request.messages[1]).toMatchObject({ content: [{ type: 'text', text: 'Read image file [image/png]' }, { type: 'text', text: '(tool image omitted: model does not support images)' }] });
   });
   it('keeps its own thinking, turns another model\'s into text and drops opaque parts', () => {
     const message = assistant();
     message.content = [{ type: 'thinking', thinking: 'plan' }];
-    expect(convertContext(transcript({ messages: [message] }), model.id, 128, model.capabilities).messages[0]).toMatchObject({ content: [{ type: 'thinking', thinking: 'plan' }] });
+    expect(convertContext(transcript({ messages: [message] }), model.id, model.capabilities).messages[0]).toMatchObject({ content: [{ type: 'thinking', thinking: 'plan' }] });
     const foreign = { ...assistant(), api: 'anthropic-messages', provider: 'anthropic', model: 'claude', content: [
       { type: 'thinking' as const, thinking: 'signed plan', thinkingSignature: 'opaque' }, { type: 'thinking' as const, thinking: '', thinkingSignature: 'opaque', redacted: true },
       { type: 'toolCall' as const, id: 'call-1', name: 'read', arguments: { path: 'a' }, thoughtSignature: 'opaque', namespace: 'tools' }] };
-    expect(convertContext(transcript({ messages: [foreign] }), model.id, 128, model.capabilities).messages[0]).toEqual({ role: 'assistant', content: [
+    expect(convertContext(transcript({ messages: [foreign] }), model.id, model.capabilities).messages[0]).toEqual({ role: 'assistant', content: [
       { type: 'text', text: 'signed plan' }, { type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'a' } }] });
   });
   it('leaves aborted and failed turns out of the history', () => {
     const partial = { ...assistant(), stopReason: 'aborted' as const, content: [{ type: 'text' as const, text: 'Half an ans' }] };
     const failed = { ...assistant(), stopReason: 'error' as const, content: [] };
     const request = convertContext(transcript({ messages: [{ role: 'user', content: 'Explain', timestamp: 1 }, partial, failed, { role: 'user', content: 'Shorter, please', timestamp: 2 }] }),
-      model.id, 128, model.capabilities);
+      model.id, model.capabilities);
     expect(request.messages.map(message => message.role)).toEqual(['user', 'user']);
   });
   it('offers tools for tool choice auto and none for none', () => {
-    expect(convertContext(context, model.id, 128, model.capabilities, { toolChoice: 'auto' }).tools).toHaveLength(1);
-    expect(convertContext(context, model.id, 128, { tools: false, thinking: false }, { toolChoice: 'none' }).tools).toEqual([]);
+    expect(convertContext(context, model.id, model.capabilities, { toolChoice: 'auto' }).tools).toHaveLength(1);
+    expect(convertContext(context, model.id, { tools: false, thinking: false }, { toolChoice: 'none' }).tools).toEqual([]);
   });
-  it('rejects missing tools capability and invalid token limits', () => {
-    expect(() => convertContext(context, model.id, 128, { tools: false, thinking: false })).toThrow('structured tools');
-    expect(() => convertContext(context, model.id, 128, model.capabilities, { maxTokens: 129 })).toThrow('maxTokens');
+  it('rejects a missing tools capability', () => {
+    expect(() => convertContext(context, model.id, { tools: false, thinking: false })).toThrow('structured tools');
+  });
+  it('sets a response limit only when Pi asks for one, as it does for summaries', () => {
+    expect(convertContext(context, model.id, model.capabilities).maxTokens).toBeUndefined();
+    expect(convertContext(context, model.id, model.capabilities, { maxTokens: 512 }).maxTokens).toBe(512);
   });
 });

@@ -84,22 +84,21 @@ it('names the selected model everywhere and configures it without an ID', async 
     expect(script.menus[2]!.title).toBe('Settings · fixture-family (one.uma) · selected · not loaded');
     expect(script.footer()).toBe('Warp · fixture-family · not loaded');
     // The page explains a setting, refuses a bad value without writing, and saves a good one for the selected model.
-    script.picks.push('max-tokens', 'Enter a limit'); script.inputs.push('999999');
+    script.picks.push('gpu', 'Enter a CUDA device number'); script.inputs.push('first');
     await handler('config', ctx);
-    expect(script.menus.at(-1)!.title).toBe('fixture-family · max-tokens: 2,048 (auto)');
-    expect(script.messages().some(text => text.startsWith('max-tokens — longest single response, reasoning included'))).toBe(true);
+    expect(script.menus.at(-1)!.title).toBe('fixture-family · gpu: 0');
+    expect(script.messages().some(text => text.startsWith('gpu — '))).toBe(true);
     expect(script.level()).toBe('error');
     expect(await readFile(filename, 'utf8')).toBe(source);
-    script.picks.push('max-tokens', 'Enter a limit'); script.inputs.push('1234');
+    script.picks.push('gpu', 'Enter a CUDA device number'); script.inputs.push('1');
     await handler('config', ctx);
-    expect(script.messages()).toContain('Saved fixture-family: max-tokens 1,234; context 8,192 tokens (stated).');
+    expect(script.messages()).toContain('Saved fixture-family: gpu 1; context 8,192 tokens (stated).');
     expect(script.menus.at(-1)!.title).toMatch(/^Settings · fixture-family/);
-    expect(warp.integration.runtime.modelFor('fixture-family')?.maxTokens).toBe(1234);
+    expect(warp.integration.runtime.configurationFor('fixture-family')?.load).toEqual({ gpu: 1 });
     script.ui.select.mockClear();
-    await handler('config max-tokens 1000', ctx);
+    await handler('config gpu reset', ctx);
     expect(script.ui.select).not.toHaveBeenCalled();
-    // The response limit sets the room Pi reserves when compacting, so Pi reloads its limits.
-    expect(script.messages().slice(-2)).toEqual(['Saved fixture-family: max-tokens 1,000; context 8,192 tokens (stated).', "Warp updated Pi's compaction limits for fixture-family to fit their context windows; reloading Pi to apply them."]);
+    expect(script.last()).toBe('Reset fixture-family: gpu 0; context 8,192 tokens (stated).');
     // A declared tunable is explained, offered within its UMA domain, and loaded with.
     script.picks.push('kv_format', '1');
     await handler('config', ctx);
@@ -117,7 +116,7 @@ it('names the selected model everywhere and configures it without an ID', async 
     expect(script.menus.at(-1)!.options.find(option => option.startsWith('config'))).toContain('Settings for fixture-family');
     await handler('info', ctx);
     expect(script.last()).toContain('Warp · using fixture-family · one.uma');
-    expect(script.last()).toContain('Context      1,200 of 8,192 tokens used · responses up to 1,000 tokens');
+    expect(script.last()).toContain('Context      1,200 of 8,192 tokens used\n');
     // Selecting a downloaded file sets it up (fit) and switches Pi to it.
     script.picks.push('  tiny.uma', 'Fit it to the GPU');
     await handler('models', ctx);
@@ -134,11 +133,11 @@ it('names the selected model everywhere and configures it without an ID', async 
     expect(script.footer()).toBe('Warp · tiny-model · not loaded');
     // A hand edit to warp.json is picked up by the next /warp command.
     const edited = JSON.parse(await readFile(filename, 'utf8'));
-    edited.models.find((entry: { id: string }) => entry.id === 'tiny-model').maxTokens = 777;
+    edited.models.find((entry: { id: string }) => entry.id === 'tiny-model').contextWindow = 1024;
     await writeFile(filename, JSON.stringify(edited));
-    await handler('config max-tokens', ctx);
-    const [limit, reloaded] = script.messages().slice(-2);
-    expect(limit).toContain('Now: 777.');
+    await handler('config context', ctx);
+    const [window, reloaded] = script.messages().slice(-2);
+    expect(window).toContain('Now: 1,024 tokens (fitted from vram 0.75).');
     expect(reloaded).toBe("Warp updated Pi's compaction limits for tiny-model to fit their context windows; reloading Pi to apply them.");
     // Removing asks which model and confirms; the file stays.
     script.picks.push('  Unlist a model', '  fixture-family');

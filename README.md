@@ -45,9 +45,10 @@ you switch to a non-Warp model.
 | `npm run bench` | Sipp throughput benchmark, under the watchdog |
 | `npm run vendor:sipp` | Maintainer: replace the vendored runtime from a local Sipp build |
 
-Development observability (turn metrics and a context inspector, pinned in
+Development observability (`pi-token-speed` for tok/s and a context inspector, pinned in
 `scripts/dev-observability.json`) is synchronized into `.pi-warp/agent/settings.json` by setup and
-`dev`. Pi downloads them on first launch. They are development tools, not provider dependencies.
+`dev`, which also drops the packages it lists as retired. Pi downloads them on first launch. They are
+development tools, not provider dependencies; `/tps` configures the speed display.
 
 ## `/warp`: select, download, configure
 
@@ -102,8 +103,10 @@ setting names with their current values, and allowed values. Matching is fuzzy (
 `config`). Pi's `/model` switches models as well; Warp releases the previous GPU endpoint before
 loading the next.
 
-`/warp info` separates the first token and decode rate Pi observes from Sipp's native measurements;
-the Pi footer's tok/s is a session-wide average and includes prefill and tool time.
+`/warp info` separates the first token and decode rate Pi observes from Sipp's native measurements.
+The footer's tok/s (`pi-token-speed`) is a 1 s sliding window while Pi streams, then the agent run's
+average. Its clock starts at the first streamed token and pauses from each tool call other than an
+edit or write until the next token, so it leaves out the first prefill and most tool time.
 
 ### From the shell
 
@@ -164,11 +167,11 @@ selects a mirror. A file already present with the same hash is reused.
   always reuses its resident prefix; a pool also keeps other branches, but at a large window Sipp's
   automatic pool (`auto`) cut decode from ~75 to 15-40 tok/s on a 24 GiB card. **`host-memory`**
   (default 1 GiB) and **`gpu`** (CUDA ordinal) are the other load settings. Changing the pool or the
-  GPU refits a fitted window; edits that do not change what is loaded (an output limit, an unchanged
-  reload) keep the resident model instead of reloading it.
-- **`max-tokens`** bounds one response, reasoning and tool calls included. It defaults to
-  `min(16384, context / 4)` and costs no GPU memory. A response cut off at the limit is continued
-  automatically up to three times.
+  GPU refits a fitted window; edits that do not change what is loaded (an ID, an unchanged reload)
+  keep the resident model instead of reloading it.
+- **Responses** have no limit of their own: one may use whatever the window leaves, reasoning and
+  tool calls included. Pi compacts early enough to keep `min(16384, context / 4)` tokens free for
+  one; a response that still fills the window is dropped, and Pi compacts and retries it once.
 - **UMA tuning.** `/warp config <tunable> <value>` sets a value within the domain the UMA declares
   and `reset` returns it to the UMA default; Warp fits the window with the tuning applied, so saving
   refits a fitted window, and Sipp refuses a value outside the domain at load. `window` is the

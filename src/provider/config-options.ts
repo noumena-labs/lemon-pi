@@ -24,14 +24,6 @@ export const modelSettings: Record<string, SettingGuide> = {
     when: 'Lower it to leave room for other GPU applications; raise it for a longer window.',
     refits: 'set',
   },
-  'max-tokens': {
-    summary: 'longest single response, reasoning included',
-    what: 'The most tokens one response may generate, reasoning and tool calls included. It costs no GPU memory; it only has to fit in the window beside the prompt.',
-    defaults: 'auto: a quarter of the context window, at most 16,384',
-    allowed: 'auto, or a token count up to the context window',
-    when: 'Raise it if long answers are cut off (Warp continues them up to three times); lower it to keep more of the window for history.',
-    refits: 'never',
-  },
   'kv-cache-bytes': {
     summary: "extra GPU memory to keep other branches' prefixes; off is fastest",
     what: 'GPU memory for settled prefix state that later requests on other branches can reuse. The live conversation always reuses its own prefix without it.',
