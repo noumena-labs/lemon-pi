@@ -8,6 +8,7 @@ import { WarpCatalogService, executeWarpCommand } from '../src/provider/commands
 import { registerWarpCatalog } from '../src/provider/management.js';
 import { FakeRuntime } from './fake-runtime.js';
 import { parseRepoSpec, searchModels } from '../src/hub/hf-api.js';
+import { buildName, detectTarget, matchesTarget } from '../src/hub/target.js';
 import { readRemoteUmaMetadata } from '../src/hub/remote-uma.js';
 import { downloadFile } from '../src/hub/download.js';
 import { modelPath, partialPath } from '../src/hub/models-dir.js';
@@ -28,8 +29,11 @@ beforeEach(async () => {
     'noumenalabs/large-uma': { 'large-cuda.uma': large },
     'noumenalabs/variants-uma': { 'f16/tiny-f16-cuda.uma': small, 'q8/tiny-q8-cuda.uma': other },
     'noumenalabs/gguf-only': {},
+    'noumenalabs/multi-uma': { 'tiny/tiny-cuda.uma': small, 'tiny/tiny-m4-metal.uma': small, 'tiny/tiny-m5-metal.uma': small },
+    'noumenalabs/metal-only': { 'tiny/tiny-m5-metal.uma': small },
   });
   vi.stubEnv('HF_ENDPOINT', hub.url);
+  vi.stubEnv('WARP_HUB_TARGET', 'cuda');
   vi.stubEnv('SIPP_MODELS_DIR', path.join(dir, 'models'));
 });
 afterEach(async () => { vi.unstubAllEnvs(); await hub.close(); await rm(dir, { recursive: true, force: true }); });
@@ -47,7 +51,7 @@ it('parses repository specs and lists only repositories with .uma files', async 
   // A models folder at a drive or filesystem root already ends with the separator.
   const root = path.parse(dir).root;
   expect(modelPath(root, 'noumenalabs/tiny-uma', 'tiny-cuda.uma')).toBe(path.join(root, 'noumenalabs', 'tiny-uma', 'tiny-cuda.uma'));
-  expect((await searchModels()).map(repo => repo.id).sort()).toEqual(['noumenalabs/large-uma', 'noumenalabs/tiny-uma', 'noumenalabs/variants-uma']);
+  expect((await searchModels()).map(repo => repo.id).sort()).toEqual(['noumenalabs/large-uma', 'noumenalabs/multi-uma', 'noumenalabs/tiny-uma', 'noumenalabs/variants-uma']);
   const { service: catalog } = await service();
   expect(await executeWarpCommand(['hub', 'tiny'], catalog, { cwd: dir })).toContain('noumenalabs/tiny-uma: tiny-cuda.uma');
   expect(await executeWarpCommand(['hub'], catalog, { cwd: dir })).toContain('Download one with /warp hub <org/repo>');
@@ -268,4 +272,65 @@ it('keeps two spaces between a long model or file name and the next column', asy
   await mkdir(path.dirname(long), { recursive: true });
   await writeFile(long, small);
   expect(await executeWarpCommand(['models'], catalog, { cwd: dir })).toMatch(/ 1 {3}qwen38-gsq-rco-iq3s-dflash2-cuda\.uma {2}0\.00 GiB/);
+});
+
+it('detects the build a host runs from its platform and Apple chip generation', () => {
+  expect(detectTarget({ platform: 'win32', arch: 'x64', cpu: 'AMD Ryzen 9 7950X' })).toBe('cuda');
+  expect(detectTarget({ platform: 'linux', arch: 'x64', cpu: 'Intel(R) Xeon(R)' })).toBe('cuda');
+  expect(detectTarget({ platform: 'linux', arch: 'arm64', cpu: '' })).toBeUndefined();
+  expect(detectTarget({ platform: 'darwin', arch: 'arm64', cpu: 'Apple M4' })).toBe('m4-metal');
+  expect(detectTarget({ platform: 'darwin', arch: 'arm64', cpu: 'Apple M4 Pro' })).toBe('m4-metal');
+  expect(detectTarget({ platform: 'darwin', arch: 'arm64', cpu: 'Apple M5 Max' })).toBe('m5-metal');
+  expect(detectTarget({ platform: 'darwin', arch: 'arm64', cpu: 'Apple M1' })).toBe('m4-metal');
+  expect(detectTarget({ platform: 'darwin', arch: 'arm64', cpu: 'Apple M2 Ultra' })).toBe('m4-metal');
+  expect(detectTarget({ platform: 'darwin', arch: 'x64', cpu: 'VirtualApple @ 2.50GHz' })).toBeUndefined();
+  expect(matchesTarget('qwen/qwen-m5-metal.uma', 'm5-metal')).toBe(true);
+  expect(matchesTarget('qwen/qwen-m5-metal.uma', 'm4-metal')).toBe(false);
+  expect(matchesTarget('qwen-cuda.uma', undefined)).toBe(false);
+  expect(buildName('qwen38/qwen38-gsq-m5-metal.uma')).toBe('qwen38-gsq');
+  expect(buildName('tiny-CUDA.uma')).toBe('tiny');
+  expect(buildName('plain.uma')).toBe('plain');
+});
+
+it("lists this host's builds by model name in Pi's hub menu and downloads the one picked", async () => {
+  const filename = path.join(dir, 'agent/extensions/warp.json');
+  let handler!: (args: string, ctx: ExtensionCommandContext) => Promise<void>;
+  const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
+  const pi = { on: (name: string, fn: (event: unknown, ctx: unknown) => Promise<void>) => { handlers.set(name, fn); }, registerProvider: vi.fn(), setModel: vi.fn(async () => true),
+    registerCommand: (_name: string, command: { handler: typeof handler }) => { handler = command.handler; } } as unknown as ExtensionAPI;
+  registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: () => new FakeRuntime() });
+  const menus: Array<{ title: string; options: string[] }> = [];
+  const select = vi.fn(async (title: string, options: string[]) => { menus.push({ title, options }); return options.find(option => option === 'large'); });
+  const notify = vi.fn();
+  const ctx = { cwd: dir, hasUI: true, mode: 'tui', isIdle: () => true, ui: { select, confirm: async () => true, notify, setStatus: vi.fn() } } as unknown as ExtensionCommandContext;
+  await handler('hub uma', ctx);
+  expect(menus[0]!.title).toBe('Hugging Face · "uma" in noumenalabs');
+  // `tiny` is a build in two repositories, so each is shown by its path.
+  expect(menus[0]!.options.sort()).toEqual(['large', 'noumenalabs/multi-uma/tiny/tiny-cuda.uma', 'noumenalabs/tiny-uma/tiny-cuda.uma', 'tiny-f16', 'tiny-q8']);
+  await vi.waitFor(() => expect(notify.mock.calls.some(call => String(call[0]).includes('Downloaded and verified large-cuda.uma'))).toBe(true), { timeout: 10_000 });
+  // The build was picked in the menu, so the download asks no variant question.
+  expect(menus).toHaveLength(1);
+  vi.stubEnv('WARP_HUB_TARGET', 'm4-metal');
+  await handler('hub metal', ctx);
+  expect(menus[1]!.title).toBe('Hugging Face · "metal" in noumenalabs (no matches)');
+  await handlers.get('session_shutdown')!({ type: 'session_shutdown', reason: 'quit' }, ctx);
+});
+
+it("lists and downloads only this host's build", async () => {
+  const { service: catalog } = await service();
+  const listed = async () => Object.fromEntries((await searchModels()).map(repo => [repo.id, repo.files]));
+  expect((await listed())['noumenalabs/multi-uma']).toEqual(['tiny/tiny-cuda.uma']);
+  expect(await listed()).not.toHaveProperty('noumenalabs/metal-only');
+  vi.stubEnv('WARP_HUB_TARGET', 'm5-metal');
+  expect((await listed())['noumenalabs/multi-uma']).toEqual(['tiny/tiny-m5-metal.uma']);
+  expect((await listed())['noumenalabs/metal-only']).toEqual(['tiny/tiny-m5-metal.uma']);
+  vi.stubEnv('WARP_HUB_TARGET', 'm4-metal');
+  expect(await listed()).not.toHaveProperty('noumenalabs/metal-only');
+  vi.stubEnv('WARP_HUB_TARGET', 'cuda');
+  // Several builds in one repository: the host's is chosen without asking.
+  expect(await executeWarpCommand(['hub', 'noumenalabs/multi-uma'], catalog, { cwd: dir })).toContain('Downloaded and verified tiny-cuda.uma');
+  await expect(executeWarpCommand(['hub', 'noumenalabs/multi-uma/tiny/tiny-m4-metal.uma'], catalog, { cwd: dir })).rejects.toThrow('built for a different machine; download noumenalabs/multi-uma/tiny/tiny-cuda.uma instead');
+  await expect(executeWarpCommand(['hub', 'noumenalabs/metal-only'], catalog, { cwd: dir })).rejects.toThrow('noumenalabs/metal-only has no build for this machine');
+  vi.stubEnv('WARP_HUB_TARGET', 'm3-metal');
+  await expect(searchModels()).rejects.toThrow('WARP_HUB_TARGET must be one of');
 });

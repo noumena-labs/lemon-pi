@@ -110,7 +110,7 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
           const picked = await ctx.ui.select(`Download which variant of ${label}?`, labels);
           return picked ? files[labels.indexOf(picked)] : undefined;
         },
-        confirm: message => ctx.ui.confirm('Download from Hugging Face', message),
+        confirm: message => ctx.ui.confirm('Download from Hugging Face?', message),
       } : {}),
     };
     notify(ctx, `Downloading ${label}. Progress shows in the footer; /warp hub cancel stops it and keeps the partial download.`);
