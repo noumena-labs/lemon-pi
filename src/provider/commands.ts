@@ -632,7 +632,7 @@ async function download(spec: string, rest: string[], service: WarpCatalogServic
   const verdict = fitVerdict(metadata, await hub.gpu?.().catch(() => undefined));
   const description = describeCandidate(candidate, metadata, verdict);
   if (verdict.level === 'refuse') throw new Error(description);
-  if (hub.confirm && !await hub.confirm(`Download ${gibibytes(candidate.file.size)}?\n${description}`)) return 'Download cancelled; nothing was downloaded.';
+  if (hub.confirm && !await hub.confirm(description)) return 'Download cancelled; nothing was downloaded.';
   const pulled = await pullCandidate(candidate, { ...(hub.signal ? { signal: hub.signal } : {}), ...(hub.progress ? { onProgress: hub.progress } : {}) });
   return `${pulled.reused ? 'Already downloaded' : 'Downloaded and verified'} ${path.basename(pulled.path)} (${gibibytes(candidate.file.size)}) to ${path.dirname(pulled.path)}. Set it up and use it with /warp models.`;
 }
