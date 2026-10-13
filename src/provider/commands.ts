@@ -2,7 +2,7 @@ import path from 'node:path';
 import { SettingsManager } from '@earendil-works/pi-coding-agent';
 import { catalogSettings, readCatalog, saveCatalog, newEntry, type CatalogDocument, type CatalogEntry, type CatalogSettings, type WarpCatalog } from './catalog.js';
 import { assertLocalArtifactPath, loadSettings, parseConfiguration, validateTuning } from './models.js';
-import { readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
+import { highIsDefault, readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
 import { defaultVramFraction, fitContext } from '../runtime/fitting.js';
 import { chooseTrial, currentGpuKey, measureTuning, readTuneRecords, saveTuneRecord, windowCandidates, type TuneOptions } from '../runtime/tune.js';
 import { modelSettings, tuningGuidance, tuningSummary } from './config-options.js';
@@ -442,6 +442,8 @@ export class WarpCatalogService {
       'Model (sealed in the UMA):',
       `  ${metadata.family}${metadata.sourceCheckpoint ? ` from ${metadata.sourceCheckpoint}` : ''} · revision ${metadata.modelRevision.slice(0, 16)} · build ${metadata.artifactIdentity.slice(0, 16)}`,
       `  tools ${metadata.tools ? 'yes' : 'no'} · thinking ${metadata.thinking ? metadata.thinkingSwitchable ? 'yes (can be turned off)' : 'yes (always on)' : 'no'} · continuation ${metadata.continues ? 'yes' : 'no'} · maximum context ${count(metadata.maximumContext)}`,
+      ...(metadata.reasoningEfforts ? [`  reasoning levels ${metadata.reasoningEfforts.join(', ')}${metadata.defaultReasoningEffort ? ` (default ${metadata.defaultReasoningEffort}${highIsDefault(metadata) ? ", Pi's high" : ''})` : ''}`] : []),
+      ...(metadata.bakedPrompts ? [`  baked prompt ${metadata.bakedPrompts.map(count).join(' / ')} tokens: a request that starts with it begins after it`] : []),
       ...(metadata.samplingDefaults ? [`  sampling defaults ${JSON.stringify(metadata.samplingDefaults)} (Warp decodes greedily)`] : []),
       ...(domains.length ? [`UMA tuning${entry.tunedOn ? ` (measured on ${entry.tunedOn})` : ''}:`,
         ...domains.map(([tunable]) => `  ${tunable.padEnd(15)} ${this.settingValue(id, tunable)} — ${tuningSummary(metadata, tunable)}`)] : []),

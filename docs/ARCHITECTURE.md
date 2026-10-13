@@ -21,7 +21,9 @@ capabilities are read from the formats sealed in the artifact's
 `model_interface.serving` record — the family its package declared — so an
 artifact without a tool-call family reports none and Pi's tool definitions are
 refused. Thinking output support and switchability are distinct. Pi high means
-model-default thinking, without graded effort, so Pi's thinking budgets are ignored.
+model-default thinking; Pi's lower levels are offered only where the artifact's
+template declares a level of that name (`thinking.efforts`), sent as the request's
+`reasoningEffort`, and Pi's thinking budgets are otherwise ignored.
 History is normalized as Pi's own providers do: images become Pi's omission
 placeholder, another model's reasoning becomes text, opaque signatures are dropped,
 and aborted or failed turns are left out. Only switchable artifacts offer

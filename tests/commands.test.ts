@@ -14,7 +14,7 @@ async function fixture(action: (state: { dir: string; filename: string; artifact
   const artifact = path.join(dir, 'Qwen model.uma');
   vi.stubEnv('SIPP_MODELS_DIR', path.join(dir, 'models'));
   try {
-    await writeUmaFixture(artifact, { family: 'qwen38-fixture', checkpoint: 'checkpoint-1', continues: true, tools: true,
+    await writeUmaFixture(artifact, { family: 'qwen38-fixture', checkpoint: 'checkpoint-1', continues: true, tools: true, thinking: true, efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'xhigh', bakedPrompts: [1213],
       sampling: { temperature: 1, top_k: 0, top_p: 0.95 },
       tuning: { kv_format: { minimum: 0, maximum: 1, default: 0 }, mtp_rows: { minimum: 4, maximum: 4, default: 4 }, window: { minimum: 16, maximum: 64, default: 16 } } });
     // A fitted window grows with the decode window and with q8 KV, the way a real fit would change.
@@ -119,7 +119,10 @@ it('configures the selected model without naming it, and another one with --mode
   await expect(executeWarpCommand(['config', 'toString'], service, env)).rejects.toThrow('Unknown setting toString');
   await expect(executeWarpCommand(['config', 'preset', 'constructor'], service, env)).rejects.toThrow('Unknown preset constructor');
   await expect(executeWarpCommand(['prefs', 'constructor'], service, env)).rejects.toThrow('Unknown preference constructor');
-  expect(await executeWarpCommand(['config', 'details'], service, env)).toContain('Pi model ID: warp/qwen38-fixture (for /model and scripts)');
+  const details = await executeWarpCommand(['config', 'details'], service, env);
+  expect(details).toContain('Pi model ID: warp/qwen38-fixture (for /model and scripts)');
+  expect(details).toContain('baked prompt 1,213 tokens');
+  expect(details).toContain("reasoning levels low, medium, xhigh (default xhigh, Pi's high)");
   const setDefault = vi.fn(async () => {});
   expect(await executeWarpCommand(['config', 'default'], service, { ...env, setDefault })).toBe('Pi now starts with qwen38-fixture.');
   await expect(executeWarpCommand(['config', 'load'], service, env)).rejects.toThrow('runs inside Pi');

@@ -2,6 +2,9 @@ export interface WarpCapabilities {
   tools: boolean;
   thinking: boolean;
   thinkingSwitchable?: boolean;
+  /** The levels the artifact's template takes for how hard a turn reasons (`low`, `medium`, …), and the one it renders by default. */
+  reasoningEfforts?: string[];
+  defaultReasoningEffort?: string;
 }
 
 export interface WarpModel {

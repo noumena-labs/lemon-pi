@@ -4,6 +4,7 @@ import path from 'node:path';
 import { expect, it } from 'vitest';
 import { readConfiguration, compactionSettings, responseReserve, toPiModel } from '../src/provider/models.js';
 import { model } from './fixtures.js';
+import { namedEffort } from '../src/runtime/uma.js';
 import { writeUmaFixture, umaFixture } from './uma-fixture.js';
 
 const writeOne = (filename: string, entry: Record<string, unknown>) => writeFile(filename, JSON.stringify({ version: 2, models: [entry] }));
@@ -85,6 +86,31 @@ it('offers tools and reasoning exactly when the artifact sealed their formats', 
     expect(declared.capabilities).toEqual({ tools: true, thinking: true, thinkingSwitchable: true });
     // Reasoning is on or off; there is no graded effort to select.
     expect(toPiModel(declared)).toMatchObject({ reasoning: true, thinkingLevelMap: { minimal: null, low: null, medium: null } });
+  } finally { if (!path.basename(dir).startsWith('pi-warp-uma-')) throw new Error('Unsafe cleanup'); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('offers the reasoning levels the artifact\'s template declares, with Pi\'s high as its default', async () => {
+  const { getSupportedThinkingLevels } = await import('@earendil-works/pi-ai');
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-uma-'));
+  const config = path.join(dir, 'warp.json'), artifact = path.join(dir, 'model.uma');
+  try {
+    await writeOne(config, { artifactPath: artifact, contextWindow: 4096 });
+    await writeUmaFixture(artifact, { tools: true, thinking: true, efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'xhigh' });
+    const declared = (await readConfiguration(config)).model;
+    expect(declared.capabilities).toEqual({ tools: true, thinking: true, thinkingSwitchable: true, reasoningEfforts: ['low', 'medium', 'xhigh'], defaultReasoningEffort: 'xhigh' });
+    expect(toPiModel(declared)).toMatchObject({ thinkingLevelMap: { off: 'off', minimal: null, low: 'low', medium: 'medium' } });
+    // xhigh is the template's default, which Pi's high already selects.
+    expect(getSupportedThinkingLevels(toPiModel(declared))).toEqual(['off', 'low', 'medium', 'high']);
+    // A template with its own `high`: Pi's high names it, and the default is reachable by its own name.
+    await writeUmaFixture(artifact, { tools: true, thinking: true, efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' });
+    const named = (await readConfiguration(config)).model;
+    expect(toPiModel(named)).toMatchObject({ thinkingLevelMap: { low: 'low', medium: 'medium' } });
+    expect(getSupportedThinkingLevels(toPiModel(named))).toEqual(['off', 'low', 'medium', 'high']);
+    expect(namedEffort(named.capabilities, 'high')).toBe('high');
+    expect(namedEffort(declared.capabilities, 'high')).toBeUndefined();
+    expect(namedEffort(declared.capabilities, 'xhigh')).toBeUndefined();
+    await writeUmaFixture(artifact, { tools: true, thinking: true, efforts: ['low', 'medium', 'xhigh'], defaultEffort: 'max' });
+    await expect(readConfiguration(config)).rejects.toThrow('Invalid UMA default reasoning effort');
   } finally { if (!path.basename(dir).startsWith('pi-warp-uma-')) throw new Error('Unsafe cleanup'); await rm(dir, { recursive: true, force: true }); }
 });
 
