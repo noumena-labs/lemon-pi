@@ -146,8 +146,10 @@ export type ChatInput = readonly ChatMessage[] | {
   readonly messages: readonly ChatMessage[]
   /** Tools offered to the model. Served by local endpoints whose model can call tools: a GGUF whose chat template renders tool calls, or a UMA whose package declared a tool-call family. A call to a tool that was not offered comes back as a call, for the caller to refuse. Gateway and provider endpoints do not forward them. */
   readonly tools?: readonly ToolDefinition[]
-  /** `false` has a local model answer without reasoning first, where its chat template supports that; omit for the model's own default. */
+  /** `false` has a local model answer without reasoning first, where its chat template supports that; omit for the model's own default. A UMA that reasons and cannot turn it off refuses `false`. */
   readonly reasoning?: boolean
+  /** How hard a reasoning turn reasons: the level a local model's chat template reads as its `reasoning_effort` (`low`, `medium`, …); omit for the template's default. A UMA refuses a level its package did not declare. Refused with `reasoning: false`. */
+  readonly reasoningEffort?: string
   readonly media?: readonly Buffer[]
 }
 
@@ -477,7 +479,8 @@ export declare function warpDeviceBudget(runtime?: NativeRuntimeConfig | undefin
 /**
  * Return what this build's Warp engine supports beyond loading and generating UMA models: empty
  * without a Warp engine. `deployment-tuning` means
- * `runtime.warp.tuning` reaches the engine; `device-budget` means `warpDeviceBudget()` exists.
+ * `runtime.warp.tuning` reaches the engine; `device-budget` means `warpDeviceBudget()` exists;
+ * `reasoning-effort` means a chat's `reasoningEffort` reaches the artifact's template.
  */
 export declare function warpFeatures(): Array<string>
 
