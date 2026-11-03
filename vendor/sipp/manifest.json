@@ -1,8 +1,8 @@
 {
   "schema": 2,
-  "sourceRevision": "3d35e38526845f265951915853feea310ac42d9e",
+  "sourceRevision": "8b1e67963d5688defd4e577541f04374b1ab8310",
   "sourceDirty": false,
-  "sourceStateRecordedAt": "2026-10-14T15:47:48.754Z",
+  "sourceStateRecordedAt": "2026-11-03T03:57:27.316Z",
   "importMode": "restaged",
   "provenanceNote": "Source checkout state recorded at import; not proof of binary build revision.",
   "targets": [
