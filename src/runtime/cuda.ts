@@ -131,7 +131,8 @@ export function otherCudaToolkits(platform: NodeJS.Platform = process.platform, 
 
 /**
  * Why the CUDA 13 libraries could not be found, naming any other installed CUDA that cannot stand in for them
- * and, when there is one, why lemon-pi's install could not download them.
+ * and, when there is one, why lemon-pi's install could not download them. A driver unable to run CUDA 13 is
+ * reported on its own first (`cudaDriverProblem`), so this message does not repeat it.
  */
 export function cudaMissingMessage(platform: NodeJS.Platform = process.platform, others = otherCudaToolkits(platform), blocker?: string): string {
   const missing = platform === 'win32'
@@ -142,7 +143,19 @@ export function cudaMissingMessage(platform: NodeJS.Platform = process.platform,
     : '';
   // lemon-pi's npm install script downloads them; pnpm, bun and ignore-scripts skip it.
   const remedy = blocker ? `${blocker} Or install` : 'Reinstall lemon-pi with npm to download them (pi install npm:@sipphq/lemon-pi), or install';
-  return `Warp needs ${missing}.${found} ${remedy} the CUDA 13 toolkit (NVIDIA driver ${minimumDriverMajor} or newer), then start Pi again.`;
+  return `Warp needs ${missing}.${found} ${remedy} the CUDA 13 toolkit, then start Pi again.`;
+}
+
+/**
+ * Why the NVIDIA driver cannot run CUDA 13, or undefined when it can. A driver whose version is unknown is let
+ * through; whatever else is missing is reported separately.
+ */
+export function cudaDriverProblem(driver: NvidiaDriver | undefined): string | undefined {
+  if (!driver) return `Warp needs an NVIDIA driver ${minimumDriverMajor} or newer to run CUDA 13, and no NVIDIA driver was found. Install the NVIDIA driver, then start Pi again.`;
+  if (driver.major !== undefined && driver.major < minimumDriverMajor) {
+    return `Warp needs NVIDIA driver ${minimumDriverMajor} or newer to run CUDA 13, but this machine has driver ${driver.version}. Update the NVIDIA driver, then start Pi again.`;
+  }
+  return undefined;
 }
 
 /** The installed NVIDIA driver: its version where nvidia-smi reports one, `{}` when only its library shows it is there. */

@@ -7,7 +7,7 @@ import path from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
-  cudaDownloadBlocker, cudaLinuxLibraries, cudaPlatform, cudaMissingMessage, cudaRuntimeDll, installCudaBundle, locateCuda, nvidiaDriver,
+  cudaDownloadBlocker, cudaDriverProblem, cudaLinuxLibraries, cudaPlatform, cudaMissingMessage, cudaRuntimeDll, installCudaBundle, locateCuda, nvidiaDriver,
   otherCudaToolkits, prepareCudaRuntime, readyCudaBundle, type CudaBundle,
 } from '../src/runtime/cuda.js';
 
@@ -65,10 +65,21 @@ it('explains that another CUDA major cannot stand in for CUDA 13, and why none w
   expect(otherCudaToolkits('linux', {}, () => ['cuda', 'cuda-12.4', 'cuda-13.0', 'bin'])).toEqual(['CUDA 12.4']);
   expect(cudaMissingMessage('linux', ['CUDA 12.4'])).toBe('Warp needs the CUDA 13 libraries (libcudart.so.13, libcublasLt.so.13, libcublas.so.13), '
     + 'which are neither on the loader path nor in an installed CUDA toolkit. Found CUDA 12.4, but CUDA libraries only serve their own major version; '
-    + 'CUDA 13 installs beside it. Reinstall lemon-pi with npm to download them (pi install npm:@sipphq/lemon-pi), or install the CUDA 13 toolkit '
-    + '(NVIDIA driver 580 or newer), then start Pi again.');
-  expect(cudaMissingMessage('win32', [], 'No NVIDIA driver was found; install one (580 or newer).')).toContain(
-    `the CUDA 13 runtime (${cudaRuntimeDll}), which is neither on PATH nor in an installed CUDA toolkit. No NVIDIA driver was found; install one (580 or newer). Or install the CUDA 13 toolkit`);
+    + 'CUDA 13 installs beside it. Reinstall lemon-pi with npm to download them (pi install npm:@sipphq/lemon-pi), or install the CUDA 13 toolkit, '
+    + 'then start Pi again.');
+  expect(cudaMissingMessage('win32', [], 'This lemon-pi release has no CUDA 13.0.3 download for win32-x64.')).toBe(
+    `Warp needs the CUDA 13 runtime (${cudaRuntimeDll}), which is neither on PATH nor in an installed CUDA toolkit. `
+    + 'This lemon-pi release has no CUDA 13.0.3 download for win32-x64. Or install the CUDA 13 toolkit, then start Pi again.');
+  expect(cudaMissingMessage('win32', [])).not.toMatch(/driver/i);
+});
+
+it('reports a driver unable to run CUDA 13 on its own, naming its version', () => {
+  expect(cudaDriverProblem({ version: '576.88', major: 576 })).toBe(
+    'Warp needs NVIDIA driver 580 or newer to run CUDA 13, but this machine has driver 576.88. Update the NVIDIA driver, then start Pi again.');
+  expect(cudaDriverProblem(undefined)).toBe(
+    'Warp needs an NVIDIA driver 580 or newer to run CUDA 13, and no NVIDIA driver was found. Install the NVIDIA driver, then start Pi again.');
+  for (const driver of [{ version: '580.65', major: 580 }, { version: '591.59', major: 591 }, {}]) expect(cudaDriverProblem(driver)).toBeUndefined();
+  expect(cudaDriverProblem({ version: '576.88', major: 576 })).not.toMatch(/runtime|cublas|toolkit/i);
 });
 
 it('reads the NVIDIA driver, and downloads only for a driver that runs CUDA 13', () => {
