@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { NativeRuntimeConfig } from '@sipphq/sipp-server';
-import { cudaDownloadBlocker, cudaMissingMessage, nvidiaDriver, otherCudaToolkits, prepareCudaRuntime } from './cuda.js';
+import { cudaDownloadBlocker, cudaDriverProblem, cudaMissingMessage, nvidiaDriver, otherCudaToolkits, prepareCudaRuntime } from './cuda.js';
 import { sippStoreDir } from './paths.js';
 
 export type SippNative = typeof import('@sipphq/sipp-server');
@@ -40,7 +40,14 @@ export async function loadSipp(backend: 'cuda' | 'metal' = process.platform === 
     const module = await import(pathToFileURL(entry).href);
     return ('default' in module ? module.default : module) as SippNative;
   } catch (error) {
-    if (!reachable) throw new Error(cudaMissingMessage(process.platform, otherCudaToolkits(), cudaDownloadBlocker(nvidiaDriver())), { cause: error });
+    if (backend === 'cuda') {
+      // A driver too old for CUDA 13 is the first thing to fix, and the reason lemon-pi's install did not download
+      // CUDA 13; it is reported alone. With a working driver, missing CUDA libraries are reported next.
+      const driver = nvidiaDriver();
+      const problem = cudaDriverProblem(driver)
+        ?? (reachable ? undefined : cudaMissingMessage(process.platform, otherCudaToolkits(), cudaDownloadBlocker(driver)));
+      if (problem) throw new Error(problem, { cause: error });
+    }
     throw error;
   }
 }
