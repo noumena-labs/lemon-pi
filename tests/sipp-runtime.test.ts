@@ -4,14 +4,17 @@ import type { WarpConfiguration } from '../src/provider/models.js';
 import type { WarpRequest } from '../src/runtime/types.js';
 const configuration: WarpConfiguration = { artifactPath: 'fixture.uma', backend: 'cuda', model: { id: 'revision', contextWindow: 8192, capabilities: { tools: false, thinking: false } }, metadata: { family: 'fixture', modelRevision: 'revision', artifactIdentity: 'build', backend: 'cuda', maximumContext: 32768, weightBytes: 4096, tools: false, thinking: false, continues: false, tuningDomains: {} } };
 const request: WarpRequest = { model: 'revision', systemPrompt: 'system', tools: [], messages: [{ role: 'user', content: [{ type: 'text', text: 'hello' }] }, { role: 'assistant', content: [{ type: 'text', text: 'hi' }] }, { role: 'user', content: [{ type: 'text', text: 'again' }] }] };
-function harness(config: WarpConfiguration = configuration, features = ['reasoning-effort']) {
+function harness(config: WarpConfiguration = configuration) {
   const cancel = vi.fn(), remove = vi.fn(async () => {}), local = vi.fn(() => ({}));
   const addModel = vi.fn(async () => ({ id: 'managed' })), add = vi.fn(async () => ({}));
   type Response = { text: string; thinking?: string; toolCalls?: { id: string; name: string; arguments: Record<string, unknown> }[]; finishReason: string; usage: { outputTokens: number } };
   type Run = { cancel: typeof cancel; response: Promise<Response>; tokens: AsyncIterable<{ kind?: string; text: string }> };
   const chat = vi.fn((_input: unknown, _options?: unknown): Run => ({ cancel, response: Promise.resolve({ text: 'hello!', thinking: '', toolCalls: [], finishReason: 'stop', usage: { outputTokens: 2 } }), tokens: (async function* () { yield { kind: 'text', text: 'hello' }; })() }));
   const prepareChat = vi.fn(async (_input: unknown, _options?: unknown) => ({ inputTokens: 100, outputTokens: 1, contextWindow: 8192, fits: true }));
-  const native = { SippClient: class { models = { add: addModel }; add = add; remove = remove; chat = chat; prepareChat = prepareChat; }, Endpoint: { local }, getActiveBackend: () => 'cuda', warpFeatures: () => features } as unknown as SippModule;
+  // A Linux card with room for the fixture: Sipp's own budget stands, so a load states none.
+  const native = { SippClient: class { models = { add: addModel }; add = add; remove = remove; chat = chat; prepareChat = prepareChat; }, Endpoint: { local }, getActiveBackend: () => 'cuda',
+    backendObservabilityJson: () => JSON.stringify({ devices: [{ type: 'GPU', name: 'CUDA0', description: 'Fixture GPU' }] }),
+    warpDeviceBudget: () => ({ ordinal: 0, freeBytes: 2 ** 30, totalBytes: 2 ** 30, evictable: false, budgetBytes: 2 ** 29 }) } as unknown as SippModule;
   const load = vi.fn(async () => native);
   return { runtime: new SippWarpRuntime(config, load), load, native, cancel, remove, local, addModel, add, chat, prepareChat };
 }
@@ -177,17 +180,6 @@ it('names the template level Pi asked for, and leaves Pi\'s high to the template
   await h.runtime.dispose();
 });
 
-it('refuses a level a Sipp build cannot apply rather than rendering the default under its name', async () => {
-  const levels: WarpConfiguration = { ...declaring, model: { ...declaring.model, capabilities: { tools: true, thinking: true, thinkingSwitchable: true, reasoningEfforts: ['low', 'medium', 'xhigh'], defaultReasoningEffort: 'xhigh' } } };
-  const h = harness(levels, []);
-  const options = { signal: new AbortController().signal, onEvent: vi.fn() };
-  await expect(h.runtime.generate({ ...request, thinking: 'low' }, options)).rejects.toThrow('cannot apply reasoning level low');
-  expect(h.chat).not.toHaveBeenCalled();
-  // The default needs nothing from the build.
-  await h.runtime.generate({ ...request, thinking: 'high' }, options);
-  expect(h.chat).toHaveBeenCalledTimes(1);
-  await h.runtime.dispose();
-});
 
 it('names no level for an artifact whose template declares none', async () => {
   const h = harness(declaring);
@@ -252,4 +244,40 @@ it('registers through the shared model store, warms once, and rebinds without re
   expect(h.add).toHaveBeenCalledTimes(1);
   expect(() => h.runtime.rebind({ ...configuration.model, contextWindow: 4096 })).toThrow('keep its loaded window');
   await h.runtime.dispose();
+});
+it('fits a pending window at load within the budget the GPU reserve leaves, and refuses weights that cannot fit', async () => {
+  const gib = 2 ** 30, signal = new AbortController().signal;
+  // A 16 GiB desktop card with 1.5 GiB in use: Sipp would keep a sixth free; Warp keeps 1 GiB.
+  const desktop = (native: SippModule) => Object.assign(native, {
+    backendObservabilityJson: () => JSON.stringify({ devices: [{ type: 'GPU', name: 'CUDA0', description: 'Desktop GPU', memoryTotalBytes: 16 * gib, memoryFreeBytes: 14.5 * gib }] }),
+    warpDeviceBudget: () => ({ ordinal: 0, freeBytes: 14.5 * gib, totalBytes: 16 * gib, evictable: true, budgetBytes: 0 }) });
+  const pending: WarpConfiguration = { ...configuration, vramFraction: 0.5, pendingFit: true, metadata: { ...configuration.metadata, weightBytes: 12 * gib } };
+  const h = harness(pending);
+  desktop(h.native);
+  const onFitted = vi.fn();
+  const runtime = new SippWarpRuntime(pending, h.load, { onFitted });
+  h.prepareChat.mockResolvedValueOnce({ inputTokens: 1, outputTokens: 1, contextWindow: 6144, fits: true });
+  await runtime.warm(signal);
+  // No window is stated: Sipp fits the largest in the weights plus half of what they leave, capped at free less 1 GiB.
+  expect(h.local).toHaveBeenCalledWith({ id: 'managed' }, { runtime: { warp: { kv_cache_bytes: 0, device_memory_bytes: 13.5 * gib } } });
+  expect(onFitted).toHaveBeenCalledWith(6144);
+  // The loaded runtime now serves the fitted window, so the saved entry rebinds to it.
+  expect(() => runtime.rebind({ ...pending.model, contextWindow: 6144 })).not.toThrow();
+  await runtime.dispose();
+  // A stated window takes the whole budget.
+  const stated = harness({ ...configuration, metadata: { ...configuration.metadata, weightBytes: 12 * gib } });
+  desktop(stated.native);
+  await stated.runtime.warm(signal);
+  expect(stated.local).toHaveBeenCalledWith({ id: 'managed' }, { runtime: { context: { n_ctx: 8192 }, warp: { kv_cache_bytes: 0, device_memory_bytes: 13.5 * gib } } });
+  await stated.runtime.dispose();
+  // Weights that do not fit are refused before anything loads, with where the memory goes.
+  const big = harness({ ...configuration, metadata: { ...configuration.metadata, weightBytes: 14 * gib } });
+  desktop(big.native);
+  await expect(big.runtime.warm(signal)).rejects.toThrow(/Not enough free GPU memory to load the model\. Desktop GPU 16\.00 GiB: in use 1\.50 GiB · reserve 1\.00 GiB · weights 14\.00 GiB → 0\.50 GiB short/);
+  expect(big.addModel).not.toHaveBeenCalled();
+  // Sipp's own refusal in bytes is explained the same way.
+  const tight = harness({ ...configuration, metadata: { ...configuration.metadata, weightBytes: 12 * gib } });
+  desktop(tight.native);
+  tight.add.mockRejectedValueOnce(new Error('a 8192-position session needs 2000000000 device bytes and 1500000000 remain'));
+  await expect(tight.runtime.warm(signal)).rejects.toThrow(/does not fit the GPU memory Warp may use[\s\S]*1\.50 GiB left for the context window[\s\S]*needs 2000000000 device bytes/);
 });

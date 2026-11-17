@@ -36,13 +36,13 @@ npm downloads only the runtime for your platform. To install for the current pro
 3. lemon-pi reads the model's details (a few MB, not the weights) and shows whether it fits your GPU.
    Confirm to download. The download runs in the background with progress in Pi's footer; you can keep
    working.
-4. Type `/warp models` and pick the downloaded file. lemon-pi fits the context window to your GPU (it
-   loads the model once to measure) and switches Pi to it.
-5. Chat. The model loads in the background as soon as it is selected; the footer shows
+4. When the download finishes, lemon-pi sets the model up and switches Pi to it. It loads in the
+   background, fitting the context window to your GPU on this first load; the footer shows
    `Warp · <model> · loaded` when it is ready.
+5. Chat.
 
-Next time Pi starts, pick the model with `/warp models` or `/model`, or make it the default with
-`/warp config default`.
+Every downloaded model is listed in Pi's `/model`. Next time Pi starts, pick one there or with
+`/warp models`, or make it the default with `/warp config default`.
 
 ## Everyday commands
 
@@ -51,16 +51,16 @@ names as you type.
 
 | Command | What it does |
 | --- | --- |
-| `/warp models` | List your models and downloaded files; pick one to use it |
+| `/warp models` | List your models and their state; pick one to use it (Pi's `/model` lists them too) |
 | `/warp hub` | Browse `.uma` models on Hugging Face |
 | `/warp hub <org/repo>` | Download a model (`/warp hub cancel` stops it; run it again to resume) |
-| `/warp config` | Settings of the model in use: context window, GPU memory share, presets |
+| `/warp config` | Settings: the model in use (context window, GPU memory share, presets) and global ones |
 | `/warp config load` / `unload` | Load the model now, or free its GPU memory |
 | `/warp config default` | Make it the model Pi starts with |
 | `/warp info` | What is loaded, context use and the last request's speed |
 | `/warp models unlist <model>` | Take a model off the list; its file stays on disk |
 | `/warp models delete <model>` | Delete a downloaded model from disk |
-| `/warp prefs` | Where models are stored, and when models preload |
+| `/warp config global` | Settings for all models: when models preload, where they are stored, GPU reserve |
 | `/warp help` | The full command reference |
 
 `<model>` can be a list number, a name, a file name, or a unique part of one.
@@ -68,7 +68,7 @@ names as you type.
 ## Where things are kept
 
 - **Downloaded models:** `~/.sipp/models/<org>/<repo>/<file>.uma`. Change the folder with
-  `/warp prefs models-dir <path>` or the `SIPP_MODELS_DIR` environment variable.
+  `/warp config models-dir <path>` or the `SIPP_MODELS_DIR` environment variable.
 - **Model settings:** `~/.pi/agent/extensions/warp.json` (`/warp info` prints the exact path).
 - **Compaction limits:** lemon-pi keeps `compaction.modelOverrides` for each Warp model in
   `~/.pi/agent/settings.json` sized to its context window, so Pi can compact a long conversation even in a
@@ -99,8 +99,10 @@ remove the models folder yourself.
   or `LEMON_PI_SKIP_CUDA_DOWNLOAD=1` to skip it and install the CUDA 13 toolkit yourself.
 - **A model "needs attention"**: `/warp models` says why and which command fixes it — usually a moved
   or deleted file that `/warp hub` can download again.
-- **Out of GPU memory**: close other GPU programs, or give the model a smaller share with
-  `/warp config preset context` or `/warp config vram 0.5`.
+- **Not enough free GPU memory**: the message (and `/warp info`) shows what other programs use, the
+  reserve lemon-pi keeps free, the model's weights and what is left. Close other GPU programs, lower the
+  reserve with `/warp config gpu-reserve 512MiB` (1 GiB by default on Windows), or give the context a
+  smaller share with `/warp config vram 0.5`.
 - **Hugging Face rate limits or a mirror**: set `HF_ENDPOINT` to the mirror's URL.
 
 `/warp info` shows anything that blocks loading.

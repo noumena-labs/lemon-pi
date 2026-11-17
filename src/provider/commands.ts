@@ -3,11 +3,11 @@ import { SettingsManager } from '@earendil-works/pi-coding-agent';
 import { catalogSettings, readCatalog, saveCatalog, newEntry, type CatalogDocument, type CatalogEntry, type CatalogSettings, type WarpCatalog } from './catalog.js';
 import { assertLocalArtifactPath, loadSettings, parseConfiguration, validateTuning } from './models.js';
 import { highIsDefault, readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
-import { defaultVramFraction, fitContext } from '../runtime/fitting.js';
+import { defaultVramFraction } from '../runtime/fitting.js';
 import { chooseTrial, currentGpuKey, measureTuning, readTuneRecords, saveTuneRecord, windowCandidates, type TuneOptions } from '../runtime/tune.js';
 import { modelSettings, tuningGuidance, tuningSummary } from './config-options.js';
 import { modelsDir } from '../runtime/paths.js';
-import type { GpuInfo } from '../runtime/sipp.js';
+import { evictableReserveBytes, type GpuInfo } from '../runtime/sipp.js';
 import type { UmaFile } from '../hub/hf-api.js';
 import type { DownloadProgress } from '../hub/download.js';
 import { deleteArtifact, insideModelsDir, listLocalModels, readSidecar } from '../hub/models-dir.js';
@@ -16,31 +16,43 @@ import { describeCandidate, fitVerdict, hubText, previewCandidate, pullCandidate
 
 /**
  * The `/warp` subcommands, in menu order. Three jobs lead: select a local model, find models on Hugging
- * Face, and adjust the selected model. `more` marks those that take further arguments.
+ * Face, and adjust settings. `more` marks those that take further arguments.
  */
 export const warpSubcommands: ReadonlyArray<{ name: string; summary: string; more: boolean }> = [
-  { name: 'models', summary: 'Select a local model', more: true },
+  { name: 'models', summary: 'Manage local models (pick one with /model)', more: true },
   { name: 'hub', summary: 'Find and download models from Hugging Face', more: true },
-  { name: 'config', summary: 'Settings of the selected model', more: true },
-  { name: 'info', summary: 'Status and last-request speed', more: false },
-  { name: 'prefs', summary: 'Preload and models folder', more: true },
+  { name: 'config', summary: 'Settings: the selected model, and global ones', more: true },
+  { name: 'info', summary: 'Status, GPU memory and last-request speed', more: false },
   { name: 'help', summary: 'Command reference', more: false },
 ];
 
-export const warpUsage = `Warp — local .uma models
-  /warp                         Open the Warp menu
-  /warp models [<model>]        Select a local model (by number, name or file)
-  /warp models add <file.uma>   Set up a local file · models unlist <model>
-  /warp models delete <model>   Delete a downloaded model from disk
-  /warp hub [<query>]           Find .uma models on Hugging Face (noumenalabs)
-  /warp hub <org/repo>          Download one into the models folder · hub cancel
-  /warp config [<setting> [<value> | reset]]   Settings of the selected model
-  /warp config load | unload | default | details
-  /warp config tune             Measure decode windows on this GPU; keep the fastest
+export const warpUsage = `Warp — local .uma models. Pi's /model lists every Warp model; /warp manages them.
+
+Models
+  /warp models                       List local models and their state
+  /warp models <model>               Use a model (by number, name or file)
+  /warp models add <file.uma>        Set up a .uma file from anywhere
+  /warp models unlist <model>        Take a model off the list; its file is kept
+  /warp models delete <model>        Delete a downloaded model from disk
+
+Hugging Face
+  /warp hub [<query>]                Find .uma models (noumenalabs)
+  /warp hub <org/repo>               Download one; it is set up and selected when it finishes
+  /warp hub cancel                   Stop the running download (the partial file is kept)
+
+Settings
+  /warp config                       The selected model's settings and the global ones
+  /warp config <setting> [<value> | reset]
+  /warp config global                Global settings: preload, models-dir, gpu-reserve
+  /warp config load | unload         Load the model now (fitting its window), or free the GPU
+  /warp config tune                  Measure decode windows on this GPU; keep the fastest
   /warp config preset speed | context | default
-  /warp info                    Status of the selected model and the last request
-  /warp prefs                   Preload and models folder
-Commands act on the model Pi is using; --model <model> names another for config.
+  /warp config default | details     Make it Pi's startup model · show its metadata
+  --model <model> configures a model other than the selected one.
+
+Status
+  /warp info                         The selected model, GPU memory, last request
+
 Any subcommand without arguments opens a menu. From a shell: lemon-pi <command>.`;
 
 /** Pi's startup model, saved in the agent directory's settings.json. */
@@ -50,21 +62,37 @@ export async function saveStartupDefault(cwd: string, agentDir: string, id: stri
   if (settings.drainErrors().length) throw new Error('Pi could not save the startup default');
 }
 
-export const prefDescriptions: Record<string, string> = {
-  preload: 'When the selected Warp model starts loading before its first prompt: tui (default; in the interactive terminal), always (also in RPC and print modes), or off (on the first prompt).',
-  'models-dir': 'Where /warp hub stores downloaded models. SIPP_MODELS_DIR overrides it; the default is ~/.sipp/models.',
-};
 export const preloadModes: Record<string, string> = {
   tui: 'in the interactive terminal (default)',
   always: 'also in RPC and print modes',
   off: 'on the first prompt only',
 };
+const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
+/** Settings that apply to every model, saved under `settings` in warp.json. */
+export const globalSettings: Record<string, { summary: string; what: string; defaults: string; allowed: string }> = {
+  preload: {
+    summary: 'when the selected model loads',
+    what: 'When the selected Warp model starts loading before its first prompt: tui (in the interactive terminal), always (also in RPC and print modes), or off (on the first prompt).',
+    defaults: 'tui', allowed: 'tui, always or off',
+  },
+  'models-dir': {
+    summary: 'where downloads are stored',
+    what: "Where /warp hub stores downloaded models; every complete .uma there is listed in Pi's /model. SIPP_MODELS_DIR overrides it.",
+    defaults: '~/.sipp/models', allowed: 'a folder',
+  },
+  'gpu-reserve': {
+    summary: 'GPU memory left free for other apps',
+    what: 'GPU memory Warp leaves free beside a loaded model, taken from what is free when it loads (memory other applications already use is not counted again). Less reserve fits larger models and windows; too little lets Windows page the model out when other applications grow, which slows decode sharply.',
+    defaults: `auto: ${gib(evictableReserveBytes)} on a Windows desktop GPU, Sipp's own reserve elsewhere`, allowed: 'auto, or a size of at least 512MiB such as 768MiB or 1GiB',
+  },
+};
+export const globalSettingNames = Object.keys(globalSettings);
 export const settingNames = Object.keys(modelSettings);
 
 /** A record's own entry. Setting names are typed by people, and `constructor` must not find Object's. */
 const own = <T>(record: Record<string, T>, key: string): T | undefined => Object.hasOwn(record, key) ? record[key] : undefined;
 const count = (value: number) => value.toLocaleString('en-US');
-const gibibytes = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
+const gibibytes = gib;
 /** A name column as wide as its longest name, with two spaces before the next column. */
 export const columnWidth = (names: string[], minimum = 16) => Math.max(minimum, ...names.map(name => name.length + 2));
 
@@ -73,7 +101,8 @@ export function modelStatus(catalog: WarpCatalog, index: number, loaded?: string
   const entry = catalog.document.models[index]!;
   const config = catalog.configurations.find(value => value.model.id === entry.id);
   if (!config) return `needs attention: ${catalog.errors.find(value => value.index === index)?.message ?? 'unavailable'}`;
-  return `${config.model.id === loaded ? 'loaded · ' : ''}context ${count(config.model.contextWindow)} · ${path.basename(entry.artifactPath)}`;
+  const window = config.pendingFit ? 'context fitted at first load' : `context ${count(config.model.contextWindow)}`;
+  return `${config.model.id === loaded ? 'loaded · ' : ''}${window} · ${path.basename(entry.artifactPath)}`;
 }
 
 export function tokenizeWarpArguments(input: string): string[] {
@@ -121,9 +150,9 @@ export interface ModelChanges { context?: number; vram?: number; artifactPath?: 
 
 /** Named sets of load settings, applied as ordinary edits: nothing is resolved at load. */
 export const presets = {
-  speed: 'fastest decode: pool off, f16 KV, and the decode window /warp config tune measured fastest on this GPU',
-  context: 'largest window: all the GPU memory Warp may use, pool off, and q8_0 KV where the UMA offers it (can change output)',
-  default: 'defaults: vram 0.75, pool off, 1 GiB host memory, and the UMA defaults for every tunable',
+  speed: 'fastest decode: prefix pool off, f16 KV, and the decode window /warp config tune measured fastest on this GPU',
+  context: 'largest window: all the GPU memory Warp may use, prefix pool off, and q8_0 KV where the UMA offers it (can change output)',
+  default: 'defaults: vram 0.75, prefix pool off, 1 GiB host memory, and the UMA defaults for every tunable',
 } as const;
 export type PresetName = keyof typeof presets;
 
@@ -137,7 +166,7 @@ export function tuningValues(name: string, domain: { minimum: number; maximum: n
 function withoutDefaults(tuning: Record<string, number>, metadata: UmaMetadata): Record<string, number | null> {
   return Object.fromEntries(Object.entries(tuning).map(([name, value]) => [name, metadata.tuningDomains[name]?.default === value ? null : value]));
 }
-/** Load settings that change the fitted window; setting one refits a fitted entry. */
+/** Load settings that change the fitted window; setting one refits a fitted entry at its next load. */
 const sizingSettings = ['kvCacheBytes', 'gpu'] as const;
 /** `--context N` states the window; `--vram F` fits it with another share. */
 export function parseAddFlags(args: string[]): ModelChanges {
@@ -156,7 +185,6 @@ export function parseAddFlags(args: string[]): ModelChanges {
 }
 
 export interface CatalogServiceOptions {
-  fit?: typeof fitContext;
   measure?: typeof measureTuning;
   /** The GPU tuning results are keyed by; reading it loads Sipp. */
   gpuKey?: (ordinal?: number) => Promise<string>;
@@ -170,21 +198,47 @@ export class WarpCatalogService {
   adopt(next: WarpCatalog) { this.current = next; }
   async reload() { this.current = await readCatalog(this.filename); return this.current; }
   private async commit(models: CatalogEntry[], settings = this.current.document.settings) {
-    const document = { ...this.current.document, ...(settings === undefined ? {} : { settings }), models };
+    // Settings with nothing left in them are dropped, so warp.json keeps only what was set.
+    const document: CatalogDocument = { ...this.current.document, models };
+    if (settings && Object.keys(settings).length) document.settings = settings; else delete document.settings;
     this.current = await (this.options.persist ?? ((next, previous) => saveCatalog(this.filename, next, previous)))(document, this.current);
     return this.current;
   }
   settings() { return catalogSettings(this.current.document); }
+  /** Changes one global setting; `undefined` resets it. */
   async setSetting(name: string, value: string | undefined): Promise<CatalogSettings> {
     const next: CatalogSettings = { ...this.current.document.settings };
-    const key = name === 'models-dir' ? 'modelsDir' : name === 'preload' ? 'preload' : undefined;
-    if (!key) throw new Error(`Unknown preference ${name}; preferences: ${Object.keys(prefDescriptions).join(', ')}`);
-    if (value === undefined) delete next[key];
-    else if (key === 'modelsDir') next.modelsDir = path.resolve(value);
-    else next.preload = value as CatalogSettings['preload'];
+    if (name === 'models-dir') { if (value === undefined) delete next.modelsDir; else next.modelsDir = path.resolve(value); }
+    else if (name === 'preload') {
+      if (value !== undefined && !own(preloadModes, value)) throw new Error(`preload must be ${Object.keys(preloadModes).join(', ')}`);
+      if (value === undefined) delete next.preload; else next.preload = value as CatalogSettings['preload'];
+    } else if (name === 'gpu-reserve') {
+      if (value === undefined || value === 'auto') delete next.gpuReserveBytes;
+      else next.gpuReserveBytes = parseBytes(value, name);
+    } else throw new Error(`Unknown global setting ${name}; global settings: ${globalSettingNames.join(', ')}`);
     catalogSettings({ settings: next });
     await this.commit([...this.current.document.models], next);
     return next;
+  }
+  /** A global setting's value as the settings page shows it. */
+  globalValue(name: string): string {
+    const settings = this.settings();
+    if (name === 'preload') return `${settings.preload} (${preloadModes[settings.preload]})`;
+    if (name === 'models-dir') return `${modelsDir(settings.modelsDir)}${process.env.SIPP_MODELS_DIR ? ' (from SIPP_MODELS_DIR, which overrides the setting)' : ''}`;
+    if (name === 'gpu-reserve') return settings.gpuReserveBytes === undefined ? `auto (${gibibytes(evictableReserveBytes)} on a Windows desktop GPU)` : gibibytes(settings.gpuReserveBytes);
+    throw new Error(`Unknown global setting ${name}; global settings: ${globalSettingNames.join(', ')}`);
+  }
+  /** The global settings page as text. */
+  globalText(command = '/warp config global'): string {
+    const width = columnWidth(globalSettingNames, 14);
+    return ['Global settings (all models):', ...globalSettingNames.map(name => `  ${name.padEnd(width)}${this.globalValue(name)} — ${globalSettings[name]!.summary}`),
+      `Change: ${command} <setting> <value> · reset: ${command} <setting> reset · explain: ${command} <setting>`].join('\n');
+  }
+  describeGlobal(name: string, command = '/warp config global'): string {
+    const guide = own(globalSettings, name);
+    if (!guide) throw new Error(`Unknown global setting ${name}; global settings: ${globalSettingNames.join(', ')}`);
+    return [`${name} — ${guide.summary}`, `Now: ${this.globalValue(name)}.`, guide.what, `Default: ${guide.defaults}. Allowed: ${guide.allowed}.`,
+      `Change: ${command} ${name} <value> · reset: ${command} ${name} reset`].join('\n');
   }
   /** The name people see: the UMA family, or the file for a model that cannot be read. */
   name(index: number): string {
@@ -225,10 +279,6 @@ export class WarpCatalogService {
   idOf(reference: string) { return this.idAt(this.resolve(reference)); }
   private artifact(entry: CatalogEntry) { return path.resolve(path.dirname(this.filename), entry.artifactPath); }
   artifactAt(index: number) { return this.artifact(this.current.document.models[index]!); }
-  private async fit(entry: CatalogEntry, vram: number) {
-    const operation = () => (this.options.fit ?? fitContext)(this.artifact(entry), vram, loadSettings(entry));
-    return this.options.maintenance ? this.options.maintenance(operation) : operation();
-  }
   private async changed(entry: CatalogEntry, changes: ModelChanges, fresh: boolean): Promise<CatalogEntry> {
     let next: CatalogEntry = { ...entry };
     if (changes.artifactPath !== undefined) {
@@ -247,14 +297,14 @@ export class WarpCatalogService {
       if (changes.tunedOn !== undefined) next.tunedOn = changes.tunedOn; else delete next.tunedOn;
       if (!next.tuning) delete next.tunedOn;
     }
-    // A pool, a different GPU or new tuning changes what fits, so a fitted window is refitted with it.
+    // A pool, a different GPU or new tuning changes what fits, so a fitted window is refitted with it. Nothing
+    // loads here: the window is dropped, and the next load fits a new one at the entry's share.
     const retuned = JSON.stringify(next.tuning ?? {}) !== tuningBefore;
     const resized = (sizingSettings.some(key => changes[key] !== undefined) || retuned) && next.vramFraction !== undefined;
     if (changes.context !== undefined) { next.contextWindow = changes.context; delete next.vramFraction; }
     else if (changes.vram !== undefined || fresh || resized) {
-      const share = changes.vram ?? (resized ? next.vramFraction! : defaultVramFraction);
-      next.contextWindow = (await this.fit(next, share)).contextWindow;
-      next.vramFraction = share;
+      next.vramFraction = changes.vram ?? (resized ? next.vramFraction! : defaultVramFraction);
+      delete next.contextWindow;
     }
     await parseConfiguration(next, this.filename);
     return next;
@@ -270,18 +320,73 @@ export class WarpCatalogService {
     const next = await this.changed(entry, !stated && existing?.vramFraction !== undefined ? { ...changes, vram: existing.vramFraction } : changes, !stated && !existing);
     const models = [...this.current.document.models];
     if (index >= 0) models[index] = next; else models.push(next);
-    await this.commit(models); return next;
+    await this.commit(models, this.listed(artifactPath)); return next;
+  }
+  /** Settings without `file` among the unlisted downloads: setting a file up lists it again. */
+  private listed(file: string): CatalogSettings | undefined {
+    const unlisted = this.current.document.settings?.unlisted;
+    if (!unlisted?.some(other => other.toLowerCase() === file.toLowerCase())) return this.current.document.settings;
+    const settings: CatalogSettings = { ...this.current.document.settings, unlisted: unlisted.filter(other => other.toLowerCase() !== file.toLowerCase()) };
+    if (!settings.unlisted!.length) delete settings.unlisted;
+    return settings;
+  }
+  /**
+   * Sets up every complete `.uma` in the models folder that this host can run and nobody unlisted, so Pi's
+   * /model lists it. Nothing loads; each window is fitted at its first load. Returns the IDs set up.
+   */
+  async syncDownloads(): Promise<string[]> {
+    const folder = modelsDir(this.settings().modelsDir);
+    const known = new Set(this.current.document.models.map(entry => this.artifact(entry).toLowerCase()));
+    const skipped = new Set((this.settings().unlisted ?? []).map(file => file.toLowerCase()));
+    const backend = process.platform === 'darwin' ? 'metal' : 'cuda';
+    const added: CatalogEntry[] = [];
+    const scratch: WarpCatalog = { ...this.current, document: { ...this.current.document, models: [...this.current.document.models] } };
+    for (const model of await listLocalModels(folder)) {
+      if (model.partial || known.has(model.path.toLowerCase()) || skipped.has(model.path.toLowerCase())) continue;
+      try {
+        if ((await readUmaMetadata(model.path)).backend !== backend) continue;
+        const entry: CatalogEntry = { ...await newEntry(model.path, scratch), vramFraction: defaultVramFraction };
+        await parseConfiguration(entry, this.filename);
+        added.push(entry); scratch.document.models.push(entry);
+      } catch { /* A file that cannot be set up stays under "downloaded" in /warp models, which explains it when picked. */ }
+    }
+    if (!added.length) return [];
+    await this.commit([...this.current.document.models, ...added]);
+    return added.map(entry => entry.id!);
   }
   async configure(id: string, changes: ModelChanges) {
     const index = this.resolve(id), models = [...this.current.document.models];
     models[index] = await this.changed(models[index]!, changes, false);
     await this.commit(models); return models[index]!;
   }
+  /**
+   * Saves the window a load fitted for an entry whose window was pending. A window stated or fitted since
+   * stands. Returns whether it saved.
+   */
+  async recordFit(id: string, contextWindow: number): Promise<boolean> {
+    const index = this.current.document.models.findIndex(entry => entry.id === id);
+    const entry = this.current.document.models[index];
+    if (!entry || entry.contextWindow !== undefined) return false;
+    const models = [...this.current.document.models];
+    models[index] = { ...entry, vramFraction: entry.vramFraction ?? defaultVramFraction, contextWindow };
+    await this.commit(models);
+    return true;
+  }
+  /** Drops a fitted window so the next load fits a new one; nothing loads now. */
   async refit(id: string, vram?: number) {
     const entry = this.current.document.models[this.resolve(id)]!;
     return this.configure(id, { vram: vram ?? entry.vramFraction ?? defaultVramFraction });
   }
-  async remove(id: string) { const models = [...this.current.document.models]; models.splice(this.resolve(id), 1); await this.commit(models); }
+  /** Takes a model off the list. A download stays unlisted, so it is not set up again by itself. */
+  async remove(id: string) {
+    const index = this.resolve(id), file = this.artifactAt(index), models = [...this.current.document.models];
+    models.splice(index, 1);
+    const settings = this.settings();
+    const downloaded = insideModelsDir(modelsDir(settings.modelsDir), file) && !(settings.unlisted ?? []).some(other => other.toLowerCase() === file.toLowerCase());
+    await this.commit(models, downloaded ? { ...this.current.document.settings, unlisted: [...settings.unlisted ?? [], file] } : this.current.document.settings);
+  }
+  /** Removes a model whose file is gone: there is nothing left to keep unlisted. */
+  private async forget(id: string) { const models = [...this.current.document.models]; models.splice(this.resolve(id), 1); await this.commit(models); }
   /**
    * Deletes a set-up model's file once no endpoint holds it, then removes it from Warp. The file goes first:
    * if it cannot be deleted, the model stays set up.
@@ -289,7 +394,7 @@ export class WarpCatalogService {
   async deleteModel(id: string, erase: (file: string) => Promise<number>): Promise<number> {
     const file = this.artifactAt(this.resolve(id));
     const freed = await (this.options.maintenance ?? (action => action()))(() => erase(file));
-    await this.remove(id);
+    await this.forget(id);
     return freed;
   }
   /** A change to one UMA tunable, checked against the domain the model's UMA declares; `null` resets it. */
@@ -310,6 +415,7 @@ export class WarpCatalogService {
     const index = this.resolve(id), entry = this.current.document.models[index]!, name = this.name(index);
     const config = this.current.configurations.find(value => value.model.id === entry.id);
     if (!config) throw new Error(`${name} needs attention before it can be tuned; see /warp config details`);
+    if (config.pendingFit) throw new Error(`${name}'s window is fitted at its first load. Load it once in Pi (/warp config load), then tune it.`);
     const domain = config.metadata.tuningDomains.window;
     if (!domain || domain.minimum === domain.maximum) throw new Error(`${name}'s UMA declares no decode window to tune.`);
     // The UMA default goes first: it is the baseline the others must beat with the same text.
@@ -352,7 +458,7 @@ export class WarpCatalogService {
     }
     await this.configure(id, changes);
     const tunables = Object.entries(this.current.document.models[index]!.tuning ?? {}).map(([tunable, value]) => `${tunable} ${value}`);
-    return `Applied the ${preset} preset to ${name}: vram ${this.settingValue(id, 'vram')}, kv-cache-bytes ${this.settingValue(id, 'kv-cache-bytes')}, ${tunables.length ? tunables.join(', ') : 'UMA tuning defaults'}; context ${this.settingValue(id, 'context')}.${note}`;
+    return `Applied the ${preset} preset to ${name}: vram ${this.settingValue(id, 'vram')}, prefix-pool ${this.settingValue(id, 'prefix-pool')}, ${tunables.length ? tunables.join(', ') : 'UMA tuning defaults'}; context ${this.settingValue(id, 'context')}.${note}`;
   }
   /** What a setting does, its value now, its default, when to change it, and what saving costs. */
   async describeOption(id: string, name: string, command = '/warp config'): Promise<string> {
@@ -364,12 +470,12 @@ export class WarpCatalogService {
       const refit = guide.refits === 'set' || (guide.refits === 'fitted' && fitted);
       const allowed = name === 'context' ? `a token count up to ${count(metadata.maximumContext)} (the UMA maximum)` : guide.allowed;
       return [`${name} — ${guide.summary}`,
-        `Now: ${this.settingValue(id, name)}${name === 'vram' && fitted ? ` → context ${count(entry.contextWindow!)} tokens` : ''}.`,
+        `Now: ${this.settingValue(id, name)}${name === 'vram' && fitted ? ` → ${entry.contextWindow === undefined ? 'context fitted at the next load' : `context ${count(entry.contextWindow)} tokens`}` : ''}.`,
         guide.what,
         `Default: ${guide.defaults}. Allowed: ${allowed}.`,
         `When to change it: ${guide.when}`,
-        ...(refit ? ['Saving it refits the context window: Warp loads the model once to measure it, unloading the current model first.'] : []),
-        ...(name === 'context' && fitted ? ['Setting a window stops fitting; resetting it refits (a load).'] : []),
+        ...(refit ? ['Saving it refits the context window at the next load; nothing loads now.'] : []),
+        ...(name === 'context' && fitted ? ['Setting a window stops fitting; resetting it fits one again at the next load.'] : []),
         `Change: ${command} ${name} <value>${name === 'path' ? '' : ` · reset: ${command} ${name} reset`}`].join('\n');
     }
     const domain = own(metadata.tuningDomains, name);
@@ -386,7 +492,7 @@ export class WarpCatalogService {
       ...(guidance?.when ? [`When to change it: ${guidance.when}`] : []),
       ...(entry.tunedOn && entry.tuning?.[name] !== undefined ? [`Measured fastest on ${entry.tunedOn} by /warp config tune.`] : []),
       ...(guidance?.source ? [guidance.source] : []),
-      ...(fixed ? [] : [entry.vramFraction !== undefined ? 'Saving it refits the context window: Warp loads the model once to measure it, unloading the current model first.'
+      ...(fixed ? [] : [entry.vramFraction !== undefined ? 'Saving it refits the context window at the next load; nothing loads now.'
         : 'It applies at the next load; the stated window must still fit, or the load is refused.',
       `Change: ${command} ${name} <value> · reset: ${command} ${name} reset`])].join('\n');
   }
@@ -400,9 +506,9 @@ export class WarpCatalogService {
   settingValue(id: string, name: string): string {
     const entry = this.current.document.models[this.resolve(id)]!;
     const config = this.current.configurations.find(value => value.model.id === entry.id);
-    if (name === 'context') return entry.contextWindow === undefined ? 'not set' : `${count(entry.contextWindow)} tokens${entry.vramFraction === undefined ? ' (stated)' : ` (fitted from vram ${entry.vramFraction})`}`;
-    if (name === 'vram') return entry.vramFraction === undefined ? 'off (context is stated)' : String(entry.vramFraction);
-    if (name === 'kv-cache-bytes') return entry.kvCacheBytes === undefined || entry.kvCacheBytes === 0 ? '0 (off)' : entry.kvCacheBytes === 'auto' ? 'auto' : gibibytes(entry.kvCacheBytes);
+    if (name === 'context') return entry.contextWindow === undefined ? `fitted at the next load (vram ${entry.vramFraction ?? defaultVramFraction})` : `${count(entry.contextWindow)} tokens${entry.vramFraction === undefined ? ' (stated)' : ` (fitted from vram ${entry.vramFraction})`}`;
+    if (name === 'vram') return entry.vramFraction === undefined ? (entry.contextWindow === undefined ? String(defaultVramFraction) : 'off (context is stated)') : String(entry.vramFraction);
+    if (name === 'prefix-pool') return entry.kvCacheBytes === undefined || entry.kvCacheBytes === 0 ? '0 (off)' : entry.kvCacheBytes === 'auto' ? 'auto' : gibibytes(entry.kvCacheBytes);
     if (name === 'host-memory') return entry.hostMemoryBytes === undefined ? '1 GiB (default)' : gibibytes(entry.hostMemoryBytes);
     if (name === 'gpu') return String(entry.gpu ?? 0);
     if (name === 'path') return entry.artifactPath;
@@ -469,6 +575,8 @@ export interface WarpCommandEnvironment {
   setDefault?(id: string): Promise<void>;
   load?(id: string): Promise<string>;
   unload?(): Promise<string>;
+  /** After a download is set up: start using it (Pi), or make it the startup model (shell). Returns what it did. */
+  useDownloaded?(id: string): Promise<string>;
   hub?: HubEnvironment;
   /** Progress and cancellation for `config tune`. */
   tune?: TuneOptions;
@@ -520,8 +628,8 @@ async function modelsCommand(args: string[], service: WarpCatalogService, env: W
     const offset = service.catalog.document.models.length;
     // One name column for set-up models and downloaded files, so both lists line up.
     const width = columnWidth([...service.catalog.document.models.map((_entry, index) => service.name(index)), ...downloads.map(model => path.basename(model.path))]);
-    return [`Local models${env.selected ? ' (● in use)' : ''}:`, service.models(undefined, env.selected, width),
-      ...(downloads.length ? [`Downloaded, not set up yet (${modelsDir(service.settings().modelsDir)}):`,
+    return [`Local models${env.selected ? ' (● in use)' : ''}; Pi's /model lists them too:`, service.models(undefined, env.selected, width),
+      ...(downloads.length ? [`Downloaded, not listed (${modelsDir(service.settings().modelsDir)}):`,
         ...downloads.map((model, index) => `  ${String(offset + index + 1).padStart(2)}   ${path.basename(model.path).padEnd(width)}${gibibytes(model.size)}${model.source ? ` · from ${model.source.repo}` : ''}`)] : []),
       'Use one: /warp models <number or name> · set up a file: /warp models add <file.uma>'].join('\n');
   }
@@ -532,14 +640,14 @@ async function modelsCommand(args: string[], service: WarpCatalogService, env: W
   if (first === 'add') {
     if (!rest[0] || rest[0].startsWith('--')) throw new Error('Usage: /warp models add <file.uma> [--context <tokens> | --vram <fraction>]');
     const added = await setUp(rest[0], rest.slice(1));
-    return `${added.text}. Use it with /warp models ${service.reference(service.resolve(added.id))}.`;
+    return `${added.text}. Use it with /model or /warp models ${service.reference(service.resolve(added.id))}.`;
   }
-  // `remove` is the old name of `unlist`.
-  if (first === 'unlist' || first === 'remove') {
+  if (first === 'unlist') {
     if (rest.length !== 1) throw new Error('Usage: /warp models unlist <model>');
     const index = service.resolve(rest[0]!), name = service.name(index), file = path.basename(service.catalog.document.models[index]!.artifactPath);
+    const downloaded = insideModelsDir(modelsDir(service.settings().modelsDir), service.artifactAt(index));
     await service.remove(service.idAt(index));
-    return `Unlisted ${name}; ${file} was kept.`;
+    return `Unlisted ${name}; ${file} was kept${downloaded ? ' and stays off the list until /warp models add sets it up again' : ''}.`;
   }
   if (first === 'delete') {
     if (rest.length !== 1) throw new Error('Usage: /warp models delete <model>');
@@ -560,9 +668,24 @@ async function modelsCommand(args: string[], service: WarpCatalogService, env: W
   return `${note}Using ${service.nameOf(id)}.`;
 }
 
+/** `config global`: settings that apply to every model. */
+async function globalCommand(words: string[], service: WarpCatalogService): Promise<string> {
+  const [name, value, extra] = words;
+  if (!name) return service.globalText();
+  if (extra !== undefined) throw new Error('Usage: /warp config global [<setting> [<value> | reset]]');
+  if (!own(globalSettings, name)) throw new Error(`Unknown global setting ${name}; global settings: ${globalSettingNames.join(', ')}`);
+  if (value === undefined) return service.describeGlobal(name);
+  await service.setSetting(name, value === 'reset' ? undefined : value);
+  return `Saved ${name}: ${service.globalValue(name)}.${name === 'gpu-reserve' ? ' It applies at the next load.' : ''}`;
+}
+
 async function configCommand(args: string[], service: WarpCatalogService, env: WarpCommandEnvironment): Promise<string> {
   const words = [...args];
+  if (words[0] === 'global') return globalCommand(words.slice(1), service);
+  if (words[0] === 'model') words.shift();
   const flag = words.indexOf('--model');
+  // A global setting needs no model: `/warp config preload off`.
+  if (flag < 0 && words[0] && own(globalSettings, words[0])) return globalCommand(words, service);
   let reference: string | undefined;
   if (flag >= 0) {
     reference = words[flag + 1];
@@ -571,15 +694,18 @@ async function configCommand(args: string[], service: WarpCatalogService, env: W
   }
   const id = reference ? service.idOf(reference) : env.selected;
   if (!id || !service.catalog.document.models.some(entry => entry.id === id)) {
-    throw new Error(env.selected ? `The model in use (${env.selected}) is not a Warp model in this catalog. Pick one with /warp models, or name one with /warp config --model <model>.`
-      : 'No Warp model is selected. Pick one with /warp models, or name one with /warp config --model <model>.');
+    const why = env.selected ? `The model in use (${env.selected}) is not a Warp model.` : 'No Warp model is selected.';
+    const pick = 'Pick one with /model or /warp models, or name one with /warp config --model <model>.';
+    if (!words.length) return [`${why} ${pick}`, '', service.globalText()].join('\n');
+    throw new Error(`${why} ${pick}`);
   }
   const name = service.nameOf(id);
   const inUse = id === env.selected;
   const command = inUse ? '/warp config' : `/warp config --model ${service.reference(service.resolve(id))}`;
   const [setting, value, extra] = words;
   if (extra !== undefined) throw new Error('Usage: /warp config [<setting> [<value> | reset]]');
-  if (!setting) return service.settingsText(id, `Settings for ${name} (${inUse ? env.selectedLabel ?? 'the model in use' : 'not the model in use'}) · ${path.basename(service.catalog.document.models[service.resolve(id)]!.artifactPath)}`, command);
+  if (!setting) return [service.settingsText(id, `Settings for ${name} (${inUse ? env.selectedLabel ?? 'the model in use' : 'not the model in use'}) · ${path.basename(service.catalog.document.models[service.resolve(id)]!.artifactPath)}`, command),
+    '', service.globalText()].join('\n');
   if (setting === 'details') return service.details(id);
   if (setting === 'default') {
     if (!service.catalog.configurations.some(config => config.model.id === id)) throw new Error(`${name} needs attention before Pi can start with it; see ${command}`);
@@ -589,7 +715,13 @@ async function configCommand(args: string[], service: WarpCatalogService, env: W
   }
   if (setting === 'load') { if (!env.load) throw insidePi('Loading a model'); return env.load(id); }
   if (setting === 'unload') { if (!env.unload) throw insidePi('Unloading a model'); return env.unload(); }
-  if (setting === 'tune') { if (value !== undefined) throw new Error(`Usage: ${command} tune`); return service.tune(id, env.tune); }
+  if (setting === 'tune') {
+    if (value !== undefined) throw new Error(`Usage: ${command} tune`);
+    // A window fitted at load must be measured first; in Pi that is one load.
+    const pending = service.catalog.configurations.find(config => config.model.id === id)?.pendingFit;
+    const loaded = pending && env.load ? `${await env.load(id)}\n` : '';
+    return loaded + await service.tune(id, env.tune);
+  }
   if (setting === 'preset') {
     if (value === undefined) return [`Presets for ${name} (${command} preset <name>):`, ...Object.entries(presets).map(([preset, summary]) => `  ${preset.padEnd(8)} ${summary}`)].join('\n');
     if (!own(presets, value)) throw new Error(`Unknown preset ${value}; presets: ${Object.keys(presets).join(', ')}`);
@@ -599,7 +731,7 @@ async function configCommand(args: string[], service: WarpCatalogService, env: W
   if (value === 'reset') {
     if (setting === 'path') throw new Error('path has no default; set another file with /warp config path <file.uma>');
     if (setting === 'context' || setting === 'vram') await service.refit(id);
-    else if (setting === 'kv-cache-bytes' || setting === 'host-memory' || setting === 'gpu') await service.configure(id, { [setting === 'kv-cache-bytes' ? 'kvCacheBytes' : setting === 'host-memory' ? 'hostMemoryBytes' : 'gpu']: null });
+    else if (setting === 'prefix-pool' || setting === 'host-memory' || setting === 'gpu') await service.configure(id, { [setting === 'prefix-pool' ? 'kvCacheBytes' : setting === 'host-memory' ? 'hostMemoryBytes' : 'gpu']: null });
     else await service.configure(id, await service.tuningChange(id, setting, null));
     return `Reset ${name}: ${setting} ${service.settingValue(id, setting)}${setting === 'context' ? '' : `; context ${service.settingValue(id, 'context')}`}.`;
   }
@@ -607,7 +739,7 @@ async function configCommand(args: string[], service: WarpCatalogService, env: W
   if (setting === 'context') changes = { context: positive(value, setting) };
   else if (setting === 'vram') changes = { vram: fraction(value) };
   else if (setting === 'path') { assertLocalArtifactPath(value); changes = { artifactPath: path.resolve(env.cwd, value) }; }
-  else if (setting === 'kv-cache-bytes') changes = { kvCacheBytes: value === 'auto' ? 'auto' : parseBytes(value, setting) };
+  else if (setting === 'prefix-pool') changes = { kvCacheBytes: value === 'auto' ? 'auto' : parseBytes(value, setting) };
   else if (setting === 'host-memory') { const bytes = parseBytes(value, setting); if (!bytes) throw new Error('host-memory must be above 0'); changes = { hostMemoryBytes: bytes }; }
   else if (setting === 'gpu') changes = { gpu: unsigned(value, setting) };
   else changes = await service.tuningChange(id, setting, unsigned(value, setting));
@@ -636,7 +768,12 @@ async function download(spec: string, rest: string[], service: WarpCatalogServic
   if (verdict.level === 'refuse') throw new Error(description);
   if (hub.confirm && !await hub.confirm(description)) return 'Download cancelled; nothing was downloaded.';
   const pulled = await pullCandidate(candidate, { ...(hub.signal ? { signal: hub.signal } : {}), ...(hub.progress ? { onProgress: hub.progress } : {}) });
-  return `${pulled.reused ? 'Already downloaded' : 'Downloaded and verified'} ${path.basename(pulled.path)} (${gibibytes(candidate.file.size)}) to ${path.dirname(pulled.path)}. Set it up and use it with /warp models.`;
+  const fetched = `${pulled.reused ? 'Already downloaded' : 'Downloaded and verified'} ${path.basename(pulled.path)} (${gibibytes(candidate.file.size)}) to ${path.dirname(pulled.path)}.`;
+  // Setting it up loads nothing, so a finished download is ready: it is listed in /model and, when Pi is free, used.
+  const known = service.catalog.document.models.findIndex((_entry, index) => service.artifactAt(index).toLowerCase() === pulled.path.toLowerCase());
+  const id = known >= 0 ? service.idAt(known) : (await service.add(pulled.path, env.cwd)).id!;
+  const used = env.useDownloaded ? await env.useDownloaded(id) : `It is listed in Pi's /model as ${service.nameOf(id)}.`;
+  return `${fetched} ${used}`;
 }
 
 export async function executeWarpCommand(words: string[], service: WarpCatalogService, env: WarpCommandEnvironment): Promise<string> {
@@ -644,7 +781,7 @@ export async function executeWarpCommand(words: string[], service: WarpCatalogSe
   if (!command || command === 'help') return warpUsage;
   if (command === 'info') {
     if (args.length) throw new Error('Usage: /warp info');
-    return `Warp catalog: ${service.filename}\n${service.models(undefined, env.selected)}`;
+    return [`Warp catalog: ${service.filename}`, `Models${env.selected ? ` (● ${env.selectedLabel ?? 'in use'})` : ''}:`, service.models(undefined, env.selected), '', service.globalText()].join('\n');
   }
   if (command === 'models') return modelsCommand(args, service, env);
   if (command === 'config') return configCommand(args, service, env);
@@ -652,19 +789,6 @@ export async function executeWarpCommand(words: string[], service: WarpCatalogSe
     if (args[0] === 'cancel') throw new Error('Only Pi runs downloads in the background; in the shell, press Ctrl+C to stop one (its partial download is kept).');
     if (args[0]?.includes('/')) return download(args[0], args.slice(1), service, env);
     return hubText({ ...(args.length ? { query: args.join(' ') } : {}), ...(env.hub?.signal ? { signal: env.hub.signal } : {}) });
-  }
-  if (command === 'prefs') {
-    const [name, value, extra] = args;
-    const prefs = service.settings();
-    if (!name) {
-      return ['Warp preferences:', `  preload     ${prefs.preload} — ${preloadModes[prefs.preload]}`, `  models-dir  ${modelsDir(prefs.modelsDir)}`,
-        'Change: /warp prefs <name> <value> · reset: /warp prefs <name> reset'].join('\n');
-    }
-    if (extra !== undefined) throw new Error('Usage: /warp prefs [<name> [<value> | reset]]');
-    if (!own(prefDescriptions, name)) throw new Error(`Unknown preference ${name}; preferences: ${Object.keys(prefDescriptions).join(', ')}`);
-    if (value === undefined) return `${name}: ${name === 'preload' ? prefs.preload : modelsDir(prefs.modelsDir)} — ${prefDescriptions[name]}\nChange: /warp prefs ${name} <value> · reset: /warp prefs ${name} reset`;
-    const saved = catalogSettings({ settings: await service.setSetting(name, value === 'reset' ? undefined : value) });
-    return name === 'preload' ? `Preload: ${saved.preload} — ${preloadModes[saved.preload]}.` : `Models folder: ${modelsDir(saved.modelsDir)}.`;
   }
   throw new Error(`Unknown /warp command "${command}". Run /warp for the menu or /warp help for the reference.`);
 }
@@ -701,8 +825,18 @@ function lastTokenStart(text: string): number {
 }
 
 const quote = (value: string) => /\s/.test(value) ? `"${value}"` : value;
-const vramChoices: Choice[] = [{ value: '0.5', description: 'half of the memory the weights leave' }, { value: '0.75', description: 'the default' },
+const vramChoices: Choice[] = [{ value: '0.5', description: 'half of the memory the weights and reserve leave' }, { value: '0.75', description: 'the default' },
   { value: '0.9', description: 'a larger window; less headroom for other apps' }];
+
+function globalChoices(service: WarpCatalogService): Choice[] {
+  return globalSettingNames.map(name => ({ value: name, description: `${service.globalValue(name)} — ${globalSettings[name]!.summary}`, more: true }));
+}
+function globalValueChoices(name: string): Choice[] {
+  if (name === 'preload') return [...Object.entries(preloadModes).map(([value, description]) => ({ value, description })), { value: 'reset', description: 'back to tui' }];
+  if (name === 'models-dir') return [{ value: 'reset', description: 'back to ~/.sipp/models' }];
+  if (name === 'gpu-reserve') return [{ value: 'auto', description: '1 GiB on a Windows desktop GPU (default)' }, { value: '512MiB', description: 'the least: more room for weights and context' }, { value: '2GiB', description: 'more headroom for other GPU applications' }];
+  return [];
+}
 
 function modelChoices(service: WarpCatalogService, hints: CompletionHints, more = false): Choice[] {
   return service.catalog.document.models.map((entry, index) => ({ value: quote(service.reference(index)),
@@ -718,9 +852,9 @@ function settingChoices(service: WarpCatalogService, id: string | undefined, mor
 
 function valueChoices(service: WarpCatalogService, id: string | undefined, name: string): Choice[] {
   const config = id ? service.catalog.configurations.find(value => value.model.id === id) : undefined;
-  const reset = name === 'path' ? [] : [{ value: 'reset', description: name === 'context' || name === 'vram' ? 'fit to the GPU again (a load)' : 'back to the default' }];
+  const reset = name === 'path' ? [] : [{ value: 'reset', description: name === 'context' || name === 'vram' ? 'fit to the GPU again at the next load' : 'back to the default' }];
   if (name === 'vram') return [...vramChoices, ...reset];
-  if (name === 'kv-cache-bytes') return [{ value: '0', description: 'off: fastest decode (default)' }, { value: 'auto', description: 'Sipp sizes the pool' }, { value: '1GiB' }, { value: '2GiB' }, ...reset];
+  if (name === 'prefix-pool') return [{ value: '0', description: 'off: fastest decode (default)' }, { value: 'auto', description: 'Sipp sizes the pool' }, { value: '1GiB' }, { value: '2GiB' }, ...reset];
   if (name === 'host-memory') return [...['2GiB', '4GiB'].map(value => ({ value })), ...reset];
   if (name === 'gpu') return [{ value: '0', description: 'first CUDA device' }, { value: '1' }, ...reset];
   if (name === 'context' && config) return [{ value: String(config.metadata.maximumContext), description: 'UMA maximum' }, ...reset];
@@ -749,21 +883,29 @@ async function argumentChoices(parts: string[], service: WarpCatalogService, hin
       { value: 'add', description: 'set up a local .uma file', more: true }, { value: 'unlist', description: 'take a model off the list; its file is kept', more: true },
       { value: 'delete', description: 'delete a downloaded model from disk', more: true }];
     if (rest[0] === 'add') return rest.length === 1 ? (await hints.localModels?.() ?? []).map(file => ({ value: quote(file), description: 'downloaded, not set up yet' })) : flagChoices(rest.slice(2), setUpFlags, { '--vram': vramChoices });
-    if (rest[0] === 'unlist' || rest[0] === 'remove') return rest.length === 1 ? modelChoices(service, hints) : [];
+    if (rest[0] === 'unlist') return rest.length === 1 ? modelChoices(service, hints) : [];
     if (rest[0] === 'delete') return rest.length === 1 ? [...modelChoices(service, hints),
       ...(await hints.localModels?.() ?? []).map(file => ({ value: quote(path.basename(file)), description: 'downloaded, not set up yet' }))] : [];
     return flagChoices(rest.slice(1), setUpFlags, { '--vram': vramChoices });
   }
   if (command === 'config') {
-    if (rest.at(-1) === '--model') return modelChoices(service, hints);
-    const flag = rest.indexOf('--model');
-    const words = flag >= 0 ? rest.filter((_word, index) => index !== flag && index !== flag + 1) : rest;
+    if (rest[0] === 'global' || (rest.length && own(globalSettings, rest[0]!))) {
+      const words = rest[0] === 'global' ? rest.slice(1) : rest;
+      if (!words.length) return globalChoices(service);
+      if (words.length === 1) return globalValueChoices(words[0]!);
+      return [];
+    }
+    const scoped = rest[0] === 'model' ? rest.slice(1) : rest;
+    if (scoped.at(-1) === '--model') return modelChoices(service, hints);
+    const flag = scoped.indexOf('--model');
+    const words = flag >= 0 ? scoped.filter((_word, index) => index !== flag && index !== flag + 1) : scoped;
     let id = hints.selected;
-    if (flag >= 0) { try { id = service.idOf(rest[flag + 1]!); } catch { id = undefined; } }
+    if (flag >= 0) { try { id = service.idOf(scoped[flag + 1]!); } catch { id = undefined; } }
     if (!words.length) return [...settingChoices(service, id, true), { value: 'details', description: 'sealed metadata, file provenance, internal ID' },
-      { value: 'default', description: "make it Pi's startup model" }, { value: 'load', description: 'load it now' }, { value: 'unload', description: "free the loaded model's GPU memory" },
+      { value: 'default', description: "make it Pi's startup model" }, { value: 'load', description: 'load it now (fits its window if needed)' }, { value: 'unload', description: "free the loaded model's GPU memory" },
       { value: 'tune', description: 'measure decode windows on this GPU and keep the fastest (several loads)' },
       { value: 'preset', description: Object.keys(presets).join(', '), more: true },
+      ...(rest[0] === 'model' ? [] : [{ value: 'global', description: 'settings for all models: preload, models-dir, gpu-reserve', more: true }, ...globalChoices(service)]),
       ...(flag >= 0 ? [] : [{ value: '--model', description: 'configure a model other than the one in use', more: true }])];
     if (words.length === 1 && words[0] === 'preset') return Object.entries(presets).map(([value, description]) => ({ value, description }));
     if (words.length === 1 && (own(modelSettings, words[0]!) || id)) return valueChoices(service, id, words[0]!);
@@ -773,13 +915,6 @@ async function argumentChoices(parts: string[], service: WarpCatalogService, hin
     if (!rest.length) return [{ value: 'cancel', description: 'stop a running download (the partial is kept)' },
       ...(await hints.repos?.() ?? []).map(repo => ({ value: repo.id, description: repo.files.join(', ') }))];
     return rest[0]!.includes('/') ? flagChoices(rest.slice(1), { '--revision': 'branch, tag or commit (default main)' }) : [];
-  }
-  if (command === 'prefs') {
-    const prefs = service.settings();
-    if (!rest.length) return [{ value: 'preload', description: `${prefs.preload} — ${preloadModes[prefs.preload]}`, more: true },
-      { value: 'models-dir', description: modelsDir(prefs.modelsDir), more: true }];
-    if (rest.length === 1 && rest[0] === 'preload') return [...Object.entries(preloadModes).map(([value, description]) => ({ value, description })), { value: 'reset', description: 'back to tui' }];
-    if (rest.length === 1 && rest[0] === 'models-dir') return [{ value: 'reset', description: 'back to ~/.sipp/models' }];
   }
   return [];
 }

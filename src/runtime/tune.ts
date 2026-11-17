@@ -3,7 +3,8 @@ import path from 'node:path';
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { readUmaMetadata, type UmaTuningDomain } from './uma.js';
 import { sippHome } from './paths.js';
-import { assertWarpSupports, createClient, gpuInfo, loadSipp, warpRuntimeConfig, type WarpLoadSettings } from './sipp.js';
+import { createClient, gpuInfo, loadSipp, warpRuntimeConfig, type WarpLoadSettings } from './sipp.js';
+import { assertWeightsFit, loadBudget } from './fitting.js';
 
 /**
  * A prompt whose greedy answer is long and fixed, so every candidate decodes the same tokens and only the
@@ -40,11 +41,16 @@ const median = (values: number[]) => { const sorted = [...values].sort((a, b) =>
  * Loads the model once per candidate at the served window and measures greedy decode on a fixed prompt. Every
  * load is sized by Sipp with the candidate's tuning applied, so no candidate can exceed the device budget.
  */
-export async function measureTuning(artifactPath: string, contextWindow: number, load: WarpLoadSettings, candidates: Record<string, number>[], options: TuneOptions = {}): Promise<TuneTrial[]> {
-  const { backend } = await readUmaMetadata(artifactPath);
+export async function measureTuning(artifactPath: string, contextWindow: number, settings: WarpLoadSettings, candidates: Record<string, number>[], options: TuneOptions = {}): Promise<TuneTrial[]> {
+  const { backend, weightBytes } = await readUmaMetadata(artifactPath);
   if (backend !== 'cuda' && backend !== 'metal') throw new Error(`Unsupported UMA backend: ${backend}`);
   const sipp = await loadSipp(backend);
   if (sipp.getActiveBackend() !== backend) throw new Error(`Sipp backend mismatch: ${backend} required`);
+  // Every candidate loads in the budget a real load gets, with the same reserve.
+  const { gpuReserveBytes, ...load } = settings;
+  const gpu = gpuInfo(sipp, load.gpu, gpuReserveBytes);
+  assertWeightsFit(gpu, weightBytes);
+  const deviceMemoryBytes = loadBudget(gpu, weightBytes);
   const rounds = options.rounds ?? 3, maxTokens = Math.min(options.maxTokens ?? 256, contextWindow - 64);
   const client = createClient(sipp);
   const model = await client.models.add([artifactPath]);
@@ -52,10 +58,9 @@ export async function measureTuning(artifactPath: string, contextWindow: number,
   for (const [index, candidate] of candidates.entries()) {
     options.signal?.throwIfAborted();
     const tuning = { ...load.tuning, ...candidate };
-    assertWarpSupports(sipp, { tuning });
     options.onProgress?.({ index, total: candidates.length, tuning: candidate, phase: 'load' });
     const started = performance.now();
-    const endpoint = await client.add('pi-warp-tune', sipp.Endpoint.local(model, { runtime: warpRuntimeConfig({ ...load, tuning, contextWindow }) }));
+    const endpoint = await client.add('pi-warp-tune', sipp.Endpoint.local(model, { runtime: warpRuntimeConfig({ ...load, tuning, contextWindow, ...(deviceMemoryBytes === undefined ? {} : { deviceMemoryBytes }) }) }));
     try {
       const loadMs = performance.now() - started;
       options.onProgress?.({ index, total: candidates.length, tuning: candidate, phase: 'measure' });
@@ -99,7 +104,7 @@ export function gpuKey(gpu: { description: string; totalBytes: number }): string
 }
 
 /** The GPU a tune on `ordinal` measures, as its result is keyed. */
-export async function currentGpuKey(ordinal = 0): Promise<string> {
+export async function currentGpuKey(ordinal?: number): Promise<string> {
   return gpuKey(gpuInfo(await loadSipp(), ordinal));
 }
 

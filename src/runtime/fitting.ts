@@ -1,36 +1,32 @@
-import { readUmaMetadata } from './uma.js';
-import { assertWarpSupports, createClient, deviceMarginBytes, gpuInfo, loadSipp, warpRuntimeConfig, type WarpLoadSettings } from './sipp.js';
+import { memoryBreakdown, memoryFixes, type GpuInfo } from './sipp.js';
 
-export { deviceMarginBytes };
 export const defaultVramFraction = 0.75;
+/**
+ * The window Pi is told about for a model whose window is fitted at its next load, until that load measures
+ * it. A first prompt is far smaller, and the measured window replaces it as soon as the model loads.
+ */
+export const provisionalContext = 32768;
 const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
 
 /**
  * The device budget a window is fitted in: the weights plus `fraction` of the memory they leave, capped by
- * `availableBytes`, the budget Sipp gives a load now (free memory less the reserve Warp keeps), so a fitted
- * window is one a later load serves.
+ * `availableBytes`, the budget a load gets now (free memory less the reserve Warp keeps).
  */
-export function deviceBudget(totalBytes: number, weightBytes: number, fraction: number, availableBytes = totalBytes - deviceMarginBytes): number {
-  if (!(fraction > 0 && fraction <= 1)) throw new Error('VRAM fraction must be above 0 and at most 1');
-  if (!(weightBytes < totalBytes)) throw new Error(`The artifact's weights (${gib(weightBytes)}) do not fit this GPU (${gib(totalBytes)})`);
-  if (!(weightBytes < availableBytes)) throw new Error(`Warp can use only ${gib(Math.max(0, availableBytes))} of GPU memory now (it keeps a reserve free for the rest of the system); the artifact's weights need ${gib(weightBytes)}. Close other GPU applications or unload another model, then retry.`);
+export function deviceBudget(totalBytes: number, weightBytes: number, fraction: number, availableBytes: number): number {
   return Math.min(weightBytes + Math.floor((totalBytes - weightBytes) * fraction), availableBytes);
 }
 
-/** Fits the largest window into the budget on the entry's GPU, with the same load settings a later load uses. */
-export async function fitContext(artifactPath: string, fraction: number, load: WarpLoadSettings = {}) {
-  const metadata = await readUmaMetadata(artifactPath);
-  if (metadata.backend !== 'cuda' && metadata.backend !== 'metal') throw new Error('The UMA must target CUDA or Metal');
-  const sipp = await loadSipp(metadata.backend);
-  if (sipp.getActiveBackend() !== metadata.backend) throw new Error(`Sipp backend mismatch: ${metadata.backend} required`);
-  assertWarpSupports(sipp, load);
-  const gpu = gpuInfo(sipp, load.gpu);
-  const weightBytes = metadata.weightBytes;
-  const deviceBytes = deviceBudget(gpu.totalBytes, weightBytes, fraction, gpu.budgetBytes);
-  const client = createClient(sipp);
-  try {
-    const endpoint = await client.add('pi-warp-fit', sipp.Endpoint.local(await client.models.add([artifactPath]), { runtime: warpRuntimeConfig({ ...load, deviceMemoryBytes: deviceBytes }) }));
-    const { contextWindow } = await client.prepareChat([{ role: 'user', content: 'fit' }], { endpoint, maxTokens: 1 });
-    return { gpu: gpu.description, totalBytes: gpu.totalBytes, weightBytes, deviceBytes, contextWindow };
-  } finally { await client.remove('pi-warp-fit').catch(() => {}); }
+/** Refuses a load whose weights cannot fit the budget, showing where the GPU's memory goes and what frees it. */
+export function assertWeightsFit(gpu: GpuInfo, weightBytes: number): void {
+  if (weightBytes >= gpu.totalBytes) throw new Error(`The model's weights (${gib(weightBytes)}) are larger than ${gpu.description} (${gib(gpu.totalBytes)}); it cannot run on this GPU.`);
+  if (weightBytes >= gpu.budgetBytes) throw new Error(`Not enough free GPU memory to load the model. ${memoryBreakdown(gpu, weightBytes)}.\n${memoryFixes(gpu)}`);
+}
+
+/**
+ * The device bytes a load states to Sipp: for a window fitted at this load, the weights plus the `vram` share
+ * of what they leave; otherwise the budget Warp sets when it keeps its own reserve, or none (Sipp's budget).
+ */
+export function loadBudget(gpu: GpuInfo, weightBytes: number, vramFraction?: number): number | undefined {
+  if (vramFraction !== undefined) return deviceBudget(gpu.totalBytes, weightBytes, vramFraction, gpu.budgetBytes);
+  return gpu.explicit ? gpu.budgetBytes : undefined;
 }

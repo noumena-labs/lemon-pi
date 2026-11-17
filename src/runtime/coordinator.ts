@@ -1,6 +1,6 @@
 import { loadKey, type WarpConfiguration } from '../provider/models.js';
 import type { WarpRuntime, WarpRequest, WarpModel } from './types.js';
-import { SippWarpRuntime } from './sipp-warp.js';
+import { SippWarpRuntime, type WarpRuntimeHooks } from './sipp-warp.js';
 
 /**
  * One lease covers generation, preloading, unloading and fitting, including delayed cancellation cleanup.
@@ -16,8 +16,20 @@ export class WarpRuntimeCoordinator implements WarpRuntime {
   private tail: Promise<unknown> = Promise.resolve();
   private disposed = false;
   private releaseError?: unknown;
-  constructor(configurations: WarpConfiguration[], private readonly factory: (configuration: WarpConfiguration) => WarpRuntime = config => new SippWarpRuntime(config)) {
+  /** Told when a load fitted the window of a model whose window was pending, so its owner can save it. */
+  onFitted?: (id: string, contextWindow: number) => void;
+  constructor(configurations: WarpConfiguration[], private readonly factory: (configuration: WarpConfiguration, hooks?: WarpRuntimeHooks) => WarpRuntime = (config, hooks) => new SippWarpRuntime(config, undefined, hooks)) {
     this.setConfigurations(configurations);
+  }
+  /**
+   * A load fitted a pending window: the resident model is now that window, so it is keyed and configured as
+   * the saved entry will be, and saving it rebinds instead of loading again.
+   */
+  private fitted(runtime: WarpRuntime, configuration: WarpConfiguration, contextWindow: number) {
+    const fitted: WarpConfiguration = { ...configuration, model: { ...configuration.model, contextWindow }, pendingFit: false };
+    if (this.resident?.runtime === runtime) this.resident.key = loadKey(fitted);
+    if (this.configurations.get(configuration.model.id) === configuration) this.configurations.set(configuration.model.id, fitted);
+    this.onFitted?.(configuration.model.id, contextWindow);
   }
   private setConfigurations(configurations: WarpConfiguration[]) {
     this.configurations = new Map(configurations.map(config => [config.model.id, config]));
@@ -75,7 +87,7 @@ export class WarpRuntimeCoordinator implements WarpRuntime {
     }
     await this.unload();
     signal.throwIfAborted();
-    const runtime = this.factory(configuration);
+    const runtime: WarpRuntime = this.factory(configuration, { onFitted: contextWindow => this.fitted(runtime, configuration, contextWindow) });
     this.resident = { key: loadKey(configuration), id: configuration.model.id, runtime };
     return runtime;
   }

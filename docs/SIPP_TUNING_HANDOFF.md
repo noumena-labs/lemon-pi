@@ -7,8 +7,7 @@
   Python binding. The engine fits the window with it and refuses an undeclared name
   (`FORGE-R0160`) or a value outside the declared domain (`FORGE-R0131`) at load.
 - `warpFeatures()` on the Node module reports `deployment-tuning` and `device-budget`; builds
-  without the Warp engine report none. Pi-warp refuses saved tuning on a build that lacks
-  `deployment-tuning` instead of loading defaults.
+  without the Warp engine report none. lemon-pi vendors a build that has both and does not check.
 - `warpDeviceBudget(runtime?)` reports the device budget a load with that runtime config gets now
   (Warp's reserve, capped at free memory less the residency margin). Pi-warp fits windows inside it,
   so a fitted window is one a load serves.
@@ -36,6 +35,18 @@ would let `/warp config` show what Warp runs rather than what was saved.
 it. `/warp config tune` therefore reloads the model once per candidate, which costs minutes on a
 large model. Per-turn overrides would help only for options that do not change what a session
 allocates; the engine leaves sizing those to the caller, so they need the metadata above first.
+
+## Device reserve on WDDM (from lemon-pi)
+
+`warpDeviceBudget` keeps `max(512 MiB, total / 6)` free on an evictable (WDDM) device and takes it from
+memory that is already free (`sizing.rs`, `DEVICE_RESERVE_FLOOR` and `reserve_share`). What the desktop
+and other applications hold is therefore paid twice: once by being in use, and again by a reserve meant
+for them to grow into. On a 16 GiB card with ~1.5 GiB in use, a load gets ~11.8 GiB, so a 13 GiB model
+is refused however `vram` is set. lemon-pi now states `warp.device_memory_bytes` itself (free less a
+`gpu-reserve` of 1 GiB on WDDM by default, user-adjustable down to Sipp's 512 MiB margin). Sipp should
+consider making the reserve a deployment setting, or counting memory already in use toward it
+(`reserve = max(floor, total / 6 - (total - free))`), so callers that pass no budget get the same.
+Note that an explicit `device_memory_bytes` is used as given, with no safety-margin cap.
 
 ## Found while verifying (pre-existing at 500d996, unrelated to tuning)
 

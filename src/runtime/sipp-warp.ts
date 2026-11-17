@@ -3,12 +3,22 @@ import type { WarpConfiguration } from '../provider/models.js';
 import type { WarpCapabilities, WarpModel, WarpRuntime, WarpRequest, WarpResult, WarpUsage } from './types.js';
 import { inspectNativeReadiness } from './readiness.js';
 import { namedEffort } from './uma.js';
-import { assertWarpSupports, createClient, loadSipp, warpFeatures, warpRuntimeConfig, type SippNative } from './sipp.js';
+import { createClient, gpuInfo, loadSipp, memoryBreakdown, memoryFixes, warpRuntimeConfig, type GpuInfo, type SippNative } from './sipp.js';
+import { assertWeightsFit, loadBudget } from './fitting.js';
 import { diagnosticTrace } from '../telemetry/trace.js';
-export type SippModule = Pick<SippNative, 'SippClient' | 'Endpoint' | 'getActiveBackend'> & Parameters<typeof assertWarpSupports>[0];
+export type SippModule = Pick<SippNative, 'SippClient' | 'Endpoint' | 'getActiveBackend' | 'backendObservabilityJson' | 'warpDeviceBudget'>;
+/** What a runtime reports to its owner: the window a load fitted, for a configuration whose window was pending. */
+export interface WarpRuntimeHooks { onFitted?(contextWindow: number): void }
 const loadNative: (backend: WarpConfiguration['backend']) => Promise<SippModule> = loadSipp;
-function explainLoadError(error: unknown): unknown {
-  if (!(error instanceof Error) || !/artifact_build_id [a-f0-9]{64} does not match the sealed content identity [a-f0-9]{64}/i.test(error.message)) return error;
+function explainLoadError(error: unknown, gpu: GpuInfo, weightBytes: number): unknown {
+  if (!(error instanceof Error)) return error;
+  // Sipp states memory refusals in raw bytes; say where the GPU's memory goes and what frees it.
+  if (/device bytes|no context window fits|budget is \d/i.test(error.message)) {
+    return new Error(`The model does not fit the GPU memory Warp may use. ${memoryBreakdown(gpu, weightBytes)}.
+${memoryFixes(gpu)}
+(${error.message})`, { cause: error });
+  }
+  if (!/artifact_build_id [a-f0-9]{64} does not match the sealed content identity [a-f0-9]{64}/i.test(error.message)) return error;
   return new Error(`${error.message}\nThe UMA's manifest and sealed contents disagree. Rebake the UMA with a Forge CLI built from the same Sipp source as this runtime, then retry. Changing warp.json or refitting context cannot repair the UMA.`, { cause: error });
 }
 /** Pi's history, in the shape Sipp renders through the artifact's own chat template. */
@@ -31,12 +41,10 @@ export class SippWarpRuntime implements WarpRuntime {
   private run?: SippTextRun;
   private pending?: Promise<WarpResult>;
   private disposed = false;
-  /** What the loaded Sipp build's Warp engine supports beyond generating (`warpFeatures`). */
-  private features: string[] = [];
   private readonly endpointId = 'pi-warp';
   /** Wall time of the completed artifact registration and endpoint load. */
   loadMs?: number;
-  constructor(private configuration?: WarpConfiguration, private readonly load = loadNative) {
+  constructor(private configuration?: WarpConfiguration, private readonly load = loadNative, private readonly hooks: WarpRuntimeHooks = {}) {
     this.identity = { engine: 'Warp', backend: configuration?.backend ?? 'cuda' };
   }
   rebind(model: WarpModel): void {
@@ -58,8 +66,6 @@ export class SippWarpRuntime implements WarpRuntime {
   /** What the template renders: the conversation, the offered tools, whether the model reasons and how hard. */
   private chatInput(request: WarpRequest) {
     const effort = namedEffort(this.capabilities, request.thinking);
-    // An older build drops a level it does not know and renders the default; refuse rather than claim the level.
-    if (effort && !this.features.includes('reasoning-effort')) throw new Error(`This Sipp build cannot apply reasoning level ${effort}. Update the vendored Sipp (npm run vendor:sipp), or choose thinking high or off.`);
     return { messages: toSippMessages(request),
       ...(request.tools.length && request.toolChoice !== 'none' ? { tools: request.tools } : {}),
       ...(this.capabilities.thinking && this.capabilities.thinkingSwitchable ? { reasoning: request.thinking !== undefined } : {}),
@@ -87,23 +93,33 @@ export class SippWarpRuntime implements WarpRuntime {
     this.guard(signal);
     const native = await this.load(configuration.backend); this.guard(signal);
     if (native.getActiveBackend() !== configuration.backend) throw new Error(`Sipp backend mismatch: ${configuration.backend} required`);
-    assertWarpSupports(native, configuration.load);
-    this.features = warpFeatures(native);
+    // The device budget: free memory less the reserve Warp keeps. A stated window spends what it leaves on
+    // longer prefill submissions; a window fitted at this load takes the weights plus the `vram` share of the rest.
+    const { gpuReserveBytes, ...load } = configuration.load ?? {};
+    const weightBytes = configuration.metadata.weightBytes;
+    const gpu = gpuInfo(native, load.gpu, gpuReserveBytes);
+    assertWeightsFit(gpu, weightBytes);
+    const pending = configuration.pendingFit;
+    const deviceMemoryBytes = loadBudget(gpu, weightBytes, pending ? configuration.vramFraction : undefined);
     const client = createClient(native);
     this.client = client;
     try {
       const model = await client.models.add([configuration.artifactPath]); this.guard(signal);
-      // Loading leaves the device budget to Sipp (free memory less the reserve Warp keeps): with the window
-      // stated, Warp spends what the window leaves on longer prefill submissions.
       const endpoint = await client.add(this.endpointId, native.Endpoint.local(model, {
-        runtime: warpRuntimeConfig({ ...configuration.load, contextWindow: configuration.model.contextWindow }) }));
+        runtime: warpRuntimeConfig({ ...load, ...(pending ? {} : { contextWindow: configuration.model.contextWindow }), ...(deviceMemoryBytes === undefined ? {} : { deviceMemoryBytes }) }) }));
       this.guard(signal);
+      if (pending) {
+        // Sipp served the largest window the budget admits; this load measured it, and later loads state it.
+        const { contextWindow } = await client.prepareChat([{ role: 'user', content: 'fit' }], { endpoint, maxTokens: 1 });
+        this.configuration = { ...configuration, model: { ...configuration.model, contextWindow }, pendingFit: false };
+        this.hooks.onFitted?.(contextWindow);
+      }
       this.endpoint = endpoint;
       this.loadMs = performance.now() - started;
     } catch (error) {
       await client.remove(this.endpointId).catch(() => {});
       this.client = undefined;
-      throw explainLoadError(error);
+      throw explainLoadError(error, gpu, weightBytes);
     }
   }
   generate(request: WarpRequest, options: Parameters<WarpRuntime['generate']>[1]): Promise<WarpResult> {

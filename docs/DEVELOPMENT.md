@@ -117,8 +117,7 @@ length and the template's reasoning levels. The optional `request.json` is a com
 checking the hit on the device (`WARP_TEST_REQUEST` in Warp's `lkl-metal/tests/prefix_state.rs`).
 Qwen3.8 DFlash2 on an M4: first token 6.2–6.8 s instead of about 25 s, same output. The vendored
 runtime must include Warp's baked prompts (`serving.baked_prompts`) and reasoning levels
-(`warpFeatures()` includes `reasoning-effort`); an older one runs every request cold, and lemon-pi
-refuses a `low` or `medium` level it cannot apply.
+(`warpFeatures()` includes `reasoning-effort`).
 
 ## Vendoring Sipp
 

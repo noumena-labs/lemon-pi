@@ -5,6 +5,7 @@ import { assertLocalArtifactPath, parseConfiguration, readableId, type WarpConfi
 import { readUmaMetadata } from '../runtime/uma.js';
 import { modelsDir } from '../runtime/paths.js';
 import { hubSpecFor } from '../hub/models-dir.js';
+import { minimumReserveBytes } from '../runtime/sipp.js';
 
 export interface CatalogEntry extends Record<string, unknown> {
   id?: string;
@@ -23,15 +24,24 @@ export interface CatalogEntry extends Record<string, unknown> {
 }
 /** When a Warp model loads ahead of its first prompt: in the terminal UI only (default), always, or never. */
 export type PreloadMode = 'tui' | 'always' | 'off';
-export interface CatalogSettings { preload?: PreloadMode; modelsDir?: string }
+export interface CatalogSettings {
+  preload?: PreloadMode;
+  modelsDir?: string;
+  /** Device bytes Warp leaves free beside a session on every GPU; absent, 1 GiB on a WDDM GPU and Sipp's own elsewhere. */
+  gpuReserveBytes?: number;
+  /** Files in the models folder taken off the list, which Warp does not set up again by itself. */
+  unlisted?: string[];
+}
 export interface CatalogDocument extends Record<string, unknown> { version: 2; settings?: CatalogSettings; models: CatalogEntry[] }
 
 export function catalogSettings(document: Pick<CatalogDocument, 'settings'>): Required<Pick<CatalogSettings, 'preload'>> & CatalogSettings {
   const settings: unknown = document.settings ?? {};
   if (!settings || typeof settings !== 'object' || Array.isArray(settings)) throw new Error('settings must be an object');
-  const { preload = 'tui', modelsDir } = settings as Record<string, unknown>;
+  const { preload = 'tui', modelsDir, gpuReserveBytes, unlisted } = settings as Record<string, unknown>;
   if (preload !== 'tui' && preload !== 'always' && preload !== 'off') throw new Error('settings.preload must be tui, always or off');
   if (modelsDir !== undefined && (typeof modelsDir !== 'string' || !modelsDir.trim())) throw new Error('settings.modelsDir must be a directory path');
+  if (gpuReserveBytes !== undefined && !(Number.isSafeInteger(gpuReserveBytes) && (gpuReserveBytes as number) >= minimumReserveBytes)) throw new Error('gpu-reserve must be at least 512MiB: Sipp keeps that much free beside every load');
+  if (unlisted !== undefined && !(Array.isArray(unlisted) && unlisted.every(file => typeof file === 'string'))) throw new Error('settings.unlisted must be a list of file paths');
   return { ...(settings as CatalogSettings), preload };
 }
 export interface WarpCatalog {
@@ -53,9 +63,7 @@ export async function parseCatalog(value: unknown, filename: string): Promise<Wa
   if (object.version !== 2 || !Array.isArray(object.models)) throw new Error('Expected Warp catalog version 2 with a models array');
   const entries = (object.models as unknown[]).map(entry => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Error('Each Warp model must be an object');
-    const copy = { ...entry } as CatalogEntry;
-    delete copy.artifactIdentity;
-    return copy;
+    return { ...entry } as CatalogEntry;
   });
   const document: CatalogDocument = { ...object, version: 2, models: entries };
   catalogSettings(document);
@@ -68,6 +76,9 @@ export async function parseCatalog(value: unknown, filename: string): Promise<Wa
         used.add(entry.id);
       }
       const configuration = await parseConfiguration(entry, filename);
+      // The GPU reserve is global; it shapes every load, so each configuration carries it in its load key.
+      const reserve = catalogSettings(document).gpuReserveBytes;
+      if (reserve !== undefined) configuration.load = { ...configuration.load, gpuReserveBytes: reserve };
       if (!entry.id) {
         let id = readableId(configuration.metadata.family);
         if (used.has(id)) id += `-${configuration.metadata.artifactIdentity.slice(0, 8)}`;

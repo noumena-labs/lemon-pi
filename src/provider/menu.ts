@@ -4,7 +4,7 @@ import { defaultOrg, searchModels, type HubRepo } from '../hub/hf-api.js';
 import { buildName, unsupportedHost } from '../hub/target.js';
 import { insideModelsDir, listLocalModels, type LocalModel } from '../hub/models-dir.js';
 import { modelsDir } from '../runtime/paths.js';
-import { columnWidth, modelStatus, preloadModes, presets, settingNames, tuningValues, warpUsage, type WarpCatalogService } from './commands.js';
+import { columnWidth, globalSettingNames, globalSettings, modelStatus, preloadModes, presets, settingNames, tuningValues, warpUsage, type WarpCatalogService } from './commands.js';
 import { modelSettings, tuningGuidance, tuningSummary } from './config-options.js';
 import { windowCandidates } from '../runtime/tune.js';
 
@@ -56,12 +56,6 @@ export function defaultRepos(): Promise<HubRepo[]> {
   return repoCache.repos;
 }
 
-/** Settings whose change refits the window, so saving them loads the model once. UMA tunables refit a fitted window. */
-function refits(name: string, fitted: boolean, reset: boolean): boolean {
-  const when = modelSettings[name]?.refits ?? 'fitted';
-  return when === 'set' || (when === 'fitted' && fitted) || (when === 'reset' && reset);
-}
-
 export function createWarpMenus(host: WarpMenuHost) {
   const { service } = host;
   const notify = (ctx: ExtensionCommandContext, text: string, level: 'info' | 'warning' | 'error' = 'info') => ctx.ui.notify(text, level);
@@ -74,24 +68,10 @@ export function createWarpMenus(host: WarpMenuHost) {
     return selected ? service.nameOf(selected) : host.piModel(ctx) ?? 'no model';
   };
 
-  /** Runs a catalog change that loads the model to fit its window, showing that the GPU is busy meanwhile. */
-  async function fitting(ctx: ExtensionCommandContext, label: string, words: string[]): Promise<string> {
-    host.status(ctx, `Warp · fitting ${label} to the GPU…`);
-    try { return await host.run(words, ctx); } finally { host.status(ctx, undefined); }
-  }
-
-  /** Sets up a local file, fitting its window to the GPU or taking a stated one, and selects it. Returns the selection. */
+  /** Sets up a local file and selects it. Nothing loads: its window is fitted to the GPU at its first load. */
   async function setUp(ctx: ExtensionCommandContext, filename: string): Promise<string | undefined> {
     if (!filename.toLowerCase().endsWith('.uma')) { notify(ctx, `${filename} is not a .uma file.`, 'error'); return undefined; }
-    const mode = await pick(ctx, `Set up ${path.basename(filename)} · context window`, [['Fit it to the GPU (loads it once to measure)', 'fit'], ['Enter a window in tokens…', 'state']]);
-    if (mode === undefined) return undefined;
-    let words = ['models', filename];
-    if (mode === 'state') {
-      const tokens = await ask(ctx, 'Context window in tokens', '32768');
-      if (tokens === undefined) return undefined;
-      words = [...words, '--context', tokens];
-    }
-    notify(ctx, mode === 'fit' ? await fitting(ctx, path.basename(filename), words) : await host.run(words, ctx));
+    notify(ctx, await host.run(['models', filename], ctx));
     return host.selected(ctx);
   }
 
@@ -115,13 +95,13 @@ export function createWarpMenus(host: WarpMenuHost) {
     const rows: Array<[string, Choice]> = [
       ...service.catalog.document.models.map((entry, index): [string, Choice] =>
         [`${entry.id === selected ? '● ' : '  '}${row(service.name(index), modelStatus(service.catalog, index, loaded), width)}`, { kind: 'model', id: service.idAt(index) }]),
-      ...downloads.map((model): [string, Choice] => [`  ${row(path.basename(model.path), `downloaded, not set up · ${(model.size / 2 ** 30).toFixed(2)} GB${model.source ? ` · ${model.source.repo}` : ''}`, width)}`, { kind: 'file', path: model.path }]),
+      ...downloads.map((model): [string, Choice] => [`  ${row(path.basename(model.path), `downloaded, not listed · ${(model.size / 2 ** 30).toFixed(2)} GiB${model.source ? ` · ${model.source.repo}` : ''}`, width)}`, { kind: 'file', path: model.path }]),
       ['  Add a file…', { kind: 'add' }],
       ...(service.catalog.document.models.length ? [['  Unlist a model…', { kind: 'unlist' }] as [string, Choice]] : []),
       ...(downloads.length || service.catalog.document.models.some((_entry, index) => insideModelsDir(folder(service), service.artifactAt(index)))
         ? [['  Delete a downloaded model…', { kind: 'delete' }] as [string, Choice]] : []),
     ];
-    const choice = await pick(ctx, `Models · Pi is using ${using(ctx)}`, rows);
+    const choice = await pick(ctx, `Models · Pi is using ${using(ctx)} · /model switches too`, rows);
     if (!choice) return undefined;
     if (choice.kind === 'model') return use(ctx, choice.id);
     if (choice.kind === 'unlist') { await unlist(ctx); return undefined; }
@@ -135,7 +115,7 @@ export function createWarpMenus(host: WarpMenuHost) {
     const id = await pick(ctx, 'Unlist which model? Its file is kept.', service.catalog.document.models.map((entry, index): [string, string] =>
       [`${entry.id === host.selected(ctx) ? '● ' : '  '}${row(service.name(index), path.basename(entry.artifactPath), nameWidth([]))}`, service.idAt(index)]));
     if (!id) return;
-    if (!await ctx.ui.confirm(`Unlist ${service.nameOf(id)}?`, `${file(id)} is kept; set it up again from /warp models.`)) return;
+    if (!await ctx.ui.confirm(`Unlist ${service.nameOf(id)}?`, `${file(id)} is kept, and Warp does not list it again by itself; set it up again from /warp models.`)) return;
     notify(ctx, await host.run(['models', 'unlist', id], ctx));
   }
 
@@ -147,7 +127,7 @@ export function createWarpMenus(host: WarpMenuHost) {
         ? [[`${entry.id === host.selected(ctx) ? '● ' : '  '}${row(service.name(index), path.basename(entry.artifactPath), width)}`,
           { reference: service.idAt(index), name: service.name(index), file: service.artifactAt(index) }] as [string, { reference: string; name: string; file: string }]] : []),
       ...downloads.map((model): [string, { reference: string; name: string; file: string }] =>
-        [`  ${row(path.basename(model.path), `downloaded, not set up · ${(model.size / 2 ** 30).toFixed(2)} GB`, width)}`, { reference: path.basename(model.path), name: path.basename(model.path), file: model.path }]),
+        [`  ${row(path.basename(model.path), `downloaded, not listed · ${(model.size / 2 ** 30).toFixed(2)} GiB`, width)}`, { reference: path.basename(model.path), name: path.basename(model.path), file: model.path }]),
     ];
     const chosen = await pick(ctx, 'Delete which downloaded model from disk?', rows);
     if (!chosen) return;
@@ -155,15 +135,14 @@ export function createWarpMenus(host: WarpMenuHost) {
     notify(ctx, await host.run(['models', 'delete', chosen.reference], ctx));
   }
 
-  /** Explains a setting, offers its allowed values, and saves the choice for the model on the page. */
+  /** Offers a setting's allowed values, with its explanation a row away, and saves the choice. Nothing loads. */
   async function editSetting(ctx: ExtensionCommandContext, id: string, name: string): Promise<void> {
     const entry = service.catalog.document.models[service.resolve(id)]!;
-    notify(ctx, await service.describeOption(id, name));
-    const custom = Symbol('custom'), reset = Symbol('reset');
+    const custom = Symbol('custom'), reset = Symbol('reset'), explain = Symbol('explain');
     const presets: Record<string, Array<[string, string | symbol]>> = {
-      context: [['Enter a window in tokens…', custom], [`Fit to the GPU again (vram ${entry.vramFraction ?? 0.75})`, reset]],
-      vram: [['0.5', '0.5'], ['0.75 (default)', '0.75'], ['0.9', '0.9'], ['Another fraction…', custom]],
-      'kv-cache-bytes': [['0 — off, fastest decode (default)', '0'], ['auto — Sipp sizes the pool', 'auto'], ['Enter a size (e.g. 1GiB)…', custom]],
+      context: [['Enter a window in tokens…', custom], [`Fit to the GPU at the next load (vram ${entry.vramFraction ?? 0.75})`, reset]],
+      vram: [['0.5', '0.5'], ['0.75 (default)', '0.75'], ['0.9', '0.9'], ['1 (all the memory Warp may use)', '1'], ['Another fraction…', custom]],
+      'prefix-pool': [['0 — off, fastest decode (default)', '0'], ['auto — Sipp sizes the pool', 'auto'], ['Enter a size (e.g. 1GiB)…', custom]],
       'host-memory': [['1GiB (default)', reset], ['2GiB', '2GiB'], ['4GiB', '4GiB'], ['Enter a size…', custom]],
       gpu: [['0 (default)', reset], ['Enter a CUDA device number…', custom]],
       path: [['Enter a path…', custom]],
@@ -176,33 +155,36 @@ export function createWarpMenus(host: WarpMenuHost) {
         ...values.filter(value => value !== domain.default).map((value): [string, string] => [labels[value] ? `${value} — ${labels[value]}` : String(value), String(value)]),
         ...(values.length < domain.maximum - domain.minimum + 1 ? [[`Enter a value (${domain.minimum}..${domain.maximum})…`, custom] as [string, symbol]] : [])];
     }
-    const choice = await pick(ctx, `${service.nameOf(id)} · ${name}: ${service.settingValue(id, name)}`, presets[name] ?? []);
-    if (choice === undefined) return;
-    let words: string[];
-    if (choice === reset) words = ['config', '--model', id, name, 'reset'];
-    else {
-      const value = choice === custom ? await ask(ctx, `New ${name} for ${service.nameOf(id)}`, service.settingValue(id, name)) : choice as string;
-      if (value === undefined) return;
-      words = ['config', '--model', id, name, value];
+    while (true) {
+      const summary = modelSettings[name]?.summary ?? (domain ? tuningSummary(service.catalog.configurations.find(value => value.model.id === id)!.metadata, name) : '');
+      const choice = await pick(ctx, `${service.nameOf(id)} · ${name}: ${service.settingValue(id, name)}${summary ? ` — ${summary}` : ''}`, [...presets[name] ?? [], ['What does it do?', explain]]);
+      if (choice === undefined) return;
+      if (choice === explain) { notify(ctx, await service.describeOption(id, name)); continue; }
+      let words: string[];
+      if (choice === reset) words = ['config', '--model', id, name, 'reset'];
+      else {
+        const value = choice === custom ? await ask(ctx, `New ${name} for ${service.nameOf(id)}`, service.settingValue(id, name)) : choice as string;
+        if (value === undefined) return;
+        words = ['config', '--model', id, name, value];
+      }
+      notify(ctx, await host.run(words, ctx));
+      return;
     }
-    const refit = refits(name, entry.vramFraction !== undefined || name === 'vram', choice === reset);
-    if (refit && !await ctx.ui.confirm(`Refit ${service.nameOf(id)}?`, 'Fitting loads the model once to measure the window, and unloads the current model first.')) return;
-    notify(ctx, refit ? await fitting(ctx, service.nameOf(id), words) : await host.run(words, ctx));
   }
 
-  /** Offers the presets with what each sets, and applies one; every preset refits the window. */
+  /** Offers the presets with what each sets, and applies one; a fitted window is refitted at the next load. */
   async function applyPreset(ctx: ExtensionCommandContext, id: string): Promise<void> {
     const preset = await pick(ctx, `${service.nameOf(id)} · preset`, Object.entries(presets).map(([name, summary]): [string, string] => [row(name, summary, 10), name]));
     if (!preset) return;
-    if (!await ctx.ui.confirm(`Apply ${preset} to ${service.nameOf(id)}?`, 'It refits the context window: Warp loads the model once to measure it, unloading the current model first.')) return;
-    notify(ctx, await fitting(ctx, service.nameOf(id), ['config', '--model', id, 'preset', preset]));
+    notify(ctx, await host.run(['config', '--model', id, 'preset', preset], ctx));
   }
 
   /** Measures each decode window, one load apiece, and keeps the fastest; the footer shows progress. */
   async function tune(ctx: ExtensionCommandContext, id: string): Promise<void> {
     const domain = service.catalog.configurations.find(value => value.model.id === id)!.metadata.tuningDomains.window!;
     const loads = windowCandidates(domain).length;
-    if (!await ctx.ui.confirm(`Tune ${service.nameOf(id)} for this GPU?`, `Warp loads it ${loads} times (windows ${windowCandidates(domain).join(', ')}) and times a fixed reply at each, then keeps the fastest that writes the same text. The current model is unloaded first. Large models take several minutes per load.`)) return;
+    const pending = service.catalog.configurations.find(value => value.model.id === id)?.pendingFit;
+    if (!await ctx.ui.confirm(`Tune ${service.nameOf(id)} for this GPU?`, `Warp loads it ${loads} times (windows ${windowCandidates(domain).join(', ')}) and times a fixed reply at each, then keeps the fastest that writes the same text.${pending ? ' It loads once more first, to fit its window.' : ''} The current model is unloaded first. Large models take several minutes per load.`)) return;
     notify(ctx, await host.run(['config', '--model', id, 'tune'], ctx));
   }
 
@@ -223,7 +205,7 @@ export function createWarpMenus(host: WarpMenuHost) {
           { kind: domains[name]!.minimum === domains[name]!.maximum ? 'tuning' : 'setting', name }]),
         ...(config ? [['Apply a preset (speed, context, default)…', { kind: 'preset' }] as [string, Action]] : []),
         ...(config && tunable ? [['Tune for this GPU (measures each decode window)…', { kind: 'tune' }] as [string, Action]] : []),
-        ...(config ? [host.loaded() === id ? ['Unload it from the GPU', { kind: 'unload' }] : ['Load it now', { kind: 'load' }]] as Array<[string, Action]> : []),
+        ...(config ? [host.loaded() === id ? ['Unload it from the GPU', { kind: 'unload' }] : [config.pendingFit ? 'Load it now (fits its window to the GPU)' : 'Load it now', { kind: 'load' }]] as Array<[string, Action]> : []),
         ...(config ? [["Make it Pi's startup model", { kind: 'default' }] as [string, Action]] : []),
         ['Details (metadata, file origin, Pi model ID)', { kind: 'details' }],
         ['Switch model…', { kind: 'switch' }],
@@ -238,7 +220,27 @@ export function createWarpMenus(host: WarpMenuHost) {
       if (action.kind === 'tune') { await tune(ctx, id); continue; }
       if (action.kind === 'setting') { await editSetting(ctx, id, action.name); continue; }
       notify(ctx, await host.run(['config', '--model', id, action.kind], ctx));
-      if (action.kind !== 'default') return;
+    }
+  }
+
+  /** Settings for every model: preload, models folder, GPU reserve. Changes return here. */
+  async function globalPage(ctx: ExtensionCommandContext): Promise<void> {
+    while (true) {
+      const which = await pick(ctx, 'Global settings (all models)', globalSettingNames.map((name): [string, string] => [row(name, `${service.globalValue(name)} — ${globalSettings[name]!.summary}`, 14), name]));
+      if (!which) return;
+      const explain = Symbol('explain');
+      let value: string | symbol | undefined;
+      if (which === 'preload') value = await pick<string | symbol>(ctx, `preload: ${service.globalValue(which)}`, [...Object.entries(preloadModes).map(([name, text]): [string, string] => [row(name, text, 10), name]), ['What does it do?', explain]]);
+      else if (which === 'models-dir') {
+        const choice = await pick<string | symbol>(ctx, `Models folder: ${service.globalValue(which)}`, [['Choose a folder…', 'set'], ['Reset to the default (~/.sipp/models)', 'reset'], ['What does it do?', explain]]);
+        value = choice === 'set' ? await ask(ctx, 'Models folder', service.globalValue(which)) : choice;
+      } else if (which === 'gpu-reserve') {
+        const choice = await pick<string | symbol>(ctx, `GPU reserve: ${service.globalValue(which)}`, [['auto — 1 GiB on a Windows desktop GPU (default)', 'reset'], ['512MiB — the least; most room for the model', '512MiB'],
+          ['2GiB — more headroom for other GPU applications', '2GiB'], ['Enter a size…', 'custom'], ['What does it do?', explain]]);
+        value = choice === 'custom' ? await ask(ctx, 'GPU memory to leave free (e.g. 768MiB)', '1GiB') : choice;
+      }
+      if (value === explain) { notify(ctx, service.describeGlobal(which)); continue; }
+      if (typeof value === 'string') notify(ctx, await host.run(['config', 'global', which, value], ctx));
     }
   }
 
@@ -266,29 +268,26 @@ export function createWarpMenus(host: WarpMenuHost) {
     models: async ctx => { await models(ctx); },
     hub: async ctx => hub(ctx),
     config: async ctx => {
-      let id = host.selected(ctx);
-      if (!id || !service.catalog.document.models.some(entry => entry.id === id)) {
-        notify(ctx, `Pi is using ${using(ctx)}, not a Warp model — pick a Warp model to configure.`);
-        id = await models(ctx);
-        if (!id) return;
+      // Two kinds of settings: the selected model's, and those for every model.
+      while (true) {
+        const selected = host.selected(ctx);
+        const page = await pick(ctx, 'Settings', [
+          [row('Model settings', selected ? `${service.nameOf(selected)} (${state(selected)})` : 'pick a Warp model first', 18), 'model'],
+          [row('Global settings', 'preload, models folder, GPU reserve — all models', 18), 'global'],
+        ]);
+        if (!page) return;
+        if (page === 'global') { await globalPage(ctx); continue; }
+        let id = selected;
+        if (!id || !service.catalog.document.models.some(entry => entry.id === id)) {
+          notify(ctx, `Pi is using ${using(ctx)}, not a Warp model — pick a Warp model to configure.`);
+          id = await models(ctx);
+          if (!id) continue;
+        }
+        await settingsPage(ctx, id);
       }
-      await settingsPage(ctx, id);
     },
     info: async ctx => notify(ctx, await host.info(ctx)),
     help: async ctx => notify(ctx, warpUsage),
-    prefs: async ctx => {
-      const prefs = service.settings();
-      const which = await pick(ctx, 'Warp preferences (all models)', [[row('preload', `${prefs.preload} — ${preloadModes[prefs.preload]}`), 'preload'],
-        [row('models-dir', modelsDir(prefs.modelsDir)), 'models-dir']]);
-      if (which === 'preload') {
-        const mode = await pick(ctx, 'Load the selected model before its first prompt', Object.entries(preloadModes).map(([name, text]): [string, string] => [row(name, text), name]));
-        if (mode) notify(ctx, await host.run(['prefs', 'preload', mode], ctx));
-      } else if (which === 'models-dir') {
-        const choice = await pick(ctx, `Models folder: ${modelsDir(prefs.modelsDir)}`, [['Choose a folder…', 'set'], ['Reset to the default (~/.sipp/models)', 'reset']]);
-        const directory = choice === 'set' ? await ask(ctx, 'Models folder', modelsDir(prefs.modelsDir)) : choice;
-        if (directory) notify(ctx, await host.run(['prefs', 'models-dir', directory], ctx));
-      }
-    },
   };
 
   /** The Warp menu; its title says which model Pi is using and whether it is loaded. */
@@ -297,11 +296,10 @@ export function createWarpMenus(host: WarpMenuHost) {
     const running = host.downloading();
     const title = selected ? `Warp · using ${service.nameOf(selected)} (${state(selected)})` : `Warp · no Warp model selected (Pi is using ${host.piModel(ctx) ?? 'no model'})`;
     const rows: Array<[string, string]> = [
-      [row('models', 'Select a local model'), 'models'],
+      [row('models', 'Manage local models (Pi\'s /model switches too)'), 'models'],
       [row('hub', running ? `Downloading ${running.label}${running.percent === undefined ? '' : ` ${running.percent}%`} — open to cancel` : 'Find and download models from Hugging Face'), 'hub'],
-      [row('config', selected ? `Settings for ${service.nameOf(selected)}` : 'Settings of a model (pick one first)'), 'config'],
-      [row('info', 'Status and last-request speed'), 'info'],
-      [row('prefs', 'Preload and models folder'), 'prefs'],
+      [row('config', selected ? `Settings for ${service.nameOf(selected)}, and global settings` : 'Model and global settings'), 'config'],
+      [row('info', 'Status, GPU memory and last-request speed'), 'info'],
       [row('help', 'Command reference'), 'help'],
     ];
     const command = await pick(ctx, title, rows);

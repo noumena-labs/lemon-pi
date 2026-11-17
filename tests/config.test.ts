@@ -39,21 +39,22 @@ it('loads local descriptor paths and rejects network sources or incorrect backen
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-it('derives identity from UMA, requires a window, and validates limits, metadata hashes and version', async () => {
+it('derives identity from UMA, fits a missing window at the next load, and validates limits, metadata hashes and version', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-uma-'));
   const config = path.join(dir, 'warp.json'), artifact = path.join(dir, 'model.uma');
   try {
     await writeUmaFixture(artifact);
-    // A session is allocated in full for its window, so no window is ever assumed from the artifact maximum.
+    // A session is allocated in full for its window, so a missing window is fitted by the next load at the
+    // default share; until then Pi sees a provisional window, never the artifact maximum by assumption.
     await writeOne(config, { artifactPath: artifact, model: 'ignored' });
-    await expect(readConfiguration(config)).rejects.toThrow('contextWindow is not set');
+    expect(await readConfiguration(config)).toMatchObject({ pendingFit: true, vramFraction: 0.75, model: { contextWindow: 32768 } });
+    await writeOne(config, { artifactPath: artifact, vramFraction: 0.5 });
+    expect(await readConfiguration(config)).toMatchObject({ pendingFit: true, vramFraction: 0.5 });
     await writeOne(config, { artifactPath: artifact, model: 'ignored', contextWindow: 16384 });
     expect((await readConfiguration(config)).model).toMatchObject({ id: 'fixture-family', revision: 'registration-fixture', name: 'fixture-family', contextWindow: 16384 });
-    const fitted = { artifactPath: artifact, vramFraction: 0.75, contextWindow: 32768, artifactIdentity: (await readConfiguration(config)).metadata.artifactIdentity };
+    const fitted = { artifactPath: artifact, vramFraction: 0.75, contextWindow: 32768 };
     await writeOne(config, fitted);
     expect(await readConfiguration(config)).toMatchObject({ vramFraction: 0.75, model: { contextWindow: 32768 } });
-    await writeOne(config, { ...fitted, artifactIdentity: 'another-build' });
-    expect((await readConfiguration(config)).model.contextWindow).toBe(32768);
     await writeOne(config, { ...fitted, vramFraction: 1.5 });
     await expect(readConfiguration(config)).rejects.toThrow('vramFraction');
     await writeUmaFixture(artifact, { maximumContext: 7 });

@@ -5,7 +5,6 @@ import { catalogSettings, readCatalog, saveCatalog, type WarpCatalog } from './c
 import { WarpCatalogService, executeWarpCommand, completeWarpArgument, saveStartupDefault, tokenizeWarpArguments, warpSubcommands, warpUsage, type CompletionHints, type HubEnvironment } from './commands.js';
 import { toPiModel } from './models.js';
 import { createWarpMenus, defaultRepos, uncataloguedModels } from './menu.js';
-import { fitContext } from '../runtime/fitting.js';
 import { WarpRuntimeCoordinator } from '../runtime/coordinator.js';
 import { forgetResident, residentCoordinator } from '../runtime/residency.js';
 import { createWarpProvider } from './provider.js';
@@ -14,12 +13,14 @@ import { syncCompactionSettings } from './compaction-settings.js';
 import { inspectNativeReadiness } from '../runtime/readiness.js';
 import { activePiProcesses, markPiActive } from '../runtime/live-process.js';
 import { traceProblem } from '../telemetry/trace.js';
-import { gpuInfo, loadSipp } from '../runtime/sipp.js';
+import { gpuInfo, loadSipp, memoryBreakdown, type GpuInfo } from '../runtime/sipp.js';
 import type { TuneProgress } from '../runtime/tune.js';
 import { formatProgress } from '../hub/pull.js';
 import type { WarpConfiguration } from './models.js';
 import type { WarpRuntime } from '../runtime/types.js';
+import type { WarpRuntimeHooks } from '../runtime/sipp-warp.js';
 
+const readGpu = async (configuration: WarpConfiguration) => gpuInfo(await loadSipp(configuration.backend), configuration.load?.gpu, configuration.load?.gpuReserveBytes);
 type AutocompleteProvider = ReturnType<Parameters<ExtensionContext['ui']['addAutocompleteProvider']>[0]>;
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 const count = (value: number) => value.toLocaleString('en-US');
@@ -27,8 +28,9 @@ const joined = (...parts: Array<string | false | undefined | 0>) => parts.filter
 
 /** Catalog ownership stays here; the provider and runtime resolve it on every request. */
 export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial: WarpCatalog, initialError?: string, options: {
-  runtimeFactory?: (configuration: WarpConfiguration) => WarpRuntime;
-  fit?: typeof fitContext;
+  runtimeFactory?: (configuration: WarpConfiguration, hooks?: WarpRuntimeHooks) => WarpRuntime;
+  /** Where `/warp info` reads GPU memory; by default the Sipp runtime's. */
+  gpu?: (configuration: WarpConfiguration) => Promise<GpuInfo>;
 } = {}) {
   let catalog = initial;
   // The catalog lives at <agentDir>/extensions/warp.json; its agent dir owns the Pi settings Warp reads and writes.
@@ -51,8 +53,11 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
       ctx.ui.notify(`Pi compaction settings leave too little room for ${model.name ?? model.id}. Run /reload to apply the limits Warp set for its context window.`, 'warning');
     }
   };
-  /** Pi's compaction limits follow each Warp model's context window; returns the models whose limits changed. */
-  const syncCompaction = () => syncCompactionSettings(agentDir, catalog.document.models);
+  /**
+   * Pi's compaction limits follow each Warp model's context window, provisional ones included until the first
+   * load fits them; returns the models whose limits changed.
+   */
+  const syncCompaction = () => syncCompactionSettings(agentDir, catalog.configurations.map(config => config.model));
   const integration = createWarpProvider(runtime, () => catalog.configurations.map(config => config.model));
   const publish = () => pi.registerProvider(integration.provider);
   publish();
@@ -97,7 +102,7 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     let shown = 0;
     const hub: HubEnvironment = {
       signal: controller.signal,
-      gpu: async () => gpuInfo(await loadSipp()),
+      gpu: async () => gpuInfo(await loadSipp(), 0, service.settings().gpuReserveBytes),
       progress: progress => {
         if (download) download.percent = progress.total ? Math.floor(progress.received * 100 / progress.total) : undefined;
         if (Date.now() - shown < 500 && progress.received < progress.total) return;
@@ -113,12 +118,14 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
         confirm: message => ctx.ui.confirm('Download from Hugging Face?', message),
       } : {}),
     };
-    notify(ctx, `Downloading ${label}. Progress shows in the footer; /warp hub cancel stops it and keeps the partial download.`);
+    notify(ctx, `Downloading ${label}. Progress shows in the footer; /warp hub cancel stops it and keeps the partial download. When it finishes, Warp sets it up and switches to it.`);
     void (async () => {
       try {
-        notify(ctx, await run(['hub', ...args], ctx, hub));
+        notify(ctx, await quietly(ctx, () => run(['hub', ...args], ctx, hub)));
         // A model set up before its file was deleted is usable again without another /warp command.
         await refreshCatalog(ctx);
+        // The new model's compaction limits, which Pi applies on reload.
+        await applyCompactionLimits(ctx);
       }
       catch (error) {
         // The same arguments resume it: a partial from another revision is started over, not continued.
@@ -203,17 +210,29 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
   const assertIdle = (ctx: ExtensionContext) => {
     if (!ctx.isIdle()) throw new Error('Wait for the current turn to finish, or press Esc to stop it, before changing Warp models.');
   };
+  /** Pi's view of the selected Warp model follows the catalog; a turn in progress keeps its model until it ends. */
+  let selectionStale = false;
+  const refreshSelection = async (ctx: ExtensionContext) => {
+    selectionStale = false;
+    if (ctx.model?.provider === 'warp') {
+      const selected = runtime.modelFor(ctx.model.id);
+      if (selected) await pi.setModel(toPiModel(selected));
+      else ctx.ui.notify('The selected Warp model is no longer available. Choose another with /model or /warp models; none is substituted automatically.', 'warning');
+      warnCompaction(ctx, ctx.model.id);
+    }
+    showSelection(ctx);
+  };
+  /** Adopts a saved catalog without waiting for Pi to be idle: a background download, a fitted window. */
+  const adopt = async (next: WarpCatalog, ctx: ExtensionContext) => {
+    await runtime.update(next.configurations);
+    catalog = next; service.adopt(next); publish();
+    if (ctx.isIdle()) await refreshSelection(ctx); else selectionStale = true;
+  };
   const apply = async (next: WarpCatalog, ctx: ExtensionContext) => {
     assertIdle(ctx);
     await runtime.update(next.configurations);
     catalog = next; service.adopt(next); publish();
-    if (ctx.model?.provider === 'warp') {
-      const selected = runtime.modelFor(ctx.model.id);
-      if (selected) await pi.setModel(toPiModel(selected));
-      else ctx.ui.notify('The selected Warp model is no longer available. Choose another with /warp models; none is substituted automatically.', 'warning');
-      warnCompaction(ctx, ctx.model.id);
-    }
-    showSelection(ctx);
+    await refreshSelection(ctx);
   };
   /** A model that needs attention because its file was missing, whose file is back (downloaded again, say). */
   const restored = async () => (await Promise.all(catalog.errors.map(error => catalog.document.models[error.index])
@@ -228,15 +247,44 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     try { await apply(await readCatalog(filename), ctx); }
     catch (error) { notify(ctx, `Warp kept its previous catalog: ${filename} could not be read (${error instanceof Error ? error.message : String(error)}).`, 'warning'); }
   };
-  const service = new WarpCatalogService(filename, initial, { fit: options.fit, maintenance: action => runtime.maintenance(action),
+  // Changes made outside a command (a finished download, setting up downloads at startup) save quietly: they
+  // add models or fill in a fitted window, which never evicts the loaded model or switches mid-turn.
+  let quietContext: ExtensionContext | undefined;
+  const quietly = async <T>(ctx: ExtensionContext, action: () => Promise<T>): Promise<T> => {
+    const previous = quietContext;
+    quietContext = ctx;
+    try { return await action(); } finally { quietContext = previous; }
+  };
+  const service = new WarpCatalogService(filename, initial, { maintenance: action => runtime.maintenance(action),
     persist: async (document, previous) => {
-      const ctx = activeContext;
+      const ctx = activeContext ?? quietContext;
       if (!ctx) throw new Error('Warp catalog changes require an active command');
-      assertIdle(ctx);
+      if (activeContext) assertIdle(ctx);
       const next = await saveCatalog(filename, document, previous);
-      await apply(next, ctx);
+      if (activeContext) await apply(next, ctx); else await adopt(next, ctx);
       return next;
     } });
+
+  /**
+   * A load fitted the window of a model set up without one: save it, so later loads state it and Pi's model,
+   * compaction limits and /warp show it. The resident model is already keyed to it, so saving does not reload.
+   */
+  let fitWrite: Promise<void> = Promise.resolve();
+  const recordFit = async (id: string, contextWindow: number) => {
+    const ctx = completionContext;
+    if (!ctx) return;
+    if (!await quietly(ctx, () => service.recordFit(id, contextWindow))) return;
+    notify(ctx, `Warp fitted ${nameOf(id)}'s context window to this GPU: ${count(contextWindow)} tokens.`);
+    // A command that loaded it updates Pi's compaction limits itself when it ends, reloading Pi to apply them.
+    if (activeContext) return;
+    const updated = await syncCompaction().catch(() => []);
+    if (updated.length) notify(ctx, `Warp updated Pi's compaction limits for ${updated.map(nameOf).join(', ')}. Run /reload to apply them.`);
+  };
+  runtime.onFitted = (id, contextWindow) => {
+    fitWrite = fitWrite.then(() => recordFit(id, contextWindow)).catch(error => {
+      if (completionContext) notify(completionContext, `Warp could not save ${nameOf(id)}'s fitted window: ${error instanceof Error ? error.message : String(error)}`, 'warning');
+    });
+  };
 
   const use = async (ctx: ExtensionContext, id: string) => {
     assertIdle(ctx);
@@ -247,8 +295,12 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
   };
   const loadNow = async (ctx: ExtensionContext, id: string) => {
     assertIdle(ctx);
+    const pending = runtime.configurationFor(id)?.pendingFit;
     const loaded = await load(ctx, id);
-    return loaded ? `${nameOf(id)} is loaded${runtime.residentModel?.loadMs === undefined ? '' : ` (load ${seconds(runtime.residentModel.loadMs)})`}.` : `Loading ${nameOf(id)} was cancelled.`;
+    // A window fitted by this load is saved before the command returns, so the next command sees it.
+    await fitWrite;
+    const window = pending && runtime.configurationFor(id) && !runtime.configurationFor(id)!.pendingFit ? `; its context window was fitted to this GPU: ${count(runtime.modelFor(id)!.contextWindow)} tokens` : '';
+    return loaded ? `${nameOf(id)} is loaded${runtime.residentModel?.loadMs === undefined ? '' : ` (load ${seconds(runtime.residentModel.loadMs)})`}${window}.` : `Loading ${nameOf(id)} was cancelled.`;
   };
   const unloadNow = async (ctx: ExtensionContext) => {
     assertIdle(ctx);
@@ -264,7 +316,16 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
       return await executeWarpCommand(words, service, {
         cwd: ctx.cwd, ...(selectedModel(ctx) ? { selected: selectedModel(ctx)! } : {}), selectedLabel: 'the model in use',
         select: id => use(ctx, id), setDefault: id => saveStartupDefault(ctx.cwd, agentDir, id),
-        load: id => loadNow(ctx, id), unload: () => unloadNow(ctx), tune, ...(hub ? { hub } : {}) });
+        load: id => loadNow(ctx, id), unload: () => unloadNow(ctx), tune, ...(hub ? { hub } : {}),
+        useDownloaded: async id => {
+          // A finished download is used at once when Pi is free; it never switches models mid-turn.
+          if (!ctx.isIdle()) return `It is set up and listed in /model as ${nameOf(id)}; Pi was busy, so it is not in use yet.`;
+          // A download can restore the file of a model already listed, which the catalog then reads again.
+          await refreshCatalog(ctx);
+          if (selectedModel(ctx) !== id) await use(ctx, id);
+          const mode = catalogSettings(catalog.document).preload;
+          return `Now using ${nameOf(id)}; ${mode === 'off' || (mode === 'tui' && ctx.mode !== 'tui') ? 'it loads on the first prompt' : 'it is loading in the background'}.`;
+        } });
     } finally { setStatus(ctx, undefined, 'warp-tune'); }
   };
 
@@ -283,7 +344,7 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
       const used = ctx.getContextUsage()?.tokens;
       lines.push(`Warp · using ${nameOf(id)} · ${path.basename(config.artifactPath)}`,
         `  Loaded       ${state}`,
-        `  Context      ${used === undefined || used === null ? 'unknown' : count(used)} of ${count(contextWindow)} tokens used`,
+        `  Context      ${config.pendingFit ? `fitted to the GPU at the first load (until then ${count(contextWindow)})` : `${used === undefined || used === null ? 'unknown' : count(used)} of ${count(contextWindow)} tokens used`}`,
         `  Model        tools ${caps.tools ? 'yes' : 'no'} · thinking ${caps.thinking ? caps.thinkingSwitchable ? 'yes (can be turned off)' : 'yes (always on)' : 'no'}`);
       const tuning = Object.entries(config.load?.tuning ?? {});
       if (tuning.length) lines.push(`  Tuning       ${tuning.map(([name, value]) => `${name} ${value}`).join(', ')}${((tunedOn) => tunedOn ? ` (measured on ${tunedOn})` : '')(catalog.document.models.find(entry => entry.id === id)?.tunedOn)}`);
@@ -304,6 +365,11 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
       if (first) lines.push(`  First token  ${first}`);
       if (prefill) lines.push(`  Prefill      ${prefill}`);
       if (decode) lines.push(`  Decode       ${decode}`);
+    }
+    if (config && readiness.ready) {
+      // Where the GPU's memory goes; with a model loaded, its memory is part of what is in use.
+      const gpu = await (options.gpu ?? readGpu)(config);
+      lines.push(`  GPU memory   ${memoryBreakdown(gpu, loaded ? undefined : config.metadata.weightBytes)}${loaded ? ` (${nameOf(loaded)} loaded)` : ''}`);
     }
     const blocked = readiness.checks.filter(check => !check.ok && (config || check.name !== 'Model file'));
     const manifest = readiness.manifest;
@@ -337,6 +403,11 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     installAutocomplete(ctx);
     await refreshCatalog(ctx);
     if (initialError) ctx.ui.notify(initialError, 'warning');
+    // Every complete download is a model in Pi's /model; setting one up loads nothing.
+    try {
+      const added = await quietly(ctx, () => service.syncDownloads());
+      if (added.length) notify(ctx, `Warp set up ${added.map(nameOf).join(', ')} from the models folder; ${added.length === 1 ? 'it is' : 'they are'} in /model.`);
+    } catch (error) { notify(ctx, `Warp could not set up the downloaded models: ${error instanceof Error ? error.message : String(error)}`, 'warning'); }
     // Windows changed outside Pi (the shell, setup) apply at the next /reload.
     const updated = await syncCompaction().catch(error => { ctx.ui.notify(`Warp could not update Pi's compaction limits: ${error instanceof Error ? error.message : String(error)}`, 'warning'); return []; });
     if (updated.length) ctx.ui.notify(`Warp updated Pi's compaction limits for ${updated.map(nameOf).join(', ')} to fit their context windows. Run /reload to apply them.`, 'info');
@@ -373,7 +444,9 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     if (ctx.isIdle() && !runtime.isResident(event.model.id)) schedulePreload(ctx, event.model.id, 1500);
   });
   // A first prompt loads the model lazily; the footer catches up once the turn ends.
-  pi.on('agent_end', async (_event, ctx) => { showSelection(ctx); });
+  pi.on('agent_end', async (_event, ctx) => {
+    if (selectionStale) await refreshSelection(ctx).catch(() => {}); else showSelection(ctx);
+  });
 
   pi.registerCommand('warp', { description: 'Local Warp models: select one, find one on Hugging Face, adjust the selected model',
     getArgumentCompletions: prefix => completeWarpArgument(prefix, service, hints(completionContext)), handler: async (args, ctx) => {

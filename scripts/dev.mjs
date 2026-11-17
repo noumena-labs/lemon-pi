@@ -52,7 +52,7 @@ export async function setupChoices(location, options, ask, importSipp = vendorSi
   const update = options.updateSipp || (ask && await confirm(`Pull the latest staged Sipp build from ${source} into this repository?`, ask));
   if (update) {
     await importSipp({ stage: false });
-    if (!options.refit) console.log('A new Sipp may budget GPU memory differently; npm run setup -- --refit refits fitted windows (one load each).');
+    if (!options.refit) console.log('A new Sipp may budget GPU memory differently; npm run setup -- --refit refits fitted windows at their next load.');
   }
   else if (!ask) console.log('Keeping vendored Sipp. Use --update-sipp to import the latest staged local build.');
   if (!ask || options.artifact) return selected;
@@ -92,26 +92,25 @@ export async function configureDevObservability(location) {
   const packages = settings.packages ?? [];
   if (!Array.isArray(packages)) throw new Error(`${settingsPath}: packages must be an array`);
   const identity = source => source.replace(/@[^@/]+$/, '');
-  const managed = new Set([...defaults.packages, ...(defaults.retired ?? [])].map(identity));
+  const managed = new Set(defaults.packages.map(identity));
   const otherPackages = packages.filter(entry => !managed.has(identity(typeof entry === 'string' ? entry : entry.source)));
   const next = { ...settings, packages: [...otherPackages, ...defaults.packages], hideThinkingBlock: settings.hideThinkingBlock ?? defaults.hideThinkingBlock };
   if (JSON.stringify(settings) !== JSON.stringify(next)) await writeJson(settingsPath, next);
 }
 
 /**
- * Adds `--artifact`, applies `--vram`/`--context` to every model, or with `--refit` refits every fitted model;
- * a stated window is kept as written. Otherwise nothing is loaded: a fitted window stays as saved until asked,
- * even though the artifact, the GPU or Warp may have changed since. Returns the number of models that could not
- * be updated.
+ * Adds `--artifact`, applies `--vram`/`--context` to every model, or with `--refit` drops every fitted window so
+ * the next load fits it again; a stated window is kept as written. Nothing loads here: a fitted window is
+ * measured by Pi's first load of the model. Returns the number of models that could not be updated.
  */
-export async function configureModels(location, options, fit) {
+export async function configureModels(location, options) {
   const api = await library();
   const service = new api.WarpCatalogService(location.descriptor, await api.readCatalog(location.descriptor), {
-    ...(fit ? { fit } : {}), maintenance: async action => { await api.assertNoActivePi(location.agent); return action(); } });
+    maintenance: async action => { await api.assertNoActivePi(location.agent); return action(); } });
   const changes = { ...(options.context === undefined ? {} : { context: options.context }), ...(options.vram === undefined ? {} : { vram: options.vram }) };
   const report = entry => {
     const configuration = service.catalog.configurations.find(config => config.model.id === entry.id);
-    if (configuration) console.log(`${configuration.model.id}: ${configuration.model.contextWindow} context tokens`);
+    if (configuration) console.log(`${configuration.model.id}: ${configuration.pendingFit ? 'context window fitted to the GPU at its first load' : `${configuration.model.contextWindow} context tokens`}`);
   };
   let failures = 0;
   if (options.artifact) report(await service.add(options.artifact, process.cwd(), changes));
@@ -138,11 +137,11 @@ export async function configureModels(location, options, fit) {
     if (JSON.stringify(next) !== JSON.stringify(settings)) await writeJson(settingsPath, next);
   }
   // Each model's own compaction limits, which Pi prefers to the shared ones above.
-  await api.syncCompactionSettings(location.agent, saved.document.models);
+  await api.syncCompactionSettings(location.agent, saved.configurations.map(config => config.model));
   return failures;
 }
 
-export async function setup(location, options, fit) {
+export async function setup(location, options) {
   const readline = process.stdin.isTTY && process.stdout.isTTY ? createInterface({ input: process.stdin, output: process.stdout }) : undefined;
   try { options = await setupChoices(location, options, readline ? question => readline.question(question) : undefined); }
   finally { readline?.close(); }
@@ -150,7 +149,7 @@ export async function setup(location, options, fit) {
   await ensureSippInstalled();
   await build();
   await registerPackage(location);
-  const failures = await configureModels(location, options, fit);
+  const failures = await configureModels(location, options);
   console.log(`Development environment: ${location.state}`);
   const inspection = await inspectDevelopment(location, { probe: false });
   printReport(inspection);
@@ -196,7 +195,7 @@ export async function inspectDevelopment(location, { project = location.root, pr
     for (const error of catalog.errors) checks.push({ name: 'Unavailable model ' + error.id, ok: true, warning: true, detail: error.message });
     configuration = catalog.configurations[0];
     if (!configuration) throw new Error(catalog.errors.map(error => error.message).join('; ') || 'No configured models; use /warp models add <file.uma> or npm run setup -- --artifact <path>');
-    checks.push({ name: 'Configuration', ok: true, detail: `${location.descriptor}: ${configuration.model.contextWindow} tokens${configuration.vramFraction === undefined ? '' : `, fitted to the weights + ${Math.round(configuration.vramFraction * 100)}% of the GPU memory they leave`}` });
+    checks.push({ name: 'Configuration', ok: true, detail: `${location.descriptor}: ${configuration.pendingFit ? 'window fitted at the first load' : `${configuration.model.contextWindow} tokens`}${configuration.vramFraction === undefined ? '' : `, fitted to the weights + ${Math.round(configuration.vramFraction * 100)}% of the GPU memory they leave`}` });
     const smallest = catalog.configurations.reduce((left, right) => left.model.contextWindow <= right.model.contextWindow ? left : right);
     const piSettings = await readJson(path.join(location.agent, 'settings.json'));
     const reserve = piSettings.compaction?.reserveTokens ?? 16384, recent = piSettings.compaction?.keepRecentTokens ?? 20000;

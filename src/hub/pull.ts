@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import type { UmaMetadata } from '../runtime/uma.js';
 import type { GpuInfo } from '../runtime/sipp.js';
-import { deviceMarginBytes } from '../runtime/sipp.js';
+import { memoryBreakdown, memoryFixes } from '../runtime/sipp.js';
 import { listUmaFiles, parseRepoSpec, resolveRevision, resolveUrl, searchModels, defaultOrg, type UmaFile } from './hf-api.js';
 import { readRemoteUmaMetadata } from './remote-uma.js';
 import { downloadFile, type DownloadProgress } from './download.js';
@@ -41,10 +41,10 @@ export function fitVerdict(metadata: UmaMetadata, gpu: GpuInfo | undefined): Fit
   if (!supported) return { level: 'refuse', message: `The artifact targets ${metadata.backend}; this host needs a matching vendored Warp runtime.` };
   const weights = gib(metadata.weightBytes);
   if (!gpu) return { level: 'warn', message: `Weights ${weights}; the GPU was not checked.` };
-  // Warp keeps a reserve free beside a session: what the free memory is above the budget a load gets now.
-  const reserve = Math.max(deviceMarginBytes, gpu.freeBytes - gpu.budgetBytes);
-  if (metadata.weightBytes >= gpu.totalBytes - reserve) return { level: 'refuse', message: `Weights ${weights} do not fit ${gpu.description} (${gib(gpu.totalBytes)}, of which Warp keeps ${gib(reserve)} free).` };
-  if (metadata.weightBytes >= gpu.budgetBytes) return { level: 'warn', message: `Weights ${weights}; Warp can use only ${gib(gpu.budgetBytes)} of ${gpu.description} now. Unload other models or close GPU applications before fitting.` };
+  // The same reserve a load keeps: weights that cannot fit even an otherwise empty card are refused, and
+  // weights that do not fit what is free now are a warning with the breakdown.
+  if (metadata.weightBytes >= gpu.totalBytes - gpu.reserveBytes) return { level: 'refuse', message: `Weights ${weights} do not fit ${gpu.description} (${gib(gpu.totalBytes)}, of which Warp keeps ${gib(gpu.reserveBytes)} free; /warp config gpu-reserve changes that).` };
+  if (metadata.weightBytes >= gpu.budgetBytes) return { level: 'warn', message: `Weights ${weights} do not fit the GPU memory free now. ${memoryBreakdown(gpu, metadata.weightBytes)}. ${memoryFixes(gpu)}` };
   return { level: 'ok', message: `Weights ${weights} of ${gib(gpu.totalBytes)} on ${gpu.description}; the rest goes to the context window.` };
 }
 
