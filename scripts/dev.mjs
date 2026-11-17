@@ -191,7 +191,7 @@ export async function inspectDevelopment(location, { project = location.root, pr
   let configuration, catalog;
   try {
     catalog = await api.readCatalog(location.descriptor);
-    for (const entry of catalog.configurations) checks.push({ name: 'Model ' + entry.model.id, ok: true, detail: entry.model.name + ': ' + entry.model.contextWindow + ' tokens; ' + entry.artifactPath });
+    for (const entry of catalog.configurations) checks.push({ name: 'Model ' + entry.model.id, ok: true, detail: `${entry.model.name}: ${entry.pendingFit ? 'window fitted at the first load' : `${entry.model.contextWindow} tokens`}; ${entry.artifactPath}` });
     for (const error of catalog.errors) checks.push({ name: 'Unavailable model ' + error.id, ok: true, warning: true, detail: error.message });
     configuration = catalog.configurations[0];
     if (!configuration) throw new Error(catalog.errors.map(error => error.message).join('; ') || 'No configured models; use /warp models add <file.uma> or npm run setup -- --artifact <path>');
