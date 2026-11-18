@@ -90,5 +90,5 @@ export async function hubText(options: { query?: string; signal?: AbortSignal })
   const scope = `${defaultOrg}${options.query ? ` matching "${options.query}"` : ''}`;
   if (!repos.length) return `${unsupportedHost() ?? `No public .uma repositories in ${scope}`}.`;
   return [`.uma repositories in ${scope}:`, ...repos.map(repo => `  ${repo.id}: ${repo.files.join(', ')}`),
-    'Download one with /warp hub <org/repo>[/<file.uma>]; then set it up and use it with /warp models.'].join('\n');
+    "Download one with /warp hub <org/repo>[/<file.uma>]; it is set up and listed in Pi's /model when it finishes."].join('\n');
 }

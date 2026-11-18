@@ -218,7 +218,8 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
       const selected = runtime.modelFor(ctx.model.id);
       if (selected) await pi.setModel(toPiModel(selected));
       else ctx.ui.notify('The selected Warp model is no longer available. Choose another with /model or /warp models; none is substituted automatically.', 'warning');
-      warnCompaction(ctx, ctx.model.id);
+      // A command updates Pi's compaction limits itself when it ends, reloading Pi to apply them.
+      if (!activeContext) warnCompaction(ctx, ctx.model.id);
     }
     showSelection(ctx);
   };
