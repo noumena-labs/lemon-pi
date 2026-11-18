@@ -442,6 +442,10 @@ export interface WarpRuntimeConfig {
    */
   kv_cache_bytes?: number
   device_memory_bytes?: number
+  /**
+   * Host memory a load may hold while its weights stream to the device, in bytes: the
+   * artifact's metadata and two pieces of at most 4 MiB each.
+   */
   host_memory_bytes?: number
   /**
    * Values for the artifact's declared tuning domains, by name, as whole numbers. The window is
