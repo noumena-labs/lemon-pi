@@ -10,11 +10,12 @@ import { minimumReserveBytes } from '../runtime/sipp.js';
 export interface CatalogEntry extends Record<string, unknown> {
   id?: string;
   artifactPath: string;
+  /** The served window; absent, the next load fits the largest one the GPU admits and saves it here. */
   contextWindow?: number;
-  vramFraction?: number;
+  /** The window was fitted to the GPU, so a change to what fits drops it; absent, a set window was stated. */
+  fitted?: true;
   /** Prefix-state pool: bytes, or `auto` for Sipp's own sizing; absent means 0 (off). */
   kvCacheBytes?: number | 'auto';
-  hostMemoryBytes?: number;
   /** CUDA device ordinal. */
   gpu?: number;
   /** Values for the UMA's declared tuning domains; a name left out takes the UMA default. */
@@ -27,7 +28,7 @@ export type PreloadMode = 'tui' | 'always' | 'off';
 export interface CatalogSettings {
   preload?: PreloadMode;
   modelsDir?: string;
-  /** Device bytes Warp leaves free beside a session on every GPU; absent, 1 GiB on a WDDM GPU and Sipp's own elsewhere. */
+  /** Device bytes Warp leaves free beside a session on every GPU; absent, `minimumReserveBytes`. */
   gpuReserveBytes?: number;
   /** Files in the models folder taken off the list, which Warp does not set up again by itself. */
   unlisted?: string[];

@@ -42,8 +42,8 @@ allocates; the engine leaves sizing those to the caller, so they need the metada
 memory that is already free (`sizing.rs`, `DEVICE_RESERVE_FLOOR` and `reserve_share`). What the desktop
 and other applications hold is therefore paid twice: once by being in use, and again by a reserve meant
 for them to grow into. On a 16 GiB card with ~1.5 GiB in use, a load gets ~11.8 GiB, so a 13 GiB model
-is refused however `vram` is set. lemon-pi now states `warp.device_memory_bytes` itself (free less a
-`gpu-reserve` of 1 GiB on WDDM by default, user-adjustable down to Sipp's 512 MiB margin). Sipp should
+is refused. lemon-pi now states `warp.device_memory_bytes` itself on every load (free less a
+`gpu-reserve` of 512 MiB by default, Sipp's own floor, which users may raise). Sipp should
 consider making the reserve a deployment setting, or counting memory already in use toward it
 (`reserve = max(floor, total / 6 - (total - free))`), so callers that pass no budget get the same.
 Note that an explicit `device_memory_bytes` is used as given, with no safety-margin cap.

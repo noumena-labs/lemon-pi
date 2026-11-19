@@ -3,11 +3,10 @@ import { SettingsManager } from '@earendil-works/pi-coding-agent';
 import { catalogSettings, readCatalog, saveCatalog, newEntry, type CatalogDocument, type CatalogEntry, type CatalogSettings, type WarpCatalog } from './catalog.js';
 import { assertLocalArtifactPath, loadSettings, parseConfiguration, validateTuning } from './models.js';
 import { highIsDefault, readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
-import { defaultVramFraction } from '../runtime/fitting.js';
 import { chooseTrial, currentGpuKey, measureTuning, readTuneRecords, saveTuneRecord, windowCandidates, type TuneOptions } from '../runtime/tune.js';
 import { modelSettings, tuningGuidance, tuningSummary } from './config-options.js';
 import { modelsDir } from '../runtime/paths.js';
-import { evictableReserveBytes, type GpuInfo } from '../runtime/sipp.js';
+import { minimumReserveBytes, type GpuInfo } from '../runtime/sipp.js';
 import type { UmaFile } from '../hub/hf-api.js';
 import type { DownloadProgress } from '../hub/download.js';
 import { deleteArtifact, insideModelsDir, listLocalModels, readSidecar } from '../hub/models-dir.js';
@@ -83,7 +82,7 @@ export const globalSettings: Record<string, { summary: string; what: string; def
   'gpu-reserve': {
     summary: 'GPU memory left free for other apps',
     what: 'GPU memory Warp leaves free beside a loaded model, taken from what is free when it loads (memory other applications already use is not counted again). Less reserve fits larger models and windows; too little lets Windows page the model out when other applications grow, which slows decode sharply.',
-    defaults: `auto: ${gib(evictableReserveBytes)} on a Windows desktop GPU, Sipp's own reserve elsewhere`, allowed: 'auto, or a size of at least 512MiB such as 768MiB or 1GiB',
+    defaults: gib(minimumReserveBytes), allowed: 'a size of at least 512MiB, such as 768MiB or 1GiB',
   },
 };
 export const globalSettingNames = Object.keys(globalSettings);
@@ -136,14 +135,9 @@ export function parseBytes(value: string, name: string): number {
   if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error(`${name} requires a byte count such as 2GiB, 512MiB or 1073741824`);
   return bytes;
 }
-function fraction(value: string): number {
-  const number = Number(value);
-  if (!Number.isFinite(number) || !(number > 0 && number <= 1)) throw new Error('vram requires a fraction above 0 and at most 1');
-  return number;
-}
-/** `null` resets a load setting, or one UMA tunable, to its default. */
-export interface ModelChanges { context?: number; vram?: number; artifactPath?: string;
-  kvCacheBytes?: number | 'auto' | null; hostMemoryBytes?: number | null; gpu?: number | null;
+/** `null` resets a load setting, or one UMA tunable, to its default; a `null` context is fitted at the next load. */
+export interface ModelChanges { context?: number | null; artifactPath?: string;
+  kvCacheBytes?: number | 'auto' | null; gpu?: number | null;
   tuning?: Record<string, number | null>;
   /** The GPU a tune measured `tuning` on; a hand-set tunable clears it. */
   tunedOn?: string }
@@ -151,8 +145,8 @@ export interface ModelChanges { context?: number; vram?: number; artifactPath?: 
 /** Named sets of load settings, applied as ordinary edits: nothing is resolved at load. */
 export const presets = {
   speed: 'fastest decode: prefix pool off, f16 KV, and the decode window /warp config tune measured fastest on this GPU',
-  context: 'largest window: all the GPU memory Warp may use, prefix pool off, and q8_0 KV where the UMA offers it (can change output)',
-  default: 'defaults: vram 0.75, prefix pool off, 1 GiB host memory, and the UMA defaults for every tunable',
+  context: 'largest window: prefix pool off and q8_0 KV where the UMA offers it (can change output)',
+  default: 'defaults: prefix pool off and the UMA defaults for every tunable',
 } as const;
 export type PresetName = keyof typeof presets;
 
@@ -168,7 +162,9 @@ function withoutDefaults(tuning: Record<string, number>, metadata: UmaMetadata):
 }
 /** Load settings that change the fitted window; setting one refits a fitted entry at its next load. */
 const sizingSettings = ['kvCacheBytes', 'gpu'] as const;
-/** `--context N` states the window; `--vram F` fits it with another share. */
+/** A window fitted to the GPU: fitted when set up, or a stated one that was reset. */
+const isFitted = (entry: CatalogEntry) => entry.fitted === true || entry.contextWindow === undefined;
+/** `--context N` states the window instead of fitting it. */
 export function parseAddFlags(args: string[]): ModelChanges {
   const changes: ModelChanges = {};
   const seen = new Set<string>();
@@ -177,10 +173,8 @@ export function parseAddFlags(args: string[]): ModelChanges {
     if (!flag?.startsWith('--') || value === undefined || value.startsWith('--') || seen.has(flag)) throw new Error(`Invalid or repeated option ${flag ?? ''}; run /warp help`);
     seen.add(flag);
     if (flag === '--context') changes.context = positive(value, flag);
-    else if (flag === '--vram') changes.vram = fraction(value);
-    else throw new Error(`Unknown option ${flag}; use --context <tokens> or --vram <fraction>`);
+    else throw new Error(`Unknown option ${flag}; use --context <tokens>`);
   }
-  if (changes.context !== undefined && changes.vram !== undefined) throw new Error('Use either --context or --vram');
   return changes;
 }
 
@@ -213,7 +207,7 @@ export class WarpCatalogService {
       if (value !== undefined && !own(preloadModes, value)) throw new Error(`preload must be ${Object.keys(preloadModes).join(', ')}`);
       if (value === undefined) delete next.preload; else next.preload = value as CatalogSettings['preload'];
     } else if (name === 'gpu-reserve') {
-      if (value === undefined || value === 'auto') delete next.gpuReserveBytes;
+      if (value === undefined) delete next.gpuReserveBytes;
       else next.gpuReserveBytes = parseBytes(value, name);
     } else throw new Error(`Unknown global setting ${name}; global settings: ${globalSettingNames.join(', ')}`);
     catalogSettings({ settings: next });
@@ -225,7 +219,7 @@ export class WarpCatalogService {
     const settings = this.settings();
     if (name === 'preload') return `${settings.preload} (${preloadModes[settings.preload]})`;
     if (name === 'models-dir') return `${modelsDir(settings.modelsDir)}${process.env.SIPP_MODELS_DIR ? ' (from SIPP_MODELS_DIR, which overrides the setting)' : ''}`;
-    if (name === 'gpu-reserve') return settings.gpuReserveBytes === undefined ? `auto (${gibibytes(evictableReserveBytes)} on a Windows desktop GPU)` : gibibytes(settings.gpuReserveBytes);
+    if (name === 'gpu-reserve') return settings.gpuReserveBytes === undefined ? `${gibibytes(minimumReserveBytes)} (default)` : gibibytes(settings.gpuReserveBytes);
     throw new Error(`Unknown global setting ${name}; global settings: ${globalSettingNames.join(', ')}`);
   }
   /** The global settings page as text. */
@@ -285,7 +279,7 @@ export class WarpCatalogService {
       assertLocalArtifactPath(changes.artifactPath);
       next.artifactPath = path.resolve(path.dirname(this.filename), changes.artifactPath);
     }
-    for (const key of ['kvCacheBytes', 'hostMemoryBytes', 'gpu'] as const) {
+    for (const key of ['kvCacheBytes', 'gpu'] as const) {
       if (changes[key] === null) delete next[key];
       else if (changes[key] !== undefined) (next as Record<string, unknown>)[key] = changes[key];
     }
@@ -298,14 +292,11 @@ export class WarpCatalogService {
       if (!next.tuning) delete next.tunedOn;
     }
     // A pool, a different GPU or new tuning changes what fits, so a fitted window is refitted with it. Nothing
-    // loads here: the window is dropped, and the next load fits a new one at the entry's share.
+    // loads here: the window is dropped, and the next load fits a new one.
     const retuned = JSON.stringify(next.tuning ?? {}) !== tuningBefore;
-    const resized = (sizingSettings.some(key => changes[key] !== undefined) || retuned) && next.vramFraction !== undefined;
-    if (changes.context !== undefined) { next.contextWindow = changes.context; delete next.vramFraction; }
-    else if (changes.vram !== undefined || fresh || resized) {
-      next.vramFraction = changes.vram ?? (resized ? next.vramFraction! : defaultVramFraction);
-      delete next.contextWindow;
-    }
+    const resized = (sizingSettings.some(key => changes[key] !== undefined) || retuned) && isFitted(next);
+    if (typeof changes.context === 'number') { next.contextWindow = changes.context; delete next.fitted; }
+    else if (changes.context === null || fresh || resized) { next.fitted = true; delete next.contextWindow; }
     await parseConfiguration(next, this.filename);
     return next;
   }
@@ -315,9 +306,9 @@ export class WarpCatalogService {
     const index = this.current.document.models.findIndex(entry => this.artifact(entry).toLowerCase() === artifactPath.toLowerCase());
     const existing = index >= 0 ? this.current.document.models[index] : undefined;
     const entry = existing ? { ...existing, artifactPath } : await newEntry(artifactPath, this.current);
-    // Re-adding an artifact refits a fitted entry at its own share and keeps a stated window.
-    const stated = changes.context !== undefined || changes.vram !== undefined;
-    const next = await this.changed(entry, !stated && existing?.vramFraction !== undefined ? { ...changes, vram: existing.vramFraction } : changes, !stated && !existing);
+    // Re-adding an artifact refits a fitted entry and keeps a stated window.
+    const stated = changes.context !== undefined;
+    const next = await this.changed(entry, !stated && existing && isFitted(existing) ? { ...changes, context: null } : changes, !stated && !existing);
     const models = [...this.current.document.models];
     if (index >= 0) models[index] = next; else models.push(next);
     await this.commit(models, this.listed(artifactPath)); return next;
@@ -345,7 +336,7 @@ export class WarpCatalogService {
       if (model.partial || known.has(model.path.toLowerCase()) || skipped.has(model.path.toLowerCase())) continue;
       try {
         if ((await readUmaMetadata(model.path)).backend !== backend) continue;
-        const entry: CatalogEntry = { ...await newEntry(model.path, scratch), vramFraction: defaultVramFraction };
+        const entry: CatalogEntry = { ...await newEntry(model.path, scratch), fitted: true };
         await parseConfiguration(entry, this.filename);
         added.push(entry); scratch.document.models.push(entry);
       } catch { /* A file that cannot be set up stays under "downloaded" in /warp models, which explains it when picked. */ }
@@ -368,15 +359,12 @@ export class WarpCatalogService {
     const entry = this.current.document.models[index];
     if (!entry || entry.contextWindow !== undefined) return false;
     const models = [...this.current.document.models];
-    models[index] = { ...entry, vramFraction: entry.vramFraction ?? defaultVramFraction, contextWindow };
+    models[index] = { ...entry, fitted: true, contextWindow };
     await this.commit(models);
     return true;
   }
   /** Drops a fitted window so the next load fits a new one; nothing loads now. */
-  async refit(id: string, vram?: number) {
-    const entry = this.current.document.models[this.resolve(id)]!;
-    return this.configure(id, { vram: vram ?? entry.vramFraction ?? defaultVramFraction });
-  }
+  async refit(id: string) { return this.configure(id, { context: null }); }
   /** Takes a model off the list. A download stays unlisted, so it is not set up again by itself. */
   async remove(id: string) {
     const index = this.resolve(id), file = this.artifactAt(index), models = [...this.current.document.models];
@@ -397,12 +385,13 @@ export class WarpCatalogService {
     await this.forget(id);
     return freed;
   }
-  /** A change to one UMA tunable, checked against the domain the model's UMA declares; `null` resets it. */
-  async tuningChange(id: string, name: string, value: number | null): Promise<ModelChanges> {
+  /** A change to one UMA tunable, as typed, checked against the domain the model's UMA declares; `null` resets it. */
+  async tuningChange(id: string, name: string, typed: string | null): Promise<ModelChanges> {
     const entry = this.current.document.models[this.resolve(id)]!;
     const metadata = await readUmaMetadata(this.artifact(entry));
     if (!own(metadata.tuningDomains, name)) throw new Error(`Unknown setting ${name}; settings: ${[...settingNames, ...Object.keys(metadata.tuningDomains).sort()].join(', ')}`);
-    if (value === null) return { tuning: { [name]: null } };
+    if (typed === null) return { tuning: { [name]: null } };
+    const value = unsigned(typed, name);
     validateTuning({ [name]: value }, metadata);
     return { tuning: withoutDefaults({ [name]: value }, metadata) };
   }
@@ -442,9 +431,8 @@ export class WarpCatalogService {
     const index = this.resolve(id), entry = this.current.document.models[index]!, name = this.name(index);
     const metadata = await readUmaMetadata(this.artifact(entry));
     const clear = Object.fromEntries(Object.keys(entry.tuning ?? {}).map(tunable => [tunable, null]));
-    const changes: ModelChanges = { kvCacheBytes: null, tuning: clear, vram: preset === 'context' ? 1 : defaultVramFraction };
+    const changes: ModelChanges = { kvCacheBytes: null, tuning: clear, context: null };
     let note = '';
-    if (preset === 'default') changes.hostMemoryBytes = null;
     if (preset === 'speed') {
       const gpu = await (this.options.gpuKey ?? currentGpuKey)(entry.gpu);
       const record = (await readTuneRecords(metadata.artifactIdentity))[gpu];
@@ -454,11 +442,11 @@ export class WarpCatalogService {
     if (preset === 'context') {
       const kv = metadata.tuningDomains.kv_format;
       if (kv && kv.maximum >= 1 && tuningGuidance(metadata, 'kv_format')?.values?.[1]) changes.tuning = { ...clear, kv_format: 1 };
-      else note = ' This UMA offers no smaller KV format, so only the memory share changed.';
+      else note = ' This UMA offers no smaller KV format, so the window is fitted with its defaults.';
     }
     await this.configure(id, changes);
     const tunables = Object.entries(this.current.document.models[index]!.tuning ?? {}).map(([tunable, value]) => `${tunable} ${value}`);
-    return `Applied the ${preset} preset to ${name}: vram ${this.settingValue(id, 'vram')}, prefix-pool ${this.settingValue(id, 'prefix-pool')}, ${tunables.length ? tunables.join(', ') : 'UMA tuning defaults'}; context ${this.settingValue(id, 'context')}.${note}`;
+    return `Applied the ${preset} preset to ${name}: prefix-pool ${this.settingValue(id, 'prefix-pool')}, ${tunables.length ? tunables.join(', ') : 'UMA tuning defaults'}; context ${this.settingValue(id, 'context')}.${note}`;
   }
   /** What a setting does, its value now, its default, when to change it, and what saving costs. */
   async describeOption(id: string, name: string, command = '/warp config'): Promise<string> {
@@ -466,11 +454,11 @@ export class WarpCatalogService {
     const metadata = await readUmaMetadata(this.artifact(entry));
     const guide = own(modelSettings, name);
     if (guide) {
-      const fitted = entry.vramFraction !== undefined;
+      const fitted = isFitted(entry);
       const refit = guide.refits === 'set' || (guide.refits === 'fitted' && fitted);
       const allowed = name === 'context' ? `a token count up to ${count(metadata.maximumContext)} (the UMA maximum)` : guide.allowed;
       return [`${name} — ${guide.summary}`,
-        `Now: ${this.settingValue(id, name)}${name === 'vram' && fitted ? ` → ${entry.contextWindow === undefined ? 'context fitted at the next load' : `context ${count(entry.contextWindow)} tokens`}` : ''}.`,
+        `Now: ${this.settingValue(id, name)}.`,
         guide.what,
         `Default: ${guide.defaults}. Allowed: ${allowed}.`,
         `When to change it: ${guide.when}`,
@@ -492,7 +480,7 @@ export class WarpCatalogService {
       ...(guidance?.when ? [`When to change it: ${guidance.when}`] : []),
       ...(entry.tunedOn && entry.tuning?.[name] !== undefined ? [`Measured fastest on ${entry.tunedOn} by /warp config tune.`] : []),
       ...(guidance?.source ? [guidance.source] : []),
-      ...(fixed ? [] : [entry.vramFraction !== undefined ? 'Saving it refits the context window at the next load; nothing loads now.'
+      ...(fixed ? [] : [isFitted(entry) ? 'Saving it refits the context window at the next load; nothing loads now.'
         : 'It applies at the next load; the stated window must still fit, or the load is refused.',
       `Change: ${command} ${name} <value> · reset: ${command} ${name} reset`])].join('\n');
   }
@@ -506,10 +494,8 @@ export class WarpCatalogService {
   settingValue(id: string, name: string): string {
     const entry = this.current.document.models[this.resolve(id)]!;
     const config = this.current.configurations.find(value => value.model.id === entry.id);
-    if (name === 'context') return entry.contextWindow === undefined ? `fitted at the next load (vram ${entry.vramFraction ?? defaultVramFraction})` : `${count(entry.contextWindow)} tokens${entry.vramFraction === undefined ? ' (stated)' : ` (fitted from vram ${entry.vramFraction})`}`;
-    if (name === 'vram') return entry.vramFraction === undefined ? (entry.contextWindow === undefined ? String(defaultVramFraction) : 'off (context is stated)') : String(entry.vramFraction);
+    if (name === 'context') return entry.contextWindow === undefined ? 'fitted to the GPU at the next load' : `${count(entry.contextWindow)} tokens (${isFitted(entry) ? 'fitted to the GPU' : 'stated'})`;
     if (name === 'prefix-pool') return entry.kvCacheBytes === undefined || entry.kvCacheBytes === 0 ? '0 (off)' : entry.kvCacheBytes === 'auto' ? 'auto' : gibibytes(entry.kvCacheBytes);
-    if (name === 'host-memory') return entry.hostMemoryBytes === undefined ? '1 GiB (default)' : gibibytes(entry.hostMemoryBytes);
     if (name === 'gpu') return String(entry.gpu ?? 0);
     if (name === 'path') return entry.artifactPath;
     const domain = config && own(config.metadata.tuningDomains, name);
@@ -638,7 +624,7 @@ async function modelsCommand(args: string[], service: WarpCatalogService, env: W
     return { id: entry.id!, text: `Set up ${service.nameOf(entry.id!)}: context ${service.settingValue(entry.id!, 'context')}` };
   };
   if (first === 'add') {
-    if (!rest[0] || rest[0].startsWith('--')) throw new Error('Usage: /warp models add <file.uma> [--context <tokens> | --vram <fraction>]');
+    if (!rest[0] || rest[0].startsWith('--')) throw new Error('Usage: /warp models add <file.uma> [--context <tokens>]');
     const added = await setUp(rest[0], rest.slice(1));
     return `${added.text}. Use it with /model or /warp models ${service.reference(service.resolve(added.id))}.`;
   }
@@ -730,19 +716,17 @@ async function configCommand(args: string[], service: WarpCatalogService, env: W
   if (value === undefined) return service.describeOption(id, setting, command);
   if (value === 'reset') {
     if (setting === 'path') throw new Error('path has no default; set another file with /warp config path <file.uma>');
-    if (setting === 'context' || setting === 'vram') await service.refit(id);
-    else if (setting === 'prefix-pool' || setting === 'host-memory' || setting === 'gpu') await service.configure(id, { [setting === 'prefix-pool' ? 'kvCacheBytes' : setting === 'host-memory' ? 'hostMemoryBytes' : 'gpu']: null });
+    if (setting === 'context') await service.refit(id);
+    else if (setting === 'prefix-pool' || setting === 'gpu') await service.configure(id, { [setting === 'prefix-pool' ? 'kvCacheBytes' : 'gpu']: null });
     else await service.configure(id, await service.tuningChange(id, setting, null));
     return `Reset ${name}: ${setting} ${service.settingValue(id, setting)}${setting === 'context' ? '' : `; context ${service.settingValue(id, 'context')}`}.`;
   }
   let changes: ModelChanges;
   if (setting === 'context') changes = { context: positive(value, setting) };
-  else if (setting === 'vram') changes = { vram: fraction(value) };
   else if (setting === 'path') { assertLocalArtifactPath(value); changes = { artifactPath: path.resolve(env.cwd, value) }; }
   else if (setting === 'prefix-pool') changes = { kvCacheBytes: value === 'auto' ? 'auto' : parseBytes(value, setting) };
-  else if (setting === 'host-memory') { const bytes = parseBytes(value, setting); if (!bytes) throw new Error('host-memory must be above 0'); changes = { hostMemoryBytes: bytes }; }
   else if (setting === 'gpu') changes = { gpu: unsigned(value, setting) };
-  else changes = await service.tuningChange(id, setting, unsigned(value, setting));
+  else changes = await service.tuningChange(id, setting, value);
   await service.configure(id, changes);
   return `Saved ${name}: ${setting} ${service.settingValue(id, setting)}${setting === 'context' || setting === 'path' ? '' : `; context ${service.settingValue(id, 'context')}`}.`;
 }
@@ -825,8 +809,6 @@ function lastTokenStart(text: string): number {
 }
 
 const quote = (value: string) => /\s/.test(value) ? `"${value}"` : value;
-const vramChoices: Choice[] = [{ value: '0.5', description: 'half of the memory the weights and reserve leave' }, { value: '0.75', description: 'the default' },
-  { value: '0.9', description: 'a larger window; less headroom for other apps' }];
 
 function globalChoices(service: WarpCatalogService): Choice[] {
   return globalSettingNames.map(name => ({ value: name, description: `${service.globalValue(name)} — ${globalSettings[name]!.summary}`, more: true }));
@@ -834,7 +816,7 @@ function globalChoices(service: WarpCatalogService): Choice[] {
 function globalValueChoices(name: string): Choice[] {
   if (name === 'preload') return [...Object.entries(preloadModes).map(([value, description]) => ({ value, description })), { value: 'reset', description: 'back to tui' }];
   if (name === 'models-dir') return [{ value: 'reset', description: 'back to ~/.sipp/models' }];
-  if (name === 'gpu-reserve') return [{ value: 'auto', description: '1 GiB on a Windows desktop GPU (default)' }, { value: '512MiB', description: 'the least: more room for weights and context' }, { value: '2GiB', description: 'more headroom for other GPU applications' }];
+  if (name === 'gpu-reserve') return [{ value: '1GiB', description: 'headroom for other GPU applications to grow' }, { value: '2GiB', description: 'more headroom; a smaller window' }, { value: 'reset', description: 'back to 512MiB, the least' }];
   return [];
 }
 
@@ -852,10 +834,8 @@ function settingChoices(service: WarpCatalogService, id: string | undefined, mor
 
 function valueChoices(service: WarpCatalogService, id: string | undefined, name: string): Choice[] {
   const config = id ? service.catalog.configurations.find(value => value.model.id === id) : undefined;
-  const reset = name === 'path' ? [] : [{ value: 'reset', description: name === 'context' || name === 'vram' ? 'fit to the GPU again at the next load' : 'back to the default' }];
-  if (name === 'vram') return [...vramChoices, ...reset];
+  const reset = name === 'path' ? [] : [{ value: 'reset', description: name === 'context' ? 'fit to the GPU again at the next load' : 'back to the default' }];
   if (name === 'prefix-pool') return [{ value: '0', description: 'off: fastest decode (default)' }, { value: 'auto', description: 'Sipp sizes the pool' }, { value: '1GiB' }, { value: '2GiB' }, ...reset];
-  if (name === 'host-memory') return [...['2GiB', '4GiB'].map(value => ({ value })), ...reset];
   if (name === 'gpu') return [{ value: '0', description: 'first CUDA device' }, { value: '1' }, ...reset];
   if (name === 'context' && config) return [{ value: String(config.metadata.maximumContext), description: 'UMA maximum' }, ...reset];
   const domain = config && own(config.metadata.tuningDomains, name);
@@ -866,13 +846,13 @@ function valueChoices(service: WarpCatalogService, id: string | undefined, name:
     ...(labels[value] || value === domain.default ? { description: [value === domain.default ? 'UMA default' : '', labels[value] ?? ''].filter(Boolean).join(': ') } : {}) })).concat(reset);
 }
 
-const valueFlags = new Set(['--context', '--vram', '--revision', '--model']);
+const valueFlags = new Set(['--context', '--revision', '--model']);
 function flagChoices(args: string[], flags: Record<string, string>, values: Record<string, Choice[]> = {}): Choice[] {
   const last = args.at(-1);
   if (last && valueFlags.has(last)) return values[last] ?? [];
   return Object.entries(flags).filter(([flag]) => !args.includes(flag)).map(([flag, description]) => ({ value: flag, description, more: valueFlags.has(flag) }));
 }
-const setUpFlags = { '--context': 'state the window instead of fitting it', '--vram': 'fit with another share of GPU memory' };
+const setUpFlags = { '--context': 'state the window instead of fitting it' };
 
 async function argumentChoices(parts: string[], service: WarpCatalogService, hints: CompletionHints): Promise<Choice[]> {
   const [command, ...rest] = parts;
@@ -882,11 +862,11 @@ async function argumentChoices(parts: string[], service: WarpCatalogService, hin
       ...(await hints.localModels?.() ?? []).map(file => ({ value: quote(path.basename(file)), description: 'downloaded, not set up yet' })),
       { value: 'add', description: 'set up a local .uma file', more: true }, { value: 'unlist', description: 'take a model off the list; its file is kept', more: true },
       { value: 'delete', description: 'delete a downloaded model from disk', more: true }];
-    if (rest[0] === 'add') return rest.length === 1 ? (await hints.localModels?.() ?? []).map(file => ({ value: quote(file), description: 'downloaded, not set up yet' })) : flagChoices(rest.slice(2), setUpFlags, { '--vram': vramChoices });
+    if (rest[0] === 'add') return rest.length === 1 ? (await hints.localModels?.() ?? []).map(file => ({ value: quote(file), description: 'downloaded, not set up yet' })) : flagChoices(rest.slice(2), setUpFlags);
     if (rest[0] === 'unlist') return rest.length === 1 ? modelChoices(service, hints) : [];
     if (rest[0] === 'delete') return rest.length === 1 ? [...modelChoices(service, hints),
       ...(await hints.localModels?.() ?? []).map(file => ({ value: quote(path.basename(file)), description: 'downloaded, not set up yet' }))] : [];
-    return flagChoices(rest.slice(1), setUpFlags, { '--vram': vramChoices });
+    return flagChoices(rest.slice(1), setUpFlags);
   }
   if (command === 'config') {
     if (rest[0] === 'global' || (rest.length && own(globalSettings, rest[0]!))) {

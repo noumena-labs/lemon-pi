@@ -2,7 +2,7 @@ import path from 'node:path';
 import type { Model } from '@earendil-works/pi-ai';
 import type { WarpModel } from '../runtime/types.js';
 import { namedEffort, readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
-import { defaultVramFraction, provisionalContext } from '../runtime/fitting.js';
+import { provisionalContext } from '../runtime/fitting.js';
 import type { WarpLoadSettings } from '../runtime/sipp.js';
 
 export function assertLocalArtifactPath(value: unknown): asserts value is string {
@@ -33,11 +33,8 @@ function tuningShape(value: unknown): Record<string, number> {
   return value as Record<string, number>;
 }
 
-/**
- * `vramFraction` is set when the window is fitted to the GPU, absent when it was stated. `pendingFit` marks a
- * fitted window the next load measures: until then `model.contextWindow` is provisional.
- */
-export interface WarpConfiguration { artifactPath: string; backend: 'cuda' | 'metal'; model: WarpModel; metadata: UmaMetadata; vramFraction?: number; pendingFit?: boolean; load?: WarpLoadSettings }
+/** `pendingFit` marks a window the next load fits to the GPU: until then `model.contextWindow` is provisional. */
+export interface WarpConfiguration { artifactPath: string; backend: 'cuda' | 'metal'; model: WarpModel; metadata: UmaMetadata; pendingFit?: boolean; load?: WarpLoadSettings }
 
 /**
  * What a loaded endpoint depends on. Configurations with equal keys share one resident model, so a new ID
@@ -47,21 +44,20 @@ export function loadKey(configuration: WarpConfiguration): string {
   const artifact = path.resolve(configuration.artifactPath);
   const load = configuration.load ?? {};
   const tuning = Object.entries(load.tuning ?? {}).sort(([a], [b]) => a.localeCompare(b));
-  // A window fitted at load is whatever that share yields, so the share stands for it until it is measured.
-  const window = configuration.pendingFit ? `fit ${configuration.vramFraction}` : configuration.model.contextWindow;
+  // A window fitted at load is whatever the GPU admits, unknown until that load measures it.
+  const window = configuration.pendingFit ? 'fit' : configuration.model.contextWindow;
   return JSON.stringify([process.platform === 'win32' ? artifact.toLowerCase() : artifact, configuration.metadata.artifactIdentity, window,
-    load.kvCacheBytes ?? 0, load.hostMemoryBytes ?? null, load.gpu ?? 0, tuning, load.gpuReserveBytes ?? null]);
+    load.kvCacheBytes ?? 0, load.gpu ?? 0, tuning, load.gpuReserveBytes ?? null]);
 }
 
 /** Validates the per-model load settings of a catalog entry. */
 export function loadSettings(config: Record<string, unknown>): WarpLoadSettings {
-  const { kvCacheBytes, hostMemoryBytes, gpu } = config;
+  const { kvCacheBytes, gpu } = config;
   const tuning = tuningShape(config.tuning);
   if (kvCacheBytes !== undefined && kvCacheBytes !== 'auto' && !(Number.isSafeInteger(kvCacheBytes) && (kvCacheBytes as number) >= 0)) throw new Error('kvCacheBytes must be auto or an unsigned byte count');
-  if (hostMemoryBytes !== undefined && !(Number.isSafeInteger(hostMemoryBytes) && (hostMemoryBytes as number) > 0)) throw new Error('hostMemoryBytes must be a positive byte count');
   if (gpu !== undefined && !(Number.isSafeInteger(gpu) && (gpu as number) >= 0)) throw new Error('gpu must be a CUDA device ordinal');
   return { ...(kvCacheBytes === undefined ? {} : { kvCacheBytes: kvCacheBytes as number | 'auto' }),
-    ...(hostMemoryBytes === undefined ? {} : { hostMemoryBytes: hostMemoryBytes as number }), ...(gpu === undefined ? {} : { gpu: gpu as number }),
+    ...(gpu === undefined ? {} : { gpu: gpu as number }),
     ...(Object.keys(tuning).length ? { tuning } : {}) };
 }
 
@@ -140,11 +136,10 @@ export async function parseConfiguration(value: unknown, filename: string): Prom
   validateTuning(config.tuning, metadata);
   if (metadata.backend !== 'cuda' && metadata.backend !== 'metal') throw new Error(`Unsupported UMA backend: ${metadata.backend}; this build requires cuda or metal`);
   if (config.backend !== undefined && config.backend !== metadata.backend) throw new Error(`Configured backend ${config.backend} does not match UMA target ${metadata.backend}`);
-  if (config.vramFraction !== undefined && (typeof config.vramFraction !== 'number' || !(config.vramFraction > 0 && config.vramFraction <= 1))) throw new Error('vramFraction must be a number above 0 and at most 1');
-  // A Warp session is allocated in full for its window. Without a saved window, the next load fits one to the
-  // GPU at the entry's share; Pi works with a provisional window until then.
+  if (config.fitted !== undefined && config.fitted !== true) throw new Error('fitted must be true when present');
+  // A Warp session is allocated in full for its window. Without a saved window, the next load fits the largest
+  // one the GPU admits; Pi works with a provisional window until then.
   const pendingFit = config.contextWindow === undefined;
-  const vramFraction = (config.vramFraction as number | undefined) ?? (pendingFit ? defaultVramFraction : undefined);
   const contextWindow = pendingFit ? Math.min(metadata.maximumContext, provisionalContext) : config.contextWindow as number;
   if (config.id !== undefined && (typeof config.id !== 'string' || !/^[a-z0-9][a-z0-9._-]*$/.test(config.id))) throw new Error('Invalid readable model id');
   const model: WarpModel = { id: (config.id as string | undefined) ?? readableId(metadata.family), name: metadata.family, revision: metadata.modelRevision,
@@ -155,6 +150,6 @@ export async function parseConfiguration(value: unknown, filename: string): Prom
   toPiModel(model);
   if (contextWindow > metadata.maximumContext) throw new Error('contextWindow exceeds UMA maximum context');
   const load = loadSettings(config);
-  return { artifactPath, backend: metadata.backend, model, metadata, ...(vramFraction === undefined ? {} : { vramFraction }), ...(pendingFit ? { pendingFit } : {}),
+  return { artifactPath, backend: metadata.backend, model, metadata, ...(pendingFit ? { pendingFit } : {}),
     ...(Object.keys(load).length ? { load } : {}) };
 }

@@ -23,8 +23,8 @@ export function parseDuration(value) {
 }
 
 export function parseArgs(argv) {
-  // Loading a large model's weights briefly takes their size out of free RAM (a 27B model dips a 32 GB machine to
-  // ~2.5 GiB free), so the floor sits below that; a runaway still crosses it long before the machine stalls.
+  // A load streams its weights to the GPU and holds about half a GiB of host memory whatever the model's size, so
+  // a fall below the floor is a runaway, caught long before the machine stalls.
   const options = { timeoutMs: parseDuration('20m'), minFreeRamBytes: parseBytes('1.5GiB'), minFreeVramBytes: parseBytes('256MiB'), command: [] };
   for (let index = 0; index < argv.length; index++) {
     const flag = argv[index];

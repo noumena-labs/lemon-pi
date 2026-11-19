@@ -137,13 +137,10 @@ export function createWarpMenus(host: WarpMenuHost) {
 
   /** Offers a setting's allowed values, with its explanation a row away, and saves the choice. Nothing loads. */
   async function editSetting(ctx: ExtensionCommandContext, id: string, name: string): Promise<void> {
-    const entry = service.catalog.document.models[service.resolve(id)]!;
     const custom = Symbol('custom'), reset = Symbol('reset'), explain = Symbol('explain');
     const presets: Record<string, Array<[string, string | symbol]>> = {
-      context: [['Enter a window in tokens…', custom], [`Fit to the GPU at the next load (vram ${entry.vramFraction ?? 0.75})`, reset]],
-      vram: [['0.5', '0.5'], ['0.75 (default)', '0.75'], ['0.9', '0.9'], ['1 (all the memory Warp may use)', '1'], ['Another fraction…', custom]],
+      context: [['Enter a window in tokens…', custom], ['Fit the largest window to the GPU at the next load (default)', reset]],
       'prefix-pool': [['0 — off, fastest decode (default)', '0'], ['auto — Sipp sizes the pool', 'auto'], ['Enter a size (e.g. 1GiB)…', custom]],
-      'host-memory': [['1GiB (default)', reset], ['2GiB', '2GiB'], ['4GiB', '4GiB'], ['Enter a size…', custom]],
       gpu: [['0 (default)', reset], ['Enter a CUDA device number…', custom]],
       path: [['Enter a path…', custom]],
     };
@@ -235,8 +232,8 @@ export function createWarpMenus(host: WarpMenuHost) {
         const choice = await pick<string | symbol>(ctx, `Models folder: ${service.globalValue(which)}`, [['Choose a folder…', 'set'], ['Reset to the default (~/.sipp/models)', 'reset'], ['What does it do?', explain]]);
         value = choice === 'set' ? await ask(ctx, 'Models folder', service.globalValue(which)) : choice;
       } else if (which === 'gpu-reserve') {
-        const choice = await pick<string | symbol>(ctx, `GPU reserve: ${service.globalValue(which)}`, [['auto — 1 GiB on a Windows desktop GPU (default)', 'reset'], ['512MiB — the least; most room for the model', '512MiB'],
-          ['2GiB — more headroom for other GPU applications', '2GiB'], ['Enter a size…', 'custom'], ['What does it do?', explain]]);
+        const choice = await pick<string | symbol>(ctx, `GPU reserve: ${service.globalValue(which)}`, [['512MiB — the least; most room for the model (default)', 'reset'],
+          ['1GiB — headroom for other GPU applications to grow', '1GiB'], ['2GiB — more headroom; a smaller window', '2GiB'], ['Enter a size…', 'custom'], ['What does it do?', explain]]);
         value = choice === 'custom' ? await ask(ctx, 'GPU memory to leave free (e.g. 768MiB)', '1GiB') : choice;
       }
       if (value === explain) { notify(ctx, service.describeGlobal(which)); continue; }

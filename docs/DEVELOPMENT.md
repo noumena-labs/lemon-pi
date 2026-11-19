@@ -42,10 +42,10 @@ node scripts/watchdog.mjs [--timeout 20m] [--min-free-ram 1.5GiB] [--min-free-vr
 ```
 
 It samples `os.freemem()` every 500 ms and `nvidia-smi` every second, and logs samples to
-`.pi-warp/watchdog/`. `npm run test:native` and `npm run bench` already use it. Loading weights
-briefly takes their size out of free RAM (Qwen3.8 27B dips a 32 GB machine to about 2.5 GiB free),
-which is why the RAM floor is 1.5 GiB rather than higher; a runaway still crosses it well before
-the machine stalls.
+`.pi-warp/watchdog/`. `npm run test:native` and `npm run bench` already use it. Warp streams a
+model's weights from disk to the GPU in pieces of at most 4 MiB, so a load holds the artifact's
+metadata and two pieces in host memory (about 0.5 GiB for a 13 GiB Qwen3.8 artifact) whatever the
+model's size; a runaway crosses the 1.5 GiB floor well before the machine stalls.
 
 ```sh
 npm run test:native                                   # tools and repo suites on the default model

@@ -34,7 +34,7 @@ it('leads with the three jobs and rejects what it does not know', async () => fi
   expect(help).not.toContain('<id>');
   expect(await executeWarpCommand(['help'], service, { cwd: dir })).toBe(help);
   await expect(executeWarpCommand(['pull', 'x/y'], service, { cwd: dir })).rejects.toThrow('Unknown /warp command "pull"');
-  expect(tokenizeWarpArguments('models add "D:/two words.uma" --vram 0.5')).toEqual(['models', 'add', 'D:/two words.uma', '--vram', '0.5']);
+  expect(tokenizeWarpArguments('models add "D:/two words.uma" --context 2048')).toEqual(['models', 'add', 'D:/two words.uma', '--context', '2048']);
 }));
 
 it('lists, finds and selects models by number, name, file or fragment instead of IDs', async () => fixture(async ({ dir, service, artifact }) => {
@@ -82,14 +82,14 @@ it('sets up a downloaded file when it is selected, without loading it', async ()
   expect(listing).toContain(`Downloaded, not listed (${path.join(dir, 'models')}):`);
   expect(listing).toMatch(/2 {3}tiny-cuda\.uma/);
   const select = vi.fn(async () => {});
-  expect(await executeWarpCommand(['models', '2'], service, { cwd: dir, select })).toBe('Set up tiny-model: context fitted at the next load (vram 0.75). Using tiny-model.');
-  expect(await savedModel(filename, 1)).toEqual({ id: 'tiny-model', artifactPath: downloaded, vramFraction: 0.75 });
-  expect(service.catalog.configurations[1]).toMatchObject({ pendingFit: true, vramFraction: 0.75, model: { contextWindow: 32768 } });
+  expect(await executeWarpCommand(['models', '2'], service, { cwd: dir, select })).toBe('Set up tiny-model: context fitted to the GPU at the next load. Using tiny-model.');
+  expect(await savedModel(filename, 1)).toEqual({ id: 'tiny-model', artifactPath: downloaded, fitted: true });
+  expect(service.catalog.configurations[1]).toMatchObject({ pendingFit: true, model: { contextWindow: 32768 } });
   expect(select).toHaveBeenCalledWith('tiny-model');
   expect(await executeWarpCommand(['models'], service, { cwd: dir })).toMatch(/2 {3}tiny-model\s+context fitted at first load · tiny-cuda\.uma/);
   // The first load measures the window; saving it makes later loads state it.
   expect(await service.recordFit('tiny-model', 6144)).toBe(true);
-  expect(await savedModel(filename, 1)).toMatchObject({ vramFraction: 0.75, contextWindow: 6144 });
+  expect(await savedModel(filename, 1)).toEqual({ id: 'tiny-model', artifactPath: downloaded, fitted: true, contextWindow: 6144 });
   expect(await service.recordFit('tiny-model', 9999)).toBe(false);
   expect(await executeWarpCommand(['models'], service, { cwd: dir })).not.toContain('Downloaded, not listed');
 }));
@@ -121,7 +121,6 @@ it('configures the selected model without naming it, and another one with --mode
   const page = await executeWarpCommand(['config'], service, env);
   expect(page.split('\n')[0]).toBe('Settings for qwen38-fixture (the model in use) · Qwen model.uma');
   expect(page).toMatch(/context\s+2,048 tokens \(stated\) — conversation window; prompt and response must fit/);
-  expect(page).toMatch(/vram\s+off \(context is stated\) — share of GPU memory after the weights used for context/);
   expect(page).toMatch(/prefix-pool\s+0 \(off\) — GPU memory to keep other branches' prefixes; off is fastest/);
   expect(page).toContain('UMA tuning (declared by the model file):');
   expect(page).toMatch(/kv_format\s+0 \(UMA default\) — UMA tuning; this UMA does not describe it\./);
@@ -129,24 +128,25 @@ it('configures the selected model without naming it, and another one with --mode
   expect(page).toMatch(/window\s+16 \(UMA default\) — decode positions per GPU submission/);
   // The global settings follow the model's, so one page shows everything.
   expect(page).toContain('Global settings (all models):');
-  expect(page).toMatch(/gpu-reserve\s+auto \(1\.00 GiB on a Windows desktop GPU\) — GPU memory left free for other apps/);
+  expect(page).toMatch(/gpu-reserve\s+0\.50 GiB \(default\) — GPU memory left free for other apps/);
   // With no Warp model selected, config still opens: it says how to pick one and shows the global settings.
   const unselected = await executeWarpCommand(['config'], service, { cwd: dir });
   expect(unselected).toContain('No Warp model is selected. Pick one with /model or /warp models');
   expect(unselected).toContain('Global settings (all models):');
-  await expect(executeWarpCommand(['config', 'vram', '0.5'], service, { cwd: dir })).rejects.toThrow('No Warp model is selected');
+  await expect(executeWarpCommand(['config', 'gpu', '1'], service, { cwd: dir })).rejects.toThrow('No Warp model is selected');
   expect((await executeWarpCommand(['config', '--model', '1'], service, { cwd: dir })).split('\n')[0]).toBe('Settings for qwen38-fixture (not the model in use) · Qwen model.uma');
   expect((await executeWarpCommand(['config', 'model', '--model', '1'], service, { cwd: dir })).split('\n')[0]).toBe('Settings for qwen38-fixture (not the model in use) · Qwen model.uma');
-  const vram = await executeWarpCommand(['config', 'vram'], service, env);
-  expect(vram).toContain('vram — share of GPU memory after the weights used for context');
-  expect(vram).toContain('Now: off (context is stated).');
-  expect(vram).toContain('Default: 0.75. Allowed: a fraction above 0 and at most 1.');
-  expect(vram).toContain('Saving it refits the context window at the next load; nothing loads now.');
-  expect(vram).toContain('Change: /warp config vram <value> · reset: /warp config vram reset');
+  const context = await executeWarpCommand(['config', 'context'], service, env);
+  expect(context).toContain('context — conversation window; prompt and response must fit');
+  expect(context).toContain('Now: 2,048 tokens (stated).');
+  expect(context).toContain('Default: the largest window that fits the GPU beside the weights, less the gpu-reserve, fitted when the model first loads.');
+  expect(context).toContain('Change: /warp config context <value> · reset: /warp config context reset');
+  expect(await executeWarpCommand(['config', 'gpu'], service, env)).not.toContain('refits');
   expect(await executeWarpCommand(['config', '--model', 'qwen', 'gpu'], service, { cwd: dir })).toContain('Change: /warp config --model qwen38-fixture gpu <value>');
   expect(await executeWarpCommand(['config', 'gpu', '1'], service, env)).toBe('Saved qwen38-fixture: gpu 1; context 2,048 tokens (stated).');
-  expect(await executeWarpCommand(['config', 'vram', '0.5'], service, env)).toBe('Saved qwen38-fixture: vram 0.5; context fitted at the next load (vram 0.5).');
-  expect(await executeWarpCommand(['config', 'gpu', 'reset'], service, env)).toBe('Reset qwen38-fixture: gpu 0; context fitted at the next load (vram 0.5).');
+  expect(await executeWarpCommand(['config', 'context', 'reset'], service, env)).toBe('Reset qwen38-fixture: context fitted to the GPU at the next load.');
+  expect(await executeWarpCommand(['config', 'gpu'], service, env)).toContain('Saving it refits the context window at the next load; nothing loads now.');
+  expect(await executeWarpCommand(['config', 'gpu', 'reset'], service, env)).toBe('Reset qwen38-fixture: gpu 0; context fitted to the GPU at the next load.');
   await expect(executeWarpCommand(['config', 'kv_format', '2'], service, env)).rejects.toThrow('kv_format must');
   await expect(executeWarpCommand(['config', 'mtp_rows', '5'], service, env)).rejects.toThrow('mtp_rows must');
   await expect(executeWarpCommand(['config', 'bogus', '1'], service, env)).rejects.toThrow('Unknown setting bogus');
@@ -177,7 +177,8 @@ it('changes global settings under config global or by name alone', async () => f
   // Every model loads with the reserve, so it is part of each load key.
   expect(service.catalog.configurations[0]!.load).toEqual({ gpuReserveBytes: 768 * 2 ** 20 });
   await expect(executeWarpCommand(['config', 'global', 'gpu-reserve', '256MiB'], service, { cwd: dir })).rejects.toThrow('at least 512MiB');
-  expect(await executeWarpCommand(['config', 'gpu-reserve', 'auto'], service, { cwd: dir })).toBe('Saved gpu-reserve: auto (1.00 GiB on a Windows desktop GPU). It applies at the next load.');
+  await expect(executeWarpCommand(['config', 'gpu-reserve', 'auto'], service, { cwd: dir })).rejects.toThrow('byte count');
+  expect(await executeWarpCommand(['config', 'gpu-reserve', 'reset'], service, { cwd: dir })).toBe('Saved gpu-reserve: 0.50 GiB (default). It applies at the next load.');
   expect(service.catalog.configurations[0]!.load).toBeUndefined();
   expect(await executeWarpCommand(['config', 'preload', 'off'], service, { cwd: dir })).toBe('Saved preload: off (on the first prompt only).');
   await expect(executeWarpCommand(['config', 'preload', 'sometimes'], service, { cwd: dir })).rejects.toThrow('preload must be tui, always, off');
@@ -190,23 +191,22 @@ it('changes global settings under config global or by name alone', async () => f
 
 it('saves load settings without loading, refitting a fitted window at its next load when they change its size', async () => fixture(async ({ dir, service, artifact, filename }) => {
   await executeWarpCommand(['models', 'add', artifact], service, { cwd: dir });
-  expect(await savedModel(filename)).toEqual({ id: 'qwen38-fixture', artifactPath: artifact, vramFraction: 0.75 });
+  expect(await savedModel(filename)).toEqual({ id: 'qwen38-fixture', artifactPath: artifact, fitted: true });
   const env = { cwd: dir, selected: 'qwen38-fixture' };
   await service.recordFit('qwen38-fixture', 4096);
-  // The prefix pool and the GPU change what fits, so the window is fitted again; host memory does not.
+  // The prefix pool and the GPU change what fits, so the window is fitted again.
   await executeWarpCommand(['config', 'prefix-pool', '2GiB'], service, env);
   expect(await savedModel(filename)).toEqual(expect.not.objectContaining({ contextWindow: expect.anything() }));
   await service.recordFit('qwen38-fixture', 4096);
-  await executeWarpCommand(['config', 'host-memory', '512MiB'], service, env);
-  expect((await savedModel(filename)).contextWindow).toBe(4096);
   await executeWarpCommand(['config', 'gpu', '1'], service, env);
   expect((await savedModel(filename)).contextWindow).toBeUndefined();
-  expect(service.catalog.configurations[0]!.load).toEqual({ kvCacheBytes: 2 * 2 ** 30, hostMemoryBytes: 512 * 2 ** 20, gpu: 1 });
+  expect(service.catalog.configurations[0]!.load).toEqual({ kvCacheBytes: 2 * 2 ** 30, gpu: 1 });
   expect(await executeWarpCommand(['config', 'prefix-pool'], service, env)).toContain('Now: 2.00 GiB.');
-  for (const name of ['prefix-pool', 'host-memory', 'gpu']) await executeWarpCommand(['config', name, 'reset'], service, env);
+  for (const name of ['prefix-pool', 'gpu']) await executeWarpCommand(['config', name, 'reset'], service, env);
   const saved = await savedModel(filename);
-  expect(saved.kvCacheBytes).toBeUndefined(); expect(saved.hostMemoryBytes).toBeUndefined(); expect(saved.gpu).toBeUndefined();
-  await expect(executeWarpCommand(['config', 'host-memory', 'lots'], service, env)).rejects.toThrow('byte count');
+  expect(saved.kvCacheBytes).toBeUndefined(); expect(saved.gpu).toBeUndefined();
+  await expect(executeWarpCommand(['config', 'prefix-pool', 'lots'], service, env)).rejects.toThrow('byte count');
+  await expect(executeWarpCommand(['config', 'host-memory', '2GiB'], service, env)).rejects.toThrow('Unknown setting host-memory');
   await expect(executeWarpCommand(['config', 'path', 'reset'], service, env)).rejects.toThrow('path has no default');
 }));
 
@@ -214,7 +214,7 @@ it('sets and resets UMA tunables, refitting a fitted window at its next load', a
   await executeWarpCommand(['models', 'add', artifact], service, { cwd: dir });
   await service.recordFit('qwen38-fixture', 4096);
   const env = { cwd: dir, selected: 'qwen38-fixture' };
-  expect(await executeWarpCommand(['config', 'kv_format', '1'], service, env)).toBe('Saved qwen38-fixture: kv_format 1; UMA default 0; context fitted at the next load (vram 0.75).');
+  expect(await executeWarpCommand(['config', 'kv_format', '1'], service, env)).toBe('Saved qwen38-fixture: kv_format 1; UMA default 0; context fitted to the GPU at the next load.');
   expect(service.catalog.configurations[0]!.load).toEqual({ tuning: { kv_format: 1 } });
   const explained = await executeWarpCommand(['config', 'window'], service, env);
   expect(explained).toContain('window — decode positions per GPU submission (UMA tuning)');
@@ -224,7 +224,7 @@ it('sets and resets UMA tunables, refitting a fitted window at its next load', a
   await service.recordFit('qwen38-fixture', 8192);
   await executeWarpCommand(['config', 'window', '16'], service, env);
   expect(await savedModel(filename)).toMatchObject({ tuning: { kv_format: 1 }, contextWindow: 8192 });
-  expect(await executeWarpCommand(['config', 'kv_format', 'reset'], service, env)).toBe('Reset qwen38-fixture: kv_format 0 (UMA default); context fitted at the next load (vram 0.75).');
+  expect(await executeWarpCommand(['config', 'kv_format', 'reset'], service, env)).toBe('Reset qwen38-fixture: kv_format 0 (UMA default); context fitted to the GPU at the next load.');
   expect((await savedModel(filename)).tuning).toBeUndefined();
   expect(await executeWarpCommand(['config', 'mtp_rows'], service, env)).toContain('Fixed by this UMA.');
 }));
@@ -249,12 +249,12 @@ it('tunes the decode window by measurement, keeping the fastest that writes the 
   await executeWarpCommand(['config', 'kv_format', '1'], service, env);
   expect((await savedModel(filename)).tunedOn).toBeUndefined();
 
-  // Presets are edits: default clears everything, speed reapplies what was measured on this GPU, context takes the most memory.
-  expect(await executeWarpCommand(['config', 'preset', 'default'], service, env)).toBe('Applied the default preset to qwen38-fixture: vram 0.75, prefix-pool 0 (off), UMA tuning defaults; context fitted at the next load (vram 0.75).');
+  // Presets are edits: default clears everything, speed reapplies what was measured on this GPU, context shrinks the KV cache.
+  expect(await executeWarpCommand(['config', 'preset', 'default'], service, env)).toBe('Applied the default preset to qwen38-fixture: prefix-pool 0 (off), UMA tuning defaults; context fitted to the GPU at the next load.');
   expect((await savedModel(filename)).tuning).toBeUndefined();
-  expect(await executeWarpCommand(['config', 'preset', 'speed'], service, env)).toContain('Applied the speed preset to qwen38-fixture: vram 0.75, prefix-pool 0 (off), window 32;');
+  expect(await executeWarpCommand(['config', 'preset', 'speed'], service, env)).toContain('Applied the speed preset to qwen38-fixture: prefix-pool 0 (off), window 32;');
   expect(await savedModel(filename)).toMatchObject({ tuning: { window: 32 }, tunedOn: 'Fixture GPU · 24 GiB' });
-  expect(await executeWarpCommand(['config', 'preset', 'context'], service, env)).toBe('Applied the context preset to qwen38-fixture: vram 1, prefix-pool 0 (off), UMA tuning defaults; context fitted at the next load (vram 1). This UMA offers no smaller KV format, so only the memory share changed.');
+  expect(await executeWarpCommand(['config', 'preset', 'context'], service, env)).toBe('Applied the context preset to qwen38-fixture: prefix-pool 0 (off), UMA tuning defaults; context fitted to the GPU at the next load. This UMA offers no smaller KV format, so the window is fitted with its defaults.');
   expect(await executeWarpCommand(['config', 'preset'], service, env)).toContain('speed    fastest decode');
   await expect(executeWarpCommand(['config', 'preset', 'turbo'], service, env)).rejects.toThrow('Unknown preset turbo; presets: speed, context, default');
 }));
@@ -278,7 +278,7 @@ it('validates hand-edited tuning against the UMA and reloads manual edits', asyn
   await writeFile(filename, JSON.stringify(original));
   await service.reload();
   expect(service.models()).toContain('context 2,048 · Qwen model.uma');
-  await executeWarpCommand(['config', 'vram', '0.5'], service, { cwd: dir, selected: 'qwen38-fixture' });
+  await executeWarpCommand(['config', 'context', 'reset'], service, { cwd: dir, selected: 'qwen38-fixture' });
   expect(service.models()).toContain('context fitted at first load · Qwen model.uma');
 }));
 
@@ -304,10 +304,10 @@ it('completes model names, settings for the selected model, allowed values and H
   expect(models[1]!.value).toBe('models "two words.uma"');
   expect((await complete('models add ', { localModels: async () => ['D:/models/two words.uma'] }))!.map(item => item.value)).toEqual(['models add "D:/models/two words.uma"']);
   const settings = (await complete('config '))!;
-  expect(settings.slice(0, 6).map(item => item.label)).toEqual(['context', 'vram', 'prefix-pool', 'host-memory', 'gpu', 'path']);
+  expect(settings.slice(0, 4).map(item => item.label)).toEqual(['context', 'prefix-pool', 'gpu', 'path']);
   expect(settings[0]).toMatchObject({ value: 'config context ', description: '2,048 tokens (stated) — conversation window; prompt and response must fit' });
   expect(settings.map(item => item.label)).toEqual(expect.arrayContaining(['kv_format', 'details', 'default', 'load', 'unload', 'global', 'preload', 'gpu-reserve', '--model']));
-  expect(await labels('config vram ')).toEqual(['0.5', '0.75', '0.9', 'reset']);
+  expect(await labels('config context ')).toEqual(['32768', 'reset']);
   expect(await labels('config kv_format ')).toEqual(['0', '1', 'reset']);
   expect(await labels('config window ')).toEqual(['16', '32', '64', 'reset']);
   expect(await labels('config mtp_rows ')).toEqual([]);
@@ -316,7 +316,7 @@ it('completes model names, settings for the selected model, allowed values and H
   expect(await labels('config --model ')).toEqual(['qwen38-fixture']);
   expect(await labels('config --model qwen38-fixture gpu ')).toEqual(['0', '1', 'reset']);
   expect(await labels('config global ')).toEqual(['preload', 'models-dir', 'gpu-reserve']);
-  expect(await labels('config global gpu-reserve ')).toEqual(['auto', '512MiB', '2GiB']);
+  expect(await labels('config global gpu-reserve ')).toEqual(['1GiB', '2GiB', 'reset']);
   expect(await labels('config preload ')).toEqual(['tui', 'always', 'off', 'reset']);
   expect(await labels('hub ', { repos: async () => [{ id: 'noumenalabs/tiny-uma', files: ['tiny-cuda.uma'] }] })).toEqual(['cancel', 'noumenalabs/tiny-uma']);
   expect(await labels('hub noumenalabs/tiny-uma --')).toEqual(['--revision']);

@@ -20,7 +20,7 @@ let hub: HubFixture, dir: string;
 const small = umaFixture({ family: 'tiny-model', tools: true, weightBytes: 64 * 1024 });
 const large = umaFixture({ family: 'large-model', weightBytes: 8 * 2 ** 20 });
 const other = umaFixture({ family: 'tiny-model', build: 'q8-build', weightBytes: 32 * 1024 });
-const gpu = { ordinal: 0, description: 'Fixture GPU', totalBytes: 24 * 2 ** 30, freeBytes: 23 * 2 ** 30, budgetBytes: 19 * 2 ** 30, reserveBytes: 4 * 2 ** 30, evictable: true };
+const gpu = { ordinal: 0, description: 'Fixture GPU', totalBytes: 24 * 2 ** 30, freeBytes: 23 * 2 ** 30, budgetBytes: 19 * 2 ** 30, reserveBytes: 4 * 2 ** 30 };
 
 beforeEach(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-hub-'));
@@ -137,7 +137,7 @@ it('downloads into the shared models folder and sets it up without loading it, r
   expect(confirm.mock.calls[0]![0]).toContain('Fits: Weights');
   expect(useDownloaded).toHaveBeenCalledWith('tiny-model');
   // Set up, not loaded: its window is fitted at its first load.
-  expect(catalog.catalog.document.models).toEqual([{ id: 'tiny-model', artifactPath: target, vramFraction: 0.75 }]);
+  expect(catalog.catalog.document.models).toEqual([{ id: 'tiny-model', artifactPath: target, fitted: true }]);
   expect(catalog.catalog.configurations[0]!.pendingFit).toBe(true);
   expect(await executeWarpCommand(['models'], catalog, { cwd: dir })).toMatch(/1 {3}tiny-model\s+context fitted at first load · tiny-cuda\.uma/);
   expect(await catalog.details('tiny-model')).toContain(`From: noumenalabs/tiny-uma/tiny-cuda.uma @ ${fixtureRevision.slice(0, 12)} (sha256 verified)`);
@@ -182,7 +182,7 @@ it('downloads in the background inside Pi and cancels on request, keeping the pa
   await settled('Downloaded and verified tiny-cuda.uma');
   // Set up and used at once; nothing loads in RPC mode until the first prompt.
   await settled('Now using tiny-model; it loads on the first prompt');
-  expect((await readCatalog(filename)).document.models).toEqual([expect.objectContaining({ id: 'tiny-model', vramFraction: 0.75 })]);
+  expect((await readCatalog(filename)).document.models).toEqual([expect.objectContaining({ id: 'tiny-model', fitted: true })]);
   expect(pi.setModel).toHaveBeenCalledWith(expect.objectContaining({ id: 'tiny-model', provider: 'warp' }));
   hub.faults.throttleMs = 20;
   await handler('hub noumenalabs/large-uma', ctx);

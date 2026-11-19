@@ -74,17 +74,15 @@ remain internal identities. A coordinator serializes requests, endpoint release,
 fitting so one artifact is resident at a time. CUDA is required.
 
 A Warp session is allocated in full for its window, so no window is derived at startup. A
-model is set up without one, and its first load fits it: the weight arena's length from the
-artifact's table plus vramFraction (0.75 by default) of what it leaves of the GPU's total memory,
-capped at the free memory less the GPU reserve (`gpu-reserve`; by default 1 GiB on an evictable
-WDDM card, where Sipp's own `warpDeviceBudget` would keep a sixth, and Sipp's budget elsewhere),
-goes to Sipp as `warp.device_memory_bytes` with no `n_ctx`, and the window Warp chose is read from
+model is set up without one, and its first load fits it: the free memory less the GPU reserve
+(`gpu-reserve`, 512 MiB by default, where Sipp's own `warpDeviceBudget` would keep a share of the
+card: a sixth on a WDDM card), goes to Sipp as `warp.device_memory_bytes` with no `n_ctx`, Warp
+serves the largest window that fits beside the weights, and the window it chose is read from
 `prepareChat`. The coordinator re-keys the resident model to that window and the catalog saves it,
 so saving does not reload. Fitting and loading build their Sipp runtime
 options with one function, `warpRuntimeConfig` in `src/runtime/sipp.ts`, including the entry's
 UMA tuning (`warp.tuning`), which Warp fits the window with; tuning is part of the load key. A later load states the window
-and the same reserve-capped budget (or leaves the budget to Sipp when Warp keeps no reserve of its
-own): what the window leaves goes to longer prefill submissions.
+and the same budget: what the window leaves goes to longer prefill submissions.
 `config tune` measures decode windows in the same maintenance slot fitting uses, one load per
 candidate, and saves results per UMA build and GPU under `~/.sipp/tuning`.
 The prefix-state pool is off (`warp.kv_cache_bytes: 0`): at 124,928 positions on a 24 GiB card

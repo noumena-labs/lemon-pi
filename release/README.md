@@ -54,7 +54,7 @@ names as you type.
 | `/warp models` | List your models and their state; pick one to use it (Pi's `/model` lists them too) |
 | `/warp hub` | Browse `.uma` models on Hugging Face |
 | `/warp hub <org/repo>` | Download a model (`/warp hub cancel` stops it; run it again to resume) |
-| `/warp config` | Settings: the model in use (context window, GPU memory share, presets) and global ones |
+| `/warp config` | Settings: the model in use (context window, KV format, presets) and global ones |
 | `/warp config load` / `unload` | Load the model now, or free its GPU memory |
 | `/warp config default` | Make it the model Pi starts with |
 | `/warp info` | What is loaded, context use and the last request's speed |
@@ -100,9 +100,9 @@ remove the models folder yourself.
 - **A model "needs attention"**: `/warp models` says why and which command fixes it — usually a moved
   or deleted file that `/warp hub` can download again.
 - **Not enough free GPU memory**: the message (and `/warp info`) shows what other programs use, the
-  reserve lemon-pi keeps free, the model's weights and what is left. Close other GPU programs, lower the
-  reserve with `/warp config gpu-reserve 512MiB` (1 GiB by default on Windows), or give the context a
-  smaller share with `/warp config vram 0.5`.
+  reserve lemon-pi keeps free (512 MiB unless you raised it), the model's weights and what is left.
+  Close other GPU programs, store the KV cache as q8_0 with `/warp config kv_format 1`, or state a
+  smaller window with `/warp config context 8192`.
 - **Hugging Face rate limits or a mirror**: set `HF_ENDPOINT` to the mirror's URL.
 
 `/warp info` shows anything that blocks loading.

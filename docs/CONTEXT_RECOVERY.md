@@ -17,11 +17,9 @@ cache, prefill planes and scratch all scale with it, whatever the prompt length.
 | 65,536 | 5.20 GiB | 9.9 GiB |
 | 131,072 | 10.39 GiB | 15.1 GiB |
 
-So the window is fitted, never assumed. A model's first load reads the GPU's total and free
-memory and the artifact's weight arena, gives Warp the weights plus `vramFraction` (0.75 unless
-`--vram` says otherwise) of the memory they leave, capped at the free memory less the GPU reserve
-(`gpu-reserve`, 1 GiB on a Windows desktop card by default), as its device budget, and loads the
-artifact without stating a window. Warp then serves the largest window whose
+So the window is fitted, never assumed. A model's first load reads the GPU's free memory, gives
+Warp that less the GPU reserve (`gpu-reserve`, 512 MiB by default) as its device budget, and loads
+the artifact without stating a window. Warp then serves the largest window whose
 session fits that budget beside the weights - it sizes the session without allocating it -
 and reports it. The result is saved on that model's entry in `extensions/warp.json` under
 Pi's agent directory. `--context` states a
@@ -33,7 +31,7 @@ At run time the saved window is stated to Warp, which serves it or refuses the l
 bytes it needs and the bytes that remain; a stated window is never shrunk. That check is
 against the memory free at that moment, so when other processes hold more than setup
 assumed, the model fails to load with that message instead of running the GPU out of
-memory. Lower `--vram` or `gpu-reserve`, or free the GPU.
+memory. State a smaller window, store the KV cache as q8_0 (`kv_format 1`), or free the GPU.
 
 ## What Pi needs from the provider
 

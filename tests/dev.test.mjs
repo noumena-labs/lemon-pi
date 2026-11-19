@@ -42,7 +42,7 @@ it.skipIf(!hostBinaryPulled)('sets up a fresh environment and preserves sessions
     // Setup loads nothing: the window is fitted to the GPU when Pi first loads the model.
     expect(await setup(location, { artifact })).toBe(0);
     const config = await readJson(location.descriptor);
-    expect(config).toEqual({ version: 2, models: [{ id: 'fixture-family', artifactPath: artifact, vramFraction: 0.75 }] });
+    expect(config).toEqual({ version: 2, models: [{ id: 'fixture-family', artifactPath: artifact, fitted: true }] });
     const settings = await readJson(path.join(location.agent, 'settings.json'));
     expect(settings.packages).toContain(root);
     // Shared limits from the smallest model's provisional window, and each Warp model's own, which Pi prefers.
@@ -70,29 +70,28 @@ it('drops fitted windows on --refit, keeps a stated window, and loads nothing', 
     const artifact = path.join(location.root, 'fixture.uma');
     await writeUmaFixture(artifact);
     const model = async () => (await readJson(location.descriptor)).models[0];
-    expect(await configureModels(location, { artifact, vram: 0.5 })).toBe(0);
-    expect(await model()).toEqual({ id: 'fixture-family', artifactPath: artifact, vramFraction: 0.5 });
+    expect(await configureModels(location, { artifact })).toBe(0);
+    expect(await model()).toEqual({ id: 'fixture-family', artifactPath: artifact, fitted: true });
     await configureModels(location, { context: 2048 });
-    expect(await model()).toEqual(expect.not.objectContaining({ vramFraction: expect.anything() }));
-    expect((await model()).contextWindow).toBe(2048);
+    expect(await model()).toEqual({ id: 'fixture-family', artifactPath: artifact, contextWindow: 2048 });
+    // A stated window survives a repeat setup, an add of the same file and a refit.
     await configureModels(location, {});
     await configureModels(location, { artifact });
+    await configureModels(location, { refit: true });
     expect((await model()).contextWindow).toBe(2048);
-    await configureModels(location, { vram: 0.75 });
-    expect(await model()).toEqual({ id: 'fixture-family', artifactPath: artifact, vramFraction: 0.75 });
     // Pi's first load fits the window and saves it; --refit drops it so the next load fits it again.
     const fitted = await readJson(location.descriptor);
-    fitted.models[0].contextWindow = 16384;
+    fitted.models[0] = { ...fitted.models[0], fitted: true, contextWindow: 16384 };
     await writeFile(location.descriptor, JSON.stringify(fitted));
     await configureModels(location, {});
     expect((await model()).contextWindow).toBe(16384);
     await configureModels(location, { refit: true });
-    expect(await model()).toEqual({ id: 'fixture-family', artifactPath: artifact, vramFraction: 0.75 });
+    expect(await model()).toEqual({ id: 'fixture-family', artifactPath: artifact, fitted: true });
   } finally { spies.forEach(spy => spy.mockRestore()); }
 }));
 
 it('keeps the catalog unchanged when a model cannot be refitted', async () => temporary(async location => {
-  const original = JSON.stringify({ version: 2, models: [{ artifactPath: path.join(location.root, 'missing.uma'), vramFraction: 0.75, contextWindow: 8192 }] });
+  const original = JSON.stringify({ version: 2, models: [{ artifactPath: path.join(location.root, 'missing.uma'), fitted: true, contextWindow: 8192 }] });
   await mkdir(path.dirname(location.descriptor), { recursive: true });
   await writeFile(location.descriptor, original);
   const [log, warning] = quiet();
@@ -157,10 +156,9 @@ it('validates bootstrap version and command arguments', () => {
   expect(() => checkNode('22.19.0')).not.toThrow();
   expect(() => parseArgs(['dev', '--runtime', 'fake'])).toThrow('Unknown option');
   expect(() => parseArgs(['setup', '--artifact'])).toThrow('requires a path');
-  expect(() => parseArgs(['setup', '--vram', '1.5'])).toThrow('fraction');
+  expect(() => parseArgs(['setup', '--vram', '0.5'])).toThrow('Unknown option');
   expect(() => parseArgs(['setup', '--context', 'many'])).toThrow('token count');
-  expect(() => parseArgs(['setup', '--vram', '0.5', '--context', '2048'])).toThrow('either');
-  expect(parseArgs(['setup', '--vram', '0.5'])).toMatchObject({ vram: 0.5 });
+  expect(parseArgs(['setup', '--context', '2048'])).toMatchObject({ context: 2048 });
   expect(parseArgs(['setup', '--refit'])).toMatchObject({ refit: true });
   expect(parseArgs(['dev', '--project', 'directory with spaces', '--continue'])).toMatchObject({ project: path.resolve('directory with spaces'), continuing: true });
   expect(parseNativeArgs([])).toMatchObject({ suites: ['tools', 'repo'] });
@@ -281,7 +279,7 @@ it('runs the /warp grammar from the shell, treating Pi\'s startup model as the s
     expect(await run('config')).toBe(0);
     expect(printed(out)).toContain('No Warp model is selected');
     expect(printed(out)).toContain('Global settings (all models):');
-    expect(await run('config', 'vram', '0.5')).toBe(2);
+    expect(await run('config', 'prefix-pool', '1GiB')).toBe(2);
     expect(printed(err)).toContain('No Warp model is selected');
     expect(await run('config', '--model', '1', 'gpu', '1')).toBe(0);
     expect(printed(out)).toContain('Saved fixture-family: gpu 1');

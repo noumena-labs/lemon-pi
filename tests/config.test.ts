@@ -44,19 +44,21 @@ it('derives identity from UMA, fits a missing window at the next load, and valid
   const config = path.join(dir, 'warp.json'), artifact = path.join(dir, 'model.uma');
   try {
     await writeUmaFixture(artifact);
-    // A session is allocated in full for its window, so a missing window is fitted by the next load at the
-    // default share; until then Pi sees a provisional window, never the artifact maximum by assumption.
+    // A session is allocated in full for its window, so a missing window is fitted by the next load; until
+    // then Pi sees a provisional window, never the artifact maximum by assumption.
     await writeOne(config, { artifactPath: artifact, model: 'ignored' });
-    expect(await readConfiguration(config)).toMatchObject({ pendingFit: true, vramFraction: 0.75, model: { contextWindow: 32768 } });
-    await writeOne(config, { artifactPath: artifact, vramFraction: 0.5 });
-    expect(await readConfiguration(config)).toMatchObject({ pendingFit: true, vramFraction: 0.5 });
+    expect(await readConfiguration(config)).toMatchObject({ pendingFit: true, model: { contextWindow: 32768 } });
+    await writeOne(config, { artifactPath: artifact, fitted: true });
+    expect(await readConfiguration(config)).toMatchObject({ pendingFit: true });
     await writeOne(config, { artifactPath: artifact, model: 'ignored', contextWindow: 16384 });
     expect((await readConfiguration(config)).model).toMatchObject({ id: 'fixture-family', revision: 'registration-fixture', name: 'fixture-family', contextWindow: 16384 });
-    const fitted = { artifactPath: artifact, vramFraction: 0.75, contextWindow: 32768 };
+    const fitted = { artifactPath: artifact, fitted: true, contextWindow: 32768 };
     await writeOne(config, fitted);
-    expect(await readConfiguration(config)).toMatchObject({ vramFraction: 0.75, model: { contextWindow: 32768 } });
-    await writeOne(config, { ...fitted, vramFraction: 1.5 });
-    await expect(readConfiguration(config)).rejects.toThrow('vramFraction');
+    const saved = await readConfiguration(config);
+    expect(saved.model.contextWindow).toBe(32768);
+    expect(saved.pendingFit).toBeUndefined();
+    await writeOne(config, { ...fitted, fitted: 'yes' });
+    await expect(readConfiguration(config)).rejects.toThrow('fitted must be true');
     await writeUmaFixture(artifact, { maximumContext: 7 });
     await writeOne(config, { artifactPath: artifact, contextWindow: 7 });
     expect((await readConfiguration(config)).model).toMatchObject({ contextWindow: 7 });

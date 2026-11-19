@@ -23,6 +23,7 @@ import type { WarpRuntimeHooks } from '../runtime/sipp-warp.js';
 const readGpu = async (configuration: WarpConfiguration) => gpuInfo(await loadSipp(configuration.backend), configuration.load?.gpu, configuration.load?.gpuReserveBytes);
 type AutocompleteProvider = ReturnType<Parameters<ExtensionContext['ui']['addAutocompleteProvider']>[0]>;
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
+const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
 const count = (value: number) => value.toLocaleString('en-US');
 const joined = (...parts: Array<string | false | undefined | 0>) => parts.filter(Boolean).join(' · ');
 
@@ -145,7 +146,9 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     catch (error) { notify(ctx, `Warp could not update Pi's compaction limits: ${error instanceof Error ? error.message : String(error)}`, 'warning'); return; }
     if (!updated.length) return;
     const names = updated.map(nameOf).join(', ');
-    if (download || !ctx.isIdle()) { notify(ctx, `Warp updated Pi's compaction limits for ${names}. Run /reload${download ? ' after the download finishes' : ''} to apply them.`); return; }
+    // Pi's /reload releases the loaded model, which then loads again on the next prompt; the user reloads when it suits.
+    const loaded = loadedModel();
+    if (download || loaded || !ctx.isIdle()) { notify(ctx, `Warp updated Pi's compaction limits for ${names}. Run /reload${download ? ' after the download finishes' : ''} to apply them${loaded ? ` (it unloads ${nameOf(loaded)}; the next prompt loads it again)` : ''}.`); return; }
     notify(ctx, `Warp updated Pi's compaction limits for ${names} to fit their context windows; reloading Pi to apply them.`);
     await ctx.reload();
   };
@@ -370,7 +373,7 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     if (config && readiness.ready) {
       // Where the GPU's memory goes; with a model loaded, its memory is part of what is in use.
       const gpu = await (options.gpu ?? readGpu)(config);
-      lines.push(`  GPU memory   ${memoryBreakdown(gpu, loaded ? undefined : config.metadata.weightBytes)}${loaded ? ` (${nameOf(loaded)} loaded)` : ''}`);
+      lines.push(`  GPU memory   ${loaded ? `${gpu.description} ${gib(gpu.totalBytes)}: ${gib(gpu.freeBytes)} free with ${nameOf(loaded)} loaded` : memoryBreakdown(gpu, config.metadata.weightBytes)}`);
     }
     const blocked = readiness.checks.filter(check => !check.ok && (config || check.name !== 'Model file'));
     const manifest = readiness.manifest;

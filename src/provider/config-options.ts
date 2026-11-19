@@ -3,7 +3,7 @@ import type { UmaMetadata } from '../runtime/uma.js';
 /**
  * A model setting as the settings page and `/warp config <setting>` explain it. `refits` says when saving it
  * drops a fitted window, so the next load fits a new one: `set` on any change, `fitted` only while the window
- * is fitted from vram, `reset` only when it is reset. Nothing loads when a setting is saved.
+ * is fitted to the GPU, `reset` only when it is reset. Nothing loads when a setting is saved.
  */
 export interface SettingGuide { summary: string; what: string; defaults: string; allowed: string; when: string; refits: 'set' | 'fitted' | 'reset' | 'never' }
 
@@ -11,18 +11,10 @@ export const modelSettings: Record<string, SettingGuide> = {
   context: {
     summary: 'conversation window; prompt and response must fit',
     what: 'Tokens Warp holds for one conversation: the system prompt, history and the response together. The whole window is reserved on the GPU when the model loads.',
-    defaults: 'fitted to the GPU from vram 0.75 when the model first loads',
+    defaults: 'the largest window that fits the GPU beside the weights, less the gpu-reserve, fitted when the model first loads',
     allowed: 'a token count up to the UMA maximum',
-    when: 'State a smaller window to leave GPU memory for other work; reset it to fit the largest window again at the next load.',
+    when: 'State a smaller window to leave GPU memory for other work, or for a faster load; reset it to fit the largest window again at the next load.',
     refits: 'reset',
-  },
-  vram: {
-    summary: 'share of GPU memory after the weights used for context',
-    what: 'When set, the context window is fitted at the next load: Warp takes the weights plus this fraction of the card they leave, capped by what is free less the gpu-reserve, and serves the largest window that fits.',
-    defaults: '0.75',
-    allowed: 'a fraction above 0 and at most 1',
-    when: 'Lower it to leave room for other GPU applications; raise it for a longer window.',
-    refits: 'set',
   },
   'prefix-pool': {
     summary: "GPU memory to keep other branches' prefixes; off is fastest",
@@ -31,14 +23,6 @@ export const modelSettings: Record<string, SettingGuide> = {
     allowed: 'auto, or a size such as 0, 512MiB or 2GiB',
     when: 'Leave it off for speed: at a large window the pool slowed decode from ~75 to 15-40 tok/s on a 24 GiB card. auto lets Sipp size it from what the window leaves.',
     refits: 'fitted',
-  },
-  'host-memory': {
-    summary: 'CPU memory Warp may use',
-    what: 'Host (CPU) memory Warp may use for this model.',
-    defaults: '1 GiB',
-    allowed: 'a size such as 2GiB',
-    when: 'Only if Warp reports that it needs more host memory.',
-    refits: 'never',
   },
   gpu: {
     summary: 'CUDA device that runs the model',

@@ -4,7 +4,7 @@ import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { readUmaMetadata, type UmaTuningDomain } from './uma.js';
 import { sippHome } from './paths.js';
 import { createClient, gpuInfo, loadSipp, warpRuntimeConfig, type WarpLoadSettings } from './sipp.js';
-import { assertWeightsFit, loadBudget } from './fitting.js';
+import { assertWeightsFit } from './fitting.js';
 
 /**
  * A prompt whose greedy answer is long and fixed, so every candidate decodes the same tokens and only the
@@ -50,7 +50,6 @@ export async function measureTuning(artifactPath: string, contextWindow: number,
   const { gpuReserveBytes, ...load } = settings;
   const gpu = gpuInfo(sipp, load.gpu, gpuReserveBytes);
   assertWeightsFit(gpu, weightBytes);
-  const deviceMemoryBytes = loadBudget(gpu, weightBytes);
   const rounds = options.rounds ?? 3, maxTokens = Math.min(options.maxTokens ?? 256, contextWindow - 64);
   const client = createClient(sipp);
   const model = await client.models.add([artifactPath]);
@@ -60,7 +59,7 @@ export async function measureTuning(artifactPath: string, contextWindow: number,
     const tuning = { ...load.tuning, ...candidate };
     options.onProgress?.({ index, total: candidates.length, tuning: candidate, phase: 'load' });
     const started = performance.now();
-    const endpoint = await client.add('pi-warp-tune', sipp.Endpoint.local(model, { runtime: warpRuntimeConfig({ ...load, tuning, contextWindow, ...(deviceMemoryBytes === undefined ? {} : { deviceMemoryBytes }) }) }));
+    const endpoint = await client.add('pi-warp-tune', sipp.Endpoint.local(model, { runtime: warpRuntimeConfig({ ...load, tuning, contextWindow, deviceMemoryBytes: gpu.budgetBytes }) }));
     try {
       const loadMs = performance.now() - started;
       options.onProgress?.({ index, total: candidates.length, tuning: candidate, phase: 'measure' });

@@ -3,19 +3,23 @@ import type { WarpConfiguration } from '../provider/models.js';
 import type { WarpCapabilities, WarpModel, WarpRuntime, WarpRequest, WarpResult, WarpUsage } from './types.js';
 import { inspectNativeReadiness } from './readiness.js';
 import { namedEffort } from './uma.js';
-import { createClient, gpuInfo, loadSipp, memoryBreakdown, memoryFixes, warpRuntimeConfig, type GpuInfo, type SippNative } from './sipp.js';
-import { assertWeightsFit, loadBudget } from './fitting.js';
+import { createClient, gpuInfo, loadSipp, memoryBreakdown, sessionFixes, warpRuntimeConfig, type GpuInfo, type SippNative } from './sipp.js';
+import { assertWeightsFit } from './fitting.js';
 import { diagnosticTrace } from '../telemetry/trace.js';
 export type SippModule = Pick<SippNative, 'SippClient' | 'Endpoint' | 'getActiveBackend' | 'backendObservabilityJson' | 'warpDeviceBudget'>;
 /** What a runtime reports to its owner: the window a load fitted, for a configuration whose window was pending. */
 export interface WarpRuntimeHooks { onFitted?(contextWindow: number): void }
 const loadNative: (backend: WarpConfiguration['backend']) => Promise<SippModule> = loadSipp;
-function explainLoadError(error: unknown, gpu: GpuInfo, weightBytes: number): unknown {
+function explainLoadError(error: unknown, gpu: GpuInfo, configuration: WarpConfiguration): unknown {
   if (!(error instanceof Error)) return error;
-  // Sipp states memory refusals in raw bytes; say where the GPU's memory goes and what frees it.
-  if (/device bytes|no context window fits|budget is \d/i.test(error.message)) {
-    return new Error(`The model does not fit the GPU memory Warp may use. ${memoryBreakdown(gpu, weightBytes)}.
-${memoryFixes(gpu)}
+  // Sipp refuses a session that does not fit beside the weights in raw bytes; say where the GPU's memory goes
+  // and what makes room. Weights that cannot fit were refused before the load.
+  if (/device bytes|no context window fits/i.test(error.message)) {
+    const kv = configuration.metadata.tuningDomains.kv_format;
+    const smallerKv = !!kv && kv.maximum >= 1 && (configuration.load?.tuning?.kv_format ?? kv.default) === 0;
+    const stated = !configuration.pendingFit;
+    return new Error(`The weights fit, but ${stated ? `a ${configuration.model.contextWindow.toLocaleString('en-US')}-token window does not fit beside them` : 'no context window fits beside them'}. ${memoryBreakdown(gpu, configuration.metadata.weightBytes)}.
+${sessionFixes(gpu, smallerKv, stated)}
 (${error.message})`, { cause: error });
   }
   if (!/artifact_build_id [a-f0-9]{64} does not match the sealed content identity [a-f0-9]{64}/i.test(error.message)) return error;
@@ -93,20 +97,18 @@ export class SippWarpRuntime implements WarpRuntime {
     this.guard(signal);
     const native = await this.load(configuration.backend); this.guard(signal);
     if (native.getActiveBackend() !== configuration.backend) throw new Error(`Sipp backend mismatch: ${configuration.backend} required`);
-    // The device budget: free memory less the reserve Warp keeps. A stated window spends what it leaves on
-    // longer prefill submissions; a window fitted at this load takes the weights plus the `vram` share of the rest.
+    // The device budget: free memory less the reserve Warp keeps. A window fitted at this load is the largest
+    // that fits beside the weights; a stated window spends what it leaves on longer prefill submissions.
     const { gpuReserveBytes, ...load } = configuration.load ?? {};
-    const weightBytes = configuration.metadata.weightBytes;
     const gpu = gpuInfo(native, load.gpu, gpuReserveBytes);
-    assertWeightsFit(gpu, weightBytes);
+    assertWeightsFit(gpu, configuration.metadata.weightBytes);
     const pending = configuration.pendingFit;
-    const deviceMemoryBytes = loadBudget(gpu, weightBytes, pending ? configuration.vramFraction : undefined);
     const client = createClient(native);
     this.client = client;
     try {
       const model = await client.models.add([configuration.artifactPath]); this.guard(signal);
       const endpoint = await client.add(this.endpointId, native.Endpoint.local(model, {
-        runtime: warpRuntimeConfig({ ...load, ...(pending ? {} : { contextWindow: configuration.model.contextWindow }), ...(deviceMemoryBytes === undefined ? {} : { deviceMemoryBytes }) }) }));
+        runtime: warpRuntimeConfig({ ...load, ...(pending ? {} : { contextWindow: configuration.model.contextWindow }), deviceMemoryBytes: gpu.budgetBytes }) }));
       this.guard(signal);
       if (pending) {
         // Sipp served the largest window the budget admits; this load measured it, and later loads state it.
@@ -119,7 +121,7 @@ export class SippWarpRuntime implements WarpRuntime {
     } catch (error) {
       await client.remove(this.endpointId).catch(() => {});
       this.client = undefined;
-      throw explainLoadError(error, gpu, weightBytes);
+      throw explainLoadError(error, gpu, configuration);
     }
   }
   generate(request: WarpRequest, options: Parameters<WarpRuntime['generate']>[1]): Promise<WarpResult> {

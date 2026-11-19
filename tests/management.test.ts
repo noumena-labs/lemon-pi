@@ -56,7 +56,7 @@ async function registered(dir: string, filename: string, options: { fittedWindow
     return runtime;
   };
   // A 16 GiB desktop card, so /warp info never loads the real runtime.
-  const gpu = async () => ({ ordinal: 0, description: 'Fixture GPU', totalBytes: 16 * 2 ** 30, freeBytes: 15 * 2 ** 30, budgetBytes: 14 * 2 ** 30, reserveBytes: 2 ** 30, explicit: true, evictable: true });
+  const gpu = async () => ({ ordinal: 0, description: 'Fixture GPU', totalBytes: 16 * 2 ** 30, freeBytes: 15 * 2 ** 30, budgetBytes: 14 * 2 ** 30, reserveBytes: 2 ** 30 });
   const integration = registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: factory, gpu });
   return { pi, setModel, reload, handler, completions, handlers, integration, script, ctx, shutdown: () => handlers.get('session_shutdown')!({ type: 'session_shutdown', reason: 'quit' }, ctx) };
 }
@@ -82,7 +82,7 @@ it('names the selected model everywhere and configures it without an ID', async 
     const { handler, script, ctx } = warp;
     expect(script.messages()).toContain('Warp set up tiny-model from the models folder; it is in /model.');
     const edited = JSON.parse(await readFile(filename, 'utf8'));
-    expect(edited.models[1]).toEqual({ id: 'tiny-model', artifactPath: downloaded, vramFraction: 0.75 });
+    expect(edited.models[1]).toEqual({ id: 'tiny-model', artifactPath: downloaded, fitted: true });
     const listed = JSON.stringify(edited);
     // No Warp model selected: the menu says so, and config offers model and global settings; model settings
     // asks for a model first, then opens its page.
@@ -149,8 +149,10 @@ it('names the selected model everywhere and configures it without an ID', async 
     await handler('config load', ctx);
     expect(script.messages()).toContain("Warp fitted tiny-model's context window to this GPU: 2,048 tokens.");
     expect(script.messages()).toContain('tiny-model is loaded (load 1.5 s); its context window was fitted to this GPU: 2,048 tokens.');
-    expect(script.last()).toBe("Warp updated Pi's compaction limits for tiny-model to fit their context windows; reloading Pi to apply them.");
-    expect((await readCatalog(filename)).document.models[1]).toMatchObject({ vramFraction: 0.75, contextWindow: 2048 });
+    // Pi's /reload would release the model just loaded, so the reload is left to the user.
+    expect(script.last()).toBe("Warp updated Pi's compaction limits for tiny-model. Run /reload to apply them (it unloads tiny-model; the next prompt loads it again).");
+    expect(warp.reload).not.toHaveBeenCalled();
+    expect((await readCatalog(filename)).document.models[1]).toMatchObject({ fitted: true, contextWindow: 2048 });
     expect(warp.setModel).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'tiny-model', contextWindow: 2048 }));
     expect(warp.integration.runtime.isResident('tiny-model')).toBe(true);
     expect(script.footer()).toBe('Warp · tiny-model · loaded');
@@ -163,7 +165,7 @@ it('names the selected model everywhere and configures it without an ID', async 
     await writeFile(filename, JSON.stringify(handEdited));
     await handler('config context', ctx);
     const [window, reloaded] = script.messages().slice(-2);
-    expect(window).toContain('Now: 1,024 tokens (fitted from vram 0.75).');
+    expect(window).toContain('Now: 1,024 tokens (fitted to the GPU).');
     expect(reloaded).toBe("Warp updated Pi's compaction limits for tiny-model to fit their context windows; reloading Pi to apply them.");
     // Removing asks which model and confirms; the file stays.
     script.picks.push('  Unlist a model', '  fixture-family');
@@ -349,16 +351,16 @@ it("keeps Pi's compaction limits in step with each model's window and reloads Pi
     expect(JSON.parse(await readFile(settingsPath, 'utf8')).theme).toBe('dark');
     expect(reload).toHaveBeenCalledTimes(1);
     expect(script.messages()).toContain("Warp updated Pi's compaction limits for fixture-family to fit their context windows; reloading Pi to apply them.");
-    // The first load fits the window, and the limits follow it.
+    // The first load fits the window, and the limits follow it; Pi is not reloaded while the model is loaded.
     await handler('config --model fixture-family load', ctx);
     expect((await overrides())['warp/fixture-family']).toEqual({ reserveTokens: 3456, keepRecentTokens: 1152 });
-    expect(reload).toHaveBeenCalledTimes(2);
-    // A stated window updates them too; a command that changes no window reloads nothing.
+    expect(reload).toHaveBeenCalledTimes(1);
+    // A stated window updates them too, and unloads the model, so Pi reloads; a command that changes no window reloads nothing.
     await handler('config --model fixture-family context 16384', ctx);
     expect((await overrides())['warp/fixture-family']).toEqual({ reserveTokens: 6144, keepRecentTokens: 2048 });
-    expect(reload).toHaveBeenCalledTimes(3);
+    expect(reload).toHaveBeenCalledTimes(2);
     await handler('info', ctx);
-    expect(reload).toHaveBeenCalledTimes(3);
+    expect(reload).toHaveBeenCalledTimes(2);
     // Mid-turn, the limits are saved and the reload is left for later.
     Object.assign(ctx, { isIdle: () => false });
     await handler('models unlist fixture-family', ctx);
@@ -367,6 +369,6 @@ it("keeps Pi's compaction limits in step with each model's window and reloads Pi
     expect((await overrides())['warp/fixture-family']).toBeDefined();
     await handler('models unlist fixture-family', ctx);
     expect(await overrides()).toEqual({ 'anthropic/claude': { keepRecentTokens: 1 } });
-    expect(reload).toHaveBeenCalledTimes(4);
+    expect(reload).toHaveBeenCalledTimes(3);
   } finally { await shutdown?.(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
 });

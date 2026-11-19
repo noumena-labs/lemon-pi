@@ -79,7 +79,7 @@ Esc backs out without changing anything. Arguments run the same actions directly
 
 ```text
 models [<model>]                           List local models, or select one
-models add <file.uma> [--context N | --vram F]   Set up a local file (nothing loads)
+models add <file.uma> [--context N]              Set up a local file (nothing loads)
 models unlist <model>                      Take a model off the list; its file is kept
 models delete <model>                      Delete a downloaded model from disk (and from Warp); hub downloads it again
 hub [<query>]                              Public .uma repositories on Hugging Face (noumenalabs)
@@ -150,7 +150,7 @@ the shell, the download becomes Pi's startup model. Only public repositories are
 
 ```json
 { "version": 2, "models": [
-  { "id": "qwen38-27b-gsq-rco-iq3s-mtp", "artifactPath": "D:/models/qwen.uma", "vramFraction": 0.75, "contextWindow": 124928 }
+  { "id": "qwen38-27b-gsq-rco-iq3s-mtp", "artifactPath": "D:/models/qwen.uma", "fitted": true, "contextWindow": 124928 }
 ] }
 ```
 
@@ -160,26 +160,25 @@ the shell, the download becomes Pi's startup model. Only public repositories are
   thinking level means model-default thinking; only `thinking.switchable` artifacts offer off, and
   `low`/`medium` are offered where the artifact's template declares levels of those names (Qwen3.8:
   `low`, `medium`, and `xhigh` as its default).
-- **`context` / `vram`.** Warp allocates a session in full for its window, so the window is fitted
-  to the GPU, at the model's first load rather than at setup: the device budget is the weights plus
-  `vramFraction` (default 0.75) of the memory they leave, capped at what is free less the GPU
-  reserve, and Warp serves the largest window that fits and saves it to `contextWindow`. Until then
-  Pi plans with a provisional window of 32,768 tokens (or the UMA maximum, if smaller). Changing
-  `vram`, the pool, the GPU or tuning drops a fitted window, and the next load fits it again.
-  Setting `context` (or `--context N` when adding) states a window instead; a stated window is
-  never refitted. At load Warp serves the saved window or refuses with where the GPU's memory goes;
-  it never shrinks it.
-- **`gpu-reserve`** (global; default `auto`) is the GPU memory Warp leaves free beside a session,
-  taken from what is free at load, so memory the desktop and other applications already use is not
-  counted twice. `auto` keeps 1 GiB on a Windows desktop (WDDM) GPU and leaves other GPUs to Sipp's
-  own reserve (a twentieth of the card). Sipp alone keeps a sixth of a WDDM card, 2.67 GiB on a
-  16 GiB card, which refused a 13 GiB model outright. Less reserve fits larger models and windows;
-  too little lets Windows page the model out when other applications grow, which Sipp measured
-  slowing decode 5-13x. The least is 512 MiB, Sipp's own margin.
+- **`context`.** Warp allocates a session in full for its window, so the window is fitted to the
+  GPU, at the model's first load rather than at setup: the device budget is what is free less the
+  GPU reserve, and Warp serves the largest window that fits beside the weights and saves it to
+  `contextWindow` (`fitted: true`). Until then Pi plans with a provisional window of 32,768 tokens
+  (or the UMA maximum, if smaller). Changing the pool, the GPU or tuning drops a fitted window, and
+  the next load fits it again. Setting `context` (or `--context N` when adding) states a smaller
+  window instead, to leave memory for other work or load faster; a stated window is never refitted,
+  and `context reset` fits one again. At load Warp serves the saved window or refuses with where the
+  GPU's memory goes; it never shrinks it.
+- **`gpu-reserve`** (global; default 512 MiB, the least) is the GPU memory Warp leaves free beside a
+  session, taken from what is free at load, so memory the desktop and other applications already
+  use is not counted twice. It is the one knob for how much of the GPU Warp takes. Sipp alone keeps
+  a sixth of a Windows desktop (WDDM) card, 2.67 GiB on a 16 GiB card, which refused a 13 GiB model
+  outright. More reserve leaves room for other applications to grow; under WDDM, too little lets
+  Windows page the model out when they do, which Sipp measured slowing decode 5-13x.
 - **`prefix-pool`** (default 0) sizes Warp's pool of settled prefix state. The live conversation
   always reuses its resident prefix; a pool also keeps other branches, but at a large window Sipp's
-  automatic pool (`auto`) cut decode from ~75 to 15-40 tok/s on a 24 GiB card. **`host-memory`**
-  (default 1 GiB) and **`gpu`** (CUDA ordinal) are the other load settings. Changing the pool or the
+  automatic pool (`auto`) cut decode from ~75 to 15-40 tok/s on a 24 GiB card. **`gpu`** (CUDA
+  ordinal) is the other load setting. Changing the pool or the
   GPU refits a fitted window; edits that do not change what is loaded (an ID, an unchanged reload)
   keep the resident model instead of reloading it.
 - **Responses** have no limit of their own: one may use whatever the window leaves, reasoning and
@@ -211,11 +210,12 @@ new project does not register and hash the artifact again.
 - **`artifact_build_id ... does not match the sealed content identity ...`**: the UMA itself is
   inconsistent. Rebake it with a Forge CLI built from the same Sipp source as the vendored runtime;
   editing `warp.json` or refitting cannot repair it.
-- **Model fails to load with "Not enough free GPU memory"** or "does not fit the GPU memory Warp may
-  use": the message shows what is in use, the reserve, the weights and what is left. Lower the
-  reserve (`/warp config gpu-reserve 512MiB`), free the GPU, or refit with `/warp config vram reset`
-  (`npm run setup -- --refit` refits every fitted model at its next load). `/warp info` shows the
-  same breakdown.
+- **Model fails to load with "Not enough free GPU memory"** or "no context window fits beside
+  them": the message shows what is in use, the reserve, the weights and what is left. Free the GPU,
+  lower a raised reserve (`/warp config gpu-reserve reset`), store the KV cache as q8_0
+  (`/warp config kv_format 1`, where the UMA offers it), or state a smaller window
+  (`/warp config context 8192`). `npm run setup -- --refit` refits every fitted model at its next
+  load. `/warp info` shows the same breakdown.
 - **Slow or stalling decode near full VRAM**: on Windows set NVIDIA Control Panel → *CUDA - Sysmem
   Fallback Policy* → *Prefer No Sysmem Fallback*, so running out of VRAM fails fast instead of
   paging GPU memory to system RAM.
