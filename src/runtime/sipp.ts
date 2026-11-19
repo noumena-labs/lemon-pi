@@ -59,69 +59,73 @@ export function createClient(native: Pick<SippNative, 'SippClient'>): InstanceTy
   return new native.SippClient({ storageRoot });
 }
 
-/** Device memory Sipp keeps free beside a load at least: its default residency safety margin. */
-export const deviceMarginBytes = 512 * 2 ** 20;
+/**
+ * The `gpu-reserve` default and least value: Sipp's own residency floor. Warp states every load's budget, which
+ * skips Sipp's share-of-the-card reserve: on a Windows desktop GPU that is a sixth of the card taken from memory
+ * already free, 2.67 GiB on a 16 GiB card, enough to refuse a 13 GiB model.
+ */
+export const minimumReserveBytes = 512 * 2 ** 20;
 
 export interface GpuInfo {
   ordinal: number; description: string; totalBytes: number; freeBytes: number;
-  /** Device bytes Sipp gives a Warp load now: free memory less the reserve Warp keeps beside a session. */
+  /** Device bytes a Warp load gets there now: free memory less the reserve Warp keeps beside a session. */
   budgetBytes: number;
-  /** The OS can evict this device's memory (Windows under WDDM), so Warp keeps a sixth of it free. */
-  evictable?: boolean;
+  /** The reserve that budget leaves free. */
+  reserveBytes: number;
 }
 
-/** What newer Sipp builds export for Warp; the calls are absent from builds that predate them. */
-interface WarpQueries {
-  warpFeatures?(): string[];
-  warpDeviceBudget?(runtime?: NativeRuntimeConfig | null): { freeBytes: number; totalBytes: number; evictable: boolean; budgetBytes: number };
-}
-
-/** The Warp features the loaded Sipp build reports, such as `deployment-tuning`. */
-export function warpFeatures(native: WarpQueries): string[] {
-  return native.warpFeatures?.() ?? [];
-}
-
-/** Refuses UMA tuning a Sipp build would not apply, rather than loading defaults while claiming overrides. */
-export function assertWarpSupports(native: WarpQueries, load: WarpLoadSettings | undefined): void {
-  if (load?.tuning && Object.keys(load.tuning).length && !warpFeatures(native).includes('deployment-tuning')) {
-    throw new Error('This Sipp build cannot apply UMA tuning. Update the vendored Sipp (npm run vendor:sipp), or reset the tuning with /warp config <setting> reset.');
-  }
-}
-
-/**
- * One CUDA device as Sipp reports it, with the device budget a Warp load gets there now. Builds without
- * `warpDeviceBudget` budget the free memory less Sipp's margin.
- */
-export function gpuInfo(native: Pick<SippNative, 'backendObservabilityJson'> & WarpQueries, ordinal = 0): GpuInfo {
-  const devices: { type: string; name?: string; description?: string; memoryTotalBytes: number; memoryFreeBytes: number }[] =
+/** One device with the budget a Warp load gets there now: free memory less `reserveBytes` (the `gpu-reserve`). */
+export function gpuInfo(native: Pick<SippNative, 'backendObservabilityJson' | 'warpDeviceBudget'>, ordinal = 0, reserveBytes?: number): GpuInfo {
+  const devices: { type: string; name?: string; description?: string }[] =
     JSON.parse(native.backendObservabilityJson(true)).devices.filter((device: { type: string }) => device.type === 'GPU');
   const gpu = devices.find(device => device.name === `CUDA${ordinal}`) ?? devices[ordinal];
   if (!gpu) throw new Error(ordinal ? `Sipp reports no GPU ${ordinal}` : 'Sipp reports no GPU');
-  const description = gpu.description ?? gpu.name ?? `GPU ${ordinal}`;
-  if (!native.warpDeviceBudget) return { ordinal, description, totalBytes: gpu.memoryTotalBytes, freeBytes: gpu.memoryFreeBytes, budgetBytes: Math.max(0, gpu.memoryFreeBytes - deviceMarginBytes) };
-  let budget;
-  // A device with no more free memory than Warp's reserve has no budget at all; Sipp says so by throwing.
-  try { budget = native.warpDeviceBudget({ placement: { main_gpu: ordinal } }); }
-  catch { return { ordinal, description, totalBytes: gpu.memoryTotalBytes, freeBytes: gpu.memoryFreeBytes, budgetBytes: 0 }; }
-  return { ordinal, description, totalBytes: budget.totalBytes, freeBytes: budget.freeBytes, budgetBytes: budget.budgetBytes, evictable: budget.evictable };
+  // A stated budget skips Sipp's own reserve, so this reports the device however little is free.
+  const device = native.warpDeviceBudget({ placement: { main_gpu: ordinal }, warp: { device_memory_bytes: 0 } });
+  const reserve = reserveBytes ?? minimumReserveBytes;
+  return { ordinal, description: gpu.description ?? gpu.name ?? `GPU ${ordinal}`, totalBytes: device.totalBytes, freeBytes: device.freeBytes,
+    budgetBytes: Math.max(0, device.freeBytes - reserve), reserveBytes: reserve };
+}
+
+const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
+/** Where a GPU's memory goes, for errors and `/warp info`: what others use, the reserve, the weights, and the rest. */
+export function memoryBreakdown(gpu: GpuInfo, weightBytes?: number): string {
+  const parts = [`in use ${gib(Math.max(0, gpu.totalBytes - gpu.freeBytes))}`, `reserve ${gib(gpu.reserveBytes)}`];
+  if (weightBytes === undefined) return `${gpu.description} ${gib(gpu.totalBytes)}: ${parts.join(' · ')} → ${gib(gpu.budgetBytes)} for Warp`;
+  const left = gpu.budgetBytes - weightBytes;
+  return `${gpu.description} ${gib(gpu.totalBytes)}: ${parts.join(' · ')} · weights ${gib(weightBytes)} → ${left >= 0 ? `${gib(left)} left for the session` : `${gib(-left)} short`}`;
+}
+/** What frees GPU memory for Warp, most effective first. */
+export function memoryFixes(gpu: GpuInfo): string {
+  return `To make room: ${lowerReserve(gpu)}close other GPU applications, or unload another model.`;
+}
+const lowerReserve = (gpu: GpuInfo) => gpu.reserveBytes > minimumReserveBytes ? `lower the reserve (/warp config gpu-reserve ${Math.max(512, Math.floor(gpu.reserveBytes / 2 ** 20 / 2))}MiB), ` : '';
+/**
+ * What makes room for the session once the weights fit: a session needs a fixed amount beside the weights
+ * plus some per position, and q8_0 KV roughly halves the per-position part.
+ */
+export function sessionFixes(gpu: GpuInfo, smallerKv: boolean, stated: boolean): string {
+  const kv = smallerKv ? 'store the KV cache as q8_0 (/warp config kv_format 1), ' : '';
+  const window = stated ? 'state a smaller window (/warp config context <tokens>), ' : '';
+  return `A session needs a fixed amount of GPU memory beside the weights, plus some for each position of its window. To make room: ${kv}${window}${lowerReserve(gpu)}or close other GPU applications.`;
 }
 
 /** Per-model load settings a catalog entry may state; they shape the session, so they are part of the load key. */
 export interface WarpLoadSettings {
   /** Prefix-state pool bytes; `auto` leaves it to Sipp, absent means 0. */
   kvCacheBytes?: number | 'auto';
-  /** Absent, Sipp budgets 1 GiB of host memory. */
-  hostMemoryBytes?: number;
   /** Device ordinal; absent means 0. */
   gpu?: number;
   /** Values for the UMA's declared tuning domains; a name left out takes the UMA default. */
   tuning?: Record<string, number>;
+  /** The global `gpu-reserve`: device bytes Warp leaves free beside a session. Absent, `minimumReserveBytes`. */
+  gpuReserveBytes?: number;
 }
 
 export interface WarpLoadOptions extends WarpLoadSettings {
   /** The served window; absent, Warp fits the largest one the device budget admits. */
   contextWindow?: number;
-  /** Absent, Sipp budgets the device's free memory less the reserve Warp keeps. */
+  /** The device budget: free memory less the reserve Warp keeps (`GpuInfo.budgetBytes`). */
   deviceMemoryBytes?: number;
 }
 
@@ -140,7 +144,6 @@ export function warpRuntimeConfig(options: WarpLoadOptions): NativeRuntimeConfig
     warp: {
       ...(kvCacheBytes === 'auto' ? {} : { kv_cache_bytes: kvCacheBytes }),
       ...(options.deviceMemoryBytes === undefined ? {} : { device_memory_bytes: options.deviceMemoryBytes }),
-      ...(options.hostMemoryBytes === undefined ? {} : { host_memory_bytes: options.hostMemoryBytes }),
       ...(options.tuning && Object.keys(options.tuning).length ? { tuning: options.tuning } : {}),
     },
   };

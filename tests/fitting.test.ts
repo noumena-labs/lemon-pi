@@ -1,52 +1,36 @@
 import { expect, it, vi } from 'vitest';
-import { deviceBudget, deviceMarginBytes } from '../src/runtime/fitting.js';
-import { assertWarpSupports, gpuInfo, warpRuntimeConfig } from '../src/runtime/sipp.js';
+import { assertWeightsFit } from '../src/runtime/fitting.js';
+import { gpuInfo, memoryBreakdown, minimumReserveBytes, warpRuntimeConfig } from '../src/runtime/sipp.js';
 import { chooseTrial, windowCandidates } from '../src/runtime/tune.js';
 
 const gib = 2 ** 30;
-
-it('fits the weights plus a share of the memory they leave', () => {
-  expect(deviceBudget(24 * gib, 12 * gib, 0.75)).toBe(21 * gib);
-  expect(deviceBudget(24 * gib, 4 * gib, 0.75)).toBe(19 * gib);
-  expect(() => deviceBudget(24 * gib, 24 * gib, 0.75)).toThrow('do not fit');
-  expect(() => deviceBudget(24 * gib, 12 * gib, 0)).toThrow('VRAM fraction');
-});
-
-it('caps the budget at what Sipp gives a load now', () => {
-  expect(deviceBudget(24 * gib, 12 * gib, 1)).toBe(24 * gib - deviceMarginBytes);
-  // A WDDM desktop card with 23 GiB free: Warp keeps a sixth of it, so a load gets 19 GiB.
-  expect(deviceBudget(24 * gib, 12 * gib, 0.75, 19 * gib)).toBe(19 * gib);
-  expect(deviceBudget(24 * gib, 12 * gib, 0.5, 19 * gib)).toBe(18 * gib);
-  expect(() => deviceBudget(24 * gib, 12 * gib, 0.75, 12 * gib)).toThrow('Warp can use only 12.00 GiB');
-});
 
 it('builds one Warp runtime shape for fitting and loading', () => {
   expect(warpRuntimeConfig({ deviceMemoryBytes: 1024 })).toEqual({ warp: { kv_cache_bytes: 0, device_memory_bytes: 1024 } });
   expect(warpRuntimeConfig({ contextWindow: 8192 })).toEqual({ context: { n_ctx: 8192 }, warp: { kv_cache_bytes: 0 } });
 });
 
-it('reads the selected CUDA device and the budget Sipp gives a Warp load there', () => {
+it('reads the selected CUDA device and the budget a Warp load gets there', () => {
   const observability = () => JSON.stringify({ devices: [
     { type: 'CPU', name: 'CPU', memoryTotalBytes: 1, memoryFreeBytes: 1 },
     { type: 'GPU', name: 'CUDA0', description: 'Test GPU', memoryTotalBytes: 24 * gib, memoryFreeBytes: 23 * gib },
   ] });
-  // An older build without warpDeviceBudget: the free memory less Sipp's margin.
-  expect(gpuInfo({ backendObservabilityJson: observability })).toEqual({ ordinal: 0, description: 'Test GPU', totalBytes: 24 * gib, freeBytes: 23 * gib, budgetBytes: 23 * gib - deviceMarginBytes });
-  expect(() => gpuInfo({ backendObservabilityJson: observability }, 1)).toThrow('no GPU 1');
-  const warpDeviceBudget = vi.fn(() => ({ freeBytes: 23 * gib, totalBytes: 24 * gib, evictable: true, budgetBytes: 19 * gib }));
-  expect(gpuInfo({ backendObservabilityJson: observability, warpDeviceBudget })).toEqual({ ordinal: 0, description: 'Test GPU', totalBytes: 24 * gib, freeBytes: 23 * gib, budgetBytes: 19 * gib, evictable: true });
-  expect(warpDeviceBudget).toHaveBeenCalledWith({ placement: { main_gpu: 0 } });
-  // No more free than the reserve: Sipp refuses, which is a budget of nothing.
-  const refusing = () => { throw new Error('no more than the reserve'); };
-  expect(gpuInfo({ backendObservabilityJson: observability, warpDeviceBudget: refusing }).budgetBytes).toBe(0);
+  // A stated budget skips Sipp's own reserve, so Sipp reports the device as it is.
+  const device = (freeBytes: number) => vi.fn(() => ({ ordinal: 0, freeBytes, totalBytes: 24 * gib, evictable: true, budgetBytes: 0 }));
+  // Warp leaves 512 MiB free by default, on every card, rather than Sipp's share of the card.
+  const free = device(23 * gib);
+  expect(gpuInfo({ backendObservabilityJson: observability, warpDeviceBudget: free })).toEqual({ ordinal: 0, description: 'Test GPU', totalBytes: 24 * gib, freeBytes: 23 * gib, budgetBytes: 22.5 * gib, reserveBytes: minimumReserveBytes });
+  expect(free).toHaveBeenCalledWith({ placement: { main_gpu: 0 }, warp: { device_memory_bytes: 0 } });
+  expect(() => gpuInfo({ backendObservabilityJson: observability, warpDeviceBudget: free }, 1)).toThrow('no GPU 1');
+  expect(gpuInfo({ backendObservabilityJson: observability, warpDeviceBudget: free }, 0, 2 * gib)).toMatchObject({ budgetBytes: 21 * gib, reserveBytes: 2 * gib });
+  // No more free than the reserve: a budget of nothing.
+  expect(gpuInfo({ backendObservabilityJson: observability, warpDeviceBudget: device(256 * 2 ** 20) }).budgetBytes).toBe(0);
+  expect(minimumReserveBytes).toBe(512 * 2 ** 20);
 });
 
-it('passes tuning to Sipp only when the build applies it', () => {
+it('passes tuning to Sipp', () => {
   expect(warpRuntimeConfig({ contextWindow: 4096, tuning: { window: 32 } })).toEqual({ context: { n_ctx: 4096 }, warp: { kv_cache_bytes: 0, tuning: { window: 32 } } });
   expect(warpRuntimeConfig({ contextWindow: 4096, tuning: {} })).toEqual({ context: { n_ctx: 4096 }, warp: { kv_cache_bytes: 0 } });
-  expect(() => assertWarpSupports({}, { tuning: { window: 32 } })).toThrow('This Sipp build cannot apply UMA tuning');
-  expect(() => assertWarpSupports({ warpFeatures: () => ['deployment-tuning'] }, { tuning: { window: 32 } })).not.toThrow();
-  expect(() => assertWarpSupports({}, {})).not.toThrow();
 });
 
 it('tries the UMA default and powers of two across a window domain, and keeps only a faster same-text window', () => {
@@ -59,7 +43,17 @@ it('tries the UMA default and powers of two across a window domain, and keeps on
 });
 
 it('passes per-model load settings to Sipp, leaving the pool to Sipp only when asked', () => {
-  expect(warpRuntimeConfig({ contextWindow: 4096, kvCacheBytes: 1024, hostMemoryBytes: 2048, gpu: 1 }))
-    .toEqual({ context: { n_ctx: 4096 }, placement: { main_gpu: 1 }, warp: { kv_cache_bytes: 1024, host_memory_bytes: 2048 } });
+  expect(warpRuntimeConfig({ contextWindow: 4096, kvCacheBytes: 1024, gpu: 1 }))
+    .toEqual({ context: { n_ctx: 4096 }, placement: { main_gpu: 1 }, warp: { kv_cache_bytes: 1024 } });
   expect(warpRuntimeConfig({ contextWindow: 4096, kvCacheBytes: 'auto' })).toEqual({ context: { n_ctx: 4096 }, warp: {} });
+});
+
+it('the 13 GiB model on a 16 GiB desktop card: refused by a sixth, loaded with a 1 GiB reserve', () => {
+  const card = { ordinal: 0, description: 'Desktop GPU', totalBytes: 16 * gib, freeBytes: 14.5 * gib };
+  const sixth = { ...card, budgetBytes: 14.5 * gib - 16 * gib / 6, reserveBytes: 16 * gib / 6 };
+  expect(() => assertWeightsFit(sixth, 12.5 * gib)).toThrow(/Not enough free GPU memory[\s\S]*in use 1\.50 GiB · reserve 2\.67 GiB · weights 12\.50 GiB → 0\.67 GiB short[\s\S]*gpu-reserve/);
+  const reserved = { ...card, budgetBytes: 13.5 * gib, reserveBytes: gib };
+  expect(() => assertWeightsFit(reserved, 12.5 * gib)).not.toThrow();
+  expect(memoryBreakdown(reserved, 12.5 * gib)).toBe('Desktop GPU 16.00 GiB: in use 1.50 GiB · reserve 1.00 GiB · weights 12.50 GiB → 1.00 GiB left for the session');
+  expect(() => assertWeightsFit(reserved, 17 * gib)).toThrow('cannot run on this GPU');
 });

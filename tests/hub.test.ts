@@ -20,7 +20,7 @@ let hub: HubFixture, dir: string;
 const small = umaFixture({ family: 'tiny-model', tools: true, weightBytes: 64 * 1024 });
 const large = umaFixture({ family: 'large-model', weightBytes: 8 * 2 ** 20 });
 const other = umaFixture({ family: 'tiny-model', build: 'q8-build', weightBytes: 32 * 1024 });
-const gpu = { ordinal: 0, description: 'Fixture GPU', totalBytes: 24 * 2 ** 30, freeBytes: 23 * 2 ** 30, budgetBytes: 19 * 2 ** 30 };
+const gpu = { ordinal: 0, description: 'Fixture GPU', totalBytes: 24 * 2 ** 30, freeBytes: 23 * 2 ** 30, budgetBytes: 19 * 2 ** 30, reserveBytes: 4 * 2 ** 30 };
 
 beforeEach(async () => {
   dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-hub-'));
@@ -38,9 +38,9 @@ beforeEach(async () => {
 });
 afterEach(async () => { vi.unstubAllEnvs(); await hub.close(); await rm(dir, { recursive: true, force: true }); });
 
-async function service(fit = vi.fn(async () => ({ gpu: 'Fixture GPU', totalBytes: 1, weightBytes: 1, deviceBytes: 1, contextWindow: 4096 }))) {
+async function service() {
   const filename = path.join(dir, 'agent/extensions/warp.json');
-  return { fit, filename, service: new WarpCatalogService(filename, await readCatalog(filename), { fit }) };
+  return { filename, service: new WarpCatalogService(filename, await readCatalog(filename)) };
 }
 
 it('parses repository specs and lists only repositories with .uma files', async () => {
@@ -127,23 +127,25 @@ it('keeps a cancelled partial and refuses a concurrent transfer of the same file
   expect(Buffer.compare(await readFile(target), large)).toBe(0);
 });
 
-it('downloads into the shared models folder without setting the model up, then offers it in /warp models', async () => {
-  const { service: catalog, fit } = await service();
+it('downloads into the shared models folder and sets it up without loading it, ready to use', async () => {
+  const { service: catalog } = await service();
   const confirm = vi.fn(async (_message: string) => true);
-  const result = await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir, hub: { confirm, gpu: async () => gpu } });
+  const useDownloaded = vi.fn(async (id: string) => `Now using ${id}.`);
+  const result = await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir, useDownloaded, hub: { confirm, gpu: async () => gpu } });
   const target = path.join(dir, 'models/noumenalabs/tiny-uma/tiny-cuda.uma');
-  expect(result).toBe(`Downloaded and verified tiny-cuda.uma (0.00 GiB) to ${path.dirname(target)}. Set it up and use it with /warp models.`);
+  expect(result).toBe(`Downloaded and verified tiny-cuda.uma (0.00 GiB) to ${path.dirname(target)}. Now using tiny-model.`);
   expect(confirm.mock.calls[0]![0]).toContain('Fits: Weights');
-  expect(fit).not.toHaveBeenCalled();
-  expect(catalog.catalog.document.models).toEqual([]);
-  expect(await executeWarpCommand(['models'], catalog, { cwd: dir })).toMatch(/1 {3}tiny-cuda\.uma\s+0\.00 GiB · from noumenalabs\/tiny-uma/);
-  const select = vi.fn(async () => {});
-  await executeWarpCommand(['models', 'tiny-cuda'], catalog, { cwd: dir, select });
-  expect(fit).toHaveBeenCalledWith(target, 0.75, {});
+  expect(useDownloaded).toHaveBeenCalledWith('tiny-model');
+  // Set up, not loaded: its window is fitted at its first load.
+  expect(catalog.catalog.document.models).toEqual([{ id: 'tiny-model', artifactPath: target, fitted: true }]);
+  expect(catalog.catalog.configurations[0]!.pendingFit).toBe(true);
+  expect(await executeWarpCommand(['models'], catalog, { cwd: dir })).toMatch(/1 {3}tiny-model\s+context fitted at first load · tiny-cuda\.uma/);
   expect(await catalog.details('tiny-model')).toContain(`From: noumenalabs/tiny-uma/tiny-cuda.uma @ ${fixtureRevision.slice(0, 12)} (sha256 verified)`);
   const served = hub.served();
-  expect(await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir })).toContain('Already downloaded tiny-cuda.uma');
+  expect(await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir, useDownloaded })).toContain('Already downloaded tiny-cuda.uma');
   expect(hub.served() - served).toBeLessThan(small.length);
+  expect(useDownloaded).toHaveBeenCalledTimes(2);
+  expect(catalog.catalog.document.models).toHaveLength(1);
 });
 
 it('asks for a variant, honors a declined confirmation, and refuses weights the GPU cannot hold', async () => {
@@ -171,14 +173,17 @@ it('downloads in the background inside Pi and cancels on request, keeping the pa
     registerCommand: (_name: string, command: { handler: typeof handler }) => { handler = command.handler; } } as unknown as ExtensionAPI;
   registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: () => new FakeRuntime() });
   const notify = vi.fn(), setStatus = vi.fn();
-  const ctx = { cwd: dir, hasUI: false, mode: 'rpc', isIdle: () => true, ui: { notify, setStatus } } as unknown as ExtensionCommandContext;
+  const ctx = { cwd: dir, hasUI: false, mode: 'rpc', isIdle: () => true, reload: vi.fn(async () => {}), ui: { notify, setStatus } } as unknown as ExtensionCommandContext;
   const settled = (text: string) => vi.waitFor(() => expect(notify.mock.calls.map(call => String(call[0])).some(message => message.includes(text))).toBe(true), { timeout: 10_000 });
   await handler('hub cancel', ctx);
   expect(notify).toHaveBeenLastCalledWith('No Warp download is running.', 'info');
   await handler('hub noumenalabs/tiny-uma', ctx);
   expect(notify.mock.calls[1]![0]).toContain('Downloading noumenalabs/tiny-uma.');
   await settled('Downloaded and verified tiny-cuda.uma');
-  expect((await readCatalog(filename)).document.models).toEqual([]);
+  // Set up and used at once; nothing loads in RPC mode until the first prompt.
+  await settled('Now using tiny-model; it loads on the first prompt');
+  expect((await readCatalog(filename)).document.models).toEqual([expect.objectContaining({ id: 'tiny-model', fitted: true })]);
+  expect(pi.setModel).toHaveBeenCalledWith(expect.objectContaining({ id: 'tiny-model', provider: 'warp' }));
   hub.faults.throttleMs = 20;
   await handler('hub noumenalabs/large-uma', ctx);
   await vi.waitFor(() => expect(setStatus.mock.calls.some(call => call[0] === 'warp-download' && String(call[1]).includes('downloading noumenalabs/large-uma'))).toBe(true), { timeout: 10_000 });
@@ -201,8 +206,8 @@ it('deletes a downloaded model, set up or not, with its provenance and partial, 
   for (const file of [target, `${target}.json`, partialPath(target)]) await expect(stat(file)).rejects.toThrow();
   expect((await readCatalog(catalog.filename)).document.models).toEqual([]);
   expect(await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir })).toContain('Downloaded and verified tiny-cuda.uma');
-  // A file that was never set up is deleted by its name; a cancelled download by its file name.
-  expect(await executeWarpCommand(['models', 'delete', 'tiny-cuda'], catalog, { cwd: dir })).toMatch(/^Deleted tiny-cuda\.uma; freed/);
+  // A download is set up as it finishes, so it is deleted as a model; a cancelled download by its file name.
+  expect(await executeWarpCommand(['models', 'delete', 'tiny-cuda'], catalog, { cwd: dir })).toMatch(/^Deleted tiny-model and removed it from Warp; freed/);
   const cancelled = path.join(dir, 'models/noumenalabs/large-uma/large-cuda.uma');
   await mkdir(path.dirname(cancelled), { recursive: true });
   await writeFile(partialPath(cancelled), 'partial'); await writeFile(`${partialPath(cancelled)}.json`, '{}');
@@ -213,13 +218,13 @@ it('deletes a downloaded model, set up or not, with its provenance and partial, 
 });
 
 it('says how to restore a missing model file, and deletes only unheld files inside the models folder', async () => {
-  const { service: catalog, filename, fit } = await service();
+  const { service: catalog, filename } = await service();
   const target = path.join(dir, 'models/noumenalabs/tiny-uma/tiny-cuda.uma');
   await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir });
   await executeWarpCommand(['models', 'tiny-cuda'], catalog, { cwd: dir, select: async () => {} });
   // Deleted by hand: the catalog names the command that downloads it again.
   await rm(target);
-  const reread = new WarpCatalogService(filename, await readCatalog(filename), { fit });
+  const reread = new WarpCatalogService(filename, await readCatalog(filename));
   expect(reread.catalog.errors[0]!.message).toBe(`Model file not found: ${target}. Download it again with /warp hub noumenalabs/tiny-uma/tiny-cuda.uma, point Warp at another copy with /warp config --model tiny-model path <file.uma>, or take it off the list with /warp models unlist tiny-model.`);
   await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], reread, { cwd: dir });
   expect((await readCatalog(filename)).errors).toEqual([]);
@@ -251,7 +256,7 @@ it('inside Pi, a model whose file was downloaded again is usable without a resta
     registerCommand: (_name: string, command: { handler: typeof handler }) => { handler = command.handler; } } as unknown as ExtensionAPI;
   const { runtime } = registerWarpCatalog(pi, filename, await readCatalog(filename), undefined, { runtimeFactory: () => new FakeRuntime() });
   const notify = vi.fn();
-  const ctx = { cwd: dir, hasUI: false, mode: 'rpc', isIdle: () => true, ui: { notify, setStatus: vi.fn() } } as unknown as ExtensionCommandContext;
+  const ctx = { cwd: dir, hasUI: false, mode: 'rpc', isIdle: () => true, reload: vi.fn(async () => {}), ui: { notify, setStatus: vi.fn() } } as unknown as ExtensionCommandContext;
   // Startup names the model and the problem in one line; /warp models gives the fix.
   await handlers.get('session_start')!({ type: 'session_start' }, ctx);
   expect(notify).toHaveBeenCalledWith('Warp: a model needs attention: tiny-model (file not found). See /warp models.', 'warning');
@@ -302,7 +307,7 @@ it("lists this host's builds by model name in Pi's hub menu and downloads the on
   const menus: Array<{ title: string; options: string[] }> = [];
   const select = vi.fn(async (title: string, options: string[]) => { menus.push({ title, options }); return options.find(option => option === 'large'); });
   const notify = vi.fn();
-  const ctx = { cwd: dir, hasUI: true, mode: 'tui', isIdle: () => true, ui: { select, confirm: async () => true, notify, setStatus: vi.fn() } } as unknown as ExtensionCommandContext;
+  const ctx = { cwd: dir, hasUI: true, mode: 'tui', isIdle: () => true, reload: vi.fn(async () => {}), ui: { select, confirm: async () => true, notify, setStatus: vi.fn() } } as unknown as ExtensionCommandContext;
   await handler('hub uma', ctx);
   expect(menus[0]!.title).toBe('Hugging Face · "uma" in noumenalabs');
   // `tiny` is a build in two repositories, so each is shown by its path.

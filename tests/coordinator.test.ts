@@ -147,3 +147,29 @@ it('serves entries that share a load key from one model, and retries a failed re
   expect(log.slice(2)).toEqual(['dispose one', 'load two']);
   await runtime.dispose();
 });
+it('keeps a model whose window its first load fitted resident when the fitted window is saved', async () => {
+  const pending: WarpConfiguration = { ...configuration('one'), pendingFit: true };
+  const loads: string[] = [], fitted: Array<[string, number]> = [];
+  const runtime = new WarpRuntimeCoordinator([pending], (config, hooks) => {
+    loads.push(`${config.model.id} ${config.pendingFit ? 'fit' : config.model.contextWindow}`);
+    const fake = new FakeRuntime([{ type: 'text', delta: 'hi' }]);
+    fake.warm = async () => { if (config.pendingFit) hooks?.onFitted?.(4096); };
+    return fake;
+  });
+  runtime.onFitted = (id, window) => { fitted.push([id, window]); };
+  expect(await runtime.preload('one')).toBe(true);
+  expect(fitted).toEqual([['one', 4096]]);
+  // Until the catalog is saved, the coordinator already serves the fitted window.
+  expect(runtime.modelFor('one')!.contextWindow).toBe(4096);
+  expect(runtime.configurationFor('one')!.pendingFit).toBe(false);
+  // The saved entry has the same load key, so adopting it keeps the loaded model.
+  const saved: WarpConfiguration = { ...configuration('one'), model: { ...configuration('one').model, contextWindow: 4096 } };
+  await runtime.update([saved]);
+  expect(runtime.isResident('one')).toBe(true);
+  expect(await runtime.preload('one')).toBe(true);
+  expect(loads).toEqual(['one fit']);
+  // A dropped window is a different load: the next load fits again.
+  await runtime.update([{ ...saved, model: { ...saved.model, contextWindow: 32768 }, pendingFit: true }]);
+  expect(runtime.isResident('one')).toBe(false);
+  await runtime.dispose();
+});

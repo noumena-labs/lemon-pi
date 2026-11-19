@@ -2,8 +2,8 @@ import type { UmaMetadata } from '../runtime/uma.js';
 
 /**
  * A model setting as the settings page and `/warp config <setting>` explain it. `refits` says when saving it
- * loads the model once to measure a new context window: `set` on any change, `fitted` only while the window
- * is fitted from vram, `reset` only when it is reset.
+ * drops a fitted window, so the next load fits a new one: `set` on any change, `fitted` only while the window
+ * is fitted to the GPU, `reset` only when it is reset. Nothing loads when a setting is saved.
  */
 export interface SettingGuide { summary: string; what: string; defaults: string; allowed: string; when: string; refits: 'set' | 'fitted' | 'reset' | 'never' }
 
@@ -11,34 +11,18 @@ export const modelSettings: Record<string, SettingGuide> = {
   context: {
     summary: 'conversation window; prompt and response must fit',
     what: 'Tokens Warp holds for one conversation: the system prompt, history and the response together. The whole window is reserved on the GPU when the model loads.',
-    defaults: 'fitted to the GPU from vram 0.75 when the model is set up',
+    defaults: 'the largest window that fits the GPU beside the weights, less the gpu-reserve, fitted when the model first loads',
     allowed: 'a token count up to the UMA maximum',
-    when: 'State a smaller window to leave GPU memory for other work; reset it to fit the largest window again.',
+    when: 'State a smaller window to leave GPU memory for other work, or for a faster load; reset it to fit the largest window again at the next load.',
     refits: 'reset',
   },
-  vram: {
-    summary: 'share of free GPU memory after the weights, used to fit context',
-    what: 'When set, the context window is fitted: Warp takes this fraction of the GPU memory the weights leave and serves the largest window that fits.',
-    defaults: '0.75',
-    allowed: 'a fraction above 0 and at most 1',
-    when: 'Lower it to leave room for other GPU applications; raise it for a longer window.',
-    refits: 'set',
-  },
-  'kv-cache-bytes': {
-    summary: "extra GPU memory to keep other branches' prefixes; off is fastest",
+  'prefix-pool': {
+    summary: "GPU memory to keep other branches' prefixes; off is fastest",
     what: 'GPU memory for settled prefix state that later requests on other branches can reuse. The live conversation always reuses its own prefix without it.',
     defaults: '0 (off)',
     allowed: 'auto, or a size such as 0, 512MiB or 2GiB',
     when: 'Leave it off for speed: at a large window the pool slowed decode from ~75 to 15-40 tok/s on a 24 GiB card. auto lets Sipp size it from what the window leaves.',
     refits: 'fitted',
-  },
-  'host-memory': {
-    summary: 'CPU memory Warp may use',
-    what: 'Host (CPU) memory Warp may use for this model.',
-    defaults: '1 GiB',
-    allowed: 'a size such as 2GiB',
-    when: 'Only if Warp reports that it needs more host memory.',
-    refits: 'never',
   },
   gpu: {
     summary: 'CUDA device that runs the model',

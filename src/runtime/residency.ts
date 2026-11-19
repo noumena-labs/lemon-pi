@@ -7,7 +7,7 @@ import type { WarpRuntimeCoordinator } from './coordinator.js';
  * instead; reloading a 12.6 GB artifact and its session takes minutes. Bump `protocol` when the
  * coordinator's shape changes, so a newer module never drives an older instance.
  */
-const protocol = 1;
+const protocol = 2;
 interface Entry { protocol: number; coordinator: WarpRuntimeCoordinator }
 const registry: Map<string, Entry> = ((globalThis as Record<symbol, unknown>)[Symbol.for('@sipphq/pi-warp/residency')] ??= new Map()) as Map<string, Entry>;
 const keyOf = (filename: string) => path.resolve(filename).toLowerCase();

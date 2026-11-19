@@ -24,7 +24,7 @@ export function parseCli(argv, defaultAgent = getAgentDir()) {
 }
 
 /** Terminal prompts, progress on stderr, and Ctrl+C to stop a download while keeping its partial file. */
-function shellHub(interactive = process.stdin.isTTY && process.stderr.isTTY) {
+function shellHub(reserveBytes, interactive = process.stdin.isTTY && process.stderr.isTTY) {
   const controller = new AbortController();
   const stop = () => controller.abort();
   process.once('SIGINT', stop);
@@ -37,7 +37,7 @@ function shellHub(interactive = process.stdin.isTTY && process.stderr.isTTY) {
   return {
     signal: controller.signal,
     dispose: () => process.off('SIGINT', stop),
-    gpu: async () => gpuInfo(await loadSipp()),
+    gpu: async () => gpuInfo(await loadSipp(), 0, reserveBytes),
     // A terminal redraws one line; a log or pipe gets a line every ten seconds.
     progress: progress => {
       const done = progress.received === progress.total;
@@ -66,7 +66,7 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
     });
     const settings = SettingsManager.create(cwd, agentDir);
     const selected = settings.getDefaultProvider() === 'warp' ? settings.getDefaultModel() : undefined;
-    const hub = words[0] === 'hub' ? shellHub() : undefined;
+    const hub = words[0] === 'hub' ? shellHub(service.settings().gpuReserveBytes) : undefined;
     // `config tune` loads the model once per candidate; Ctrl+C stops it without saving anything.
     const tuning = new AbortController(), stopTuning = () => tuning.abort();
     process.once('SIGINT', stopTuning);
@@ -76,7 +76,9 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
     try {
       result = await executeWarpCommand(words, service, {
         cwd, ...(selected ? { selected } : {}), selectedLabel: "Pi's startup model",
-        select: id => saveStartupDefault(cwd, agentDir, id), setDefault: id => saveStartupDefault(cwd, agentDir, id), tune, ...(hub ? { hub } : {}) });
+        select: id => saveStartupDefault(cwd, agentDir, id), setDefault: id => saveStartupDefault(cwd, agentDir, id), tune, ...(hub ? { hub } : {}),
+        // A finished download becomes Pi's startup model; its window is fitted when Pi first loads it.
+        useDownloaded: async id => { await saveStartupDefault(cwd, agentDir, id); return `Pi now starts with ${service.nameOf(id)}; its context window is fitted to the GPU when Pi first loads it.`; } });
     } catch (error) {
       if (hub?.signal.aborted) throw new Error('Download cancelled; the partial download is kept. Run the same command to resume it.');
       if (tuning.signal.aborted) throw new Error('Tuning cancelled; nothing was saved.');
@@ -84,11 +86,13 @@ export async function main(argv = process.argv.slice(2), cwd = process.cwd()) {
     } finally { hub?.dispose(); process.off('SIGINT', stopTuning); }
     process.stdout.write(`${result}\n`);
     // `config <setting> <value>` saves; `config --model <model> <setting>` only explains.
-    const named = words.indexOf('--model'), setting = words.filter((_word, index) => index !== named && index !== named + 1);
-    const changed = (words[0] === 'models' && words[1]) || (words[0] === 'prefs' && words[2]) || (words[0] === 'config' && (setting.length >= 3 || setting[1] === 'tune'));
+    const named = words.indexOf('--model');
+    const setting = words.filter((_word, index) => index !== named && index !== named + 1).filter((word, index) => !(index === 1 && (word === 'global' || word === 'model')));
+    const changed = (words[0] === 'models' && words[1]) || (words[0] === 'config' && (setting.length >= 3 || setting[1] === 'tune'))
+      || (words[0] === 'hub' && words[1]?.includes('/'));
     if (changed) process.stdout.write(`Saved to ${words[0] === 'models' && !['add', 'unlist', 'remove', 'delete'].includes(words[1]) ? path.join(agentDir, 'settings.json') : filename}. A running Pi picks it up on its next /warp command.\n`);
     // Pi's compaction limits follow each model's context window; Pi reads them at startup and on /reload.
-    const updated = await syncCompactionSettings(agentDir, service.catalog.document.models);
+    const updated = await syncCompactionSettings(agentDir, service.catalog.configurations.map(config => config.model));
     if (updated.length) process.stdout.write(`Updated Pi's compaction limits for ${updated.join(', ')} to fit their context windows. A running Pi applies them after /reload.\n`);
     return 0;
   } catch (error) {

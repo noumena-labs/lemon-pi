@@ -19,8 +19,8 @@ npm run dev
 ```
 
 Setup installs locked dependencies and verified copies of the vendored Sipp build, builds, registers
-this checkout as a Pi Package, and runs static checks. It loads a model only to fit the context window
-of one you add, or when asked with `--vram` or `--refit`; `npm run doctor` checks that stock Pi loads
+this checkout as a Pi Package, and runs static checks. It never loads a model: a model's context
+window is fitted to the GPU the first time Pi loads it. `npm run doctor` checks that stock Pi loads
 the package. State, configuration and sessions live under the ignored `.pi-warp/`; your normal
 Pi configuration is untouched. Interactive setup also offers to import the latest staged Sipp build
 from `../Sipp-Internal/.build/artifacts/npm/` (default No; `--update-sipp` for automation).
@@ -47,52 +47,57 @@ you switch to a non-Warp model.
 
 Development observability (`pi-token-speed` for tok/s and a context inspector, pinned in
 `scripts/dev-observability.json`) is synchronized into `.pi-warp/agent/settings.json` by setup and
-`dev`, which also drops the packages it lists as retired. Pi downloads them on first launch. They are
+`dev`. Pi downloads them on first launch. They are
 development tools, not provider dependencies; `/tps` configures the speed display.
 
 ## `/warp`: select, download, configure
 
 `/warp` does three things. Every menu title, the footer (`Warp · lfm2.5-230m · loaded`) and every
-typed reply name the Warp model it acts on.
+typed reply name the Warp model it acts on. Nothing in `/warp` loads a model unless you ask it to
+(`config load`, `config tune`): setting a model up, and changing its settings, only saves them.
 
-1. **Select a local model.** `/warp models` lists the models Warp has set up, then the `.uma` files in
-   the models folder that are not set up yet. Pick one to use it. A downloaded file is set up first:
-   Warp fits its context window to the GPU (loading it once to measure), or takes a window you
-   enter. `Add a file…` sets up a `.uma` from anywhere; `Unlist a model…` takes one off the list and keeps its
-   file; `Delete a downloaded model…` deletes a downloaded one from disk.
+1. **Manage local models.** Every complete `.uma` in the models folder is set up as a Warp model at
+   startup, so Pi's own `/model` lists it next to every other model; switch with `/model` or
+   `/warp models`. A model set up this way has no context window yet: the first load fits one to the
+   GPU and saves it. `/warp models` also shows each model's state, `Add a file…` sets up a `.uma`
+   from anywhere, `Unlist a model…` takes one off the list and keeps its file (a download stays off
+   the list until it is added again), and `Delete a downloaded model…` deletes one from disk.
 2. **Find and download models from Hugging Face.** `/warp hub` lists the public `noumenalabs` `.uma`
-   repositories, with a search row. Picking one downloads it into the models folder. It does not set
-   it up or load it; select it with `/warp models` when you want it.
-3. **Adjust the selected model's settings.** `/warp config` opens the settings of the model Pi is
-   using: Warp's load settings, then the tuning the UMA itself declares (every UMA has a decode
-   `window`; Qwen3.8 adds `kv_format` and dispatch caps). Choosing a setting explains what it does,
-   its default and allowed values, when to change it, and whether saving refits the window; then it
-   offers values. The same page applies a preset, tunes the model for this GPU, loads or unloads it,
-   makes it Pi's startup model, and shows its details. With a non-Warp model in use, `/warp config`
-   asks which Warp model to configure first.
+   repositories, with a search row. Picking one downloads it into the models folder; when it
+   finishes, Warp sets it up and switches Pi to it (unless a turn is running), and the preload fits
+   and loads it.
+3. **Settings.** `/warp config` offers two pages. **Model settings** are the selected model's: Warp's
+   load settings, then the tuning the UMA itself declares (every UMA has a decode `window`; Qwen3.8
+   adds `kv_format` and dispatch caps). Choosing a setting offers its values, with "What does it do?"
+   explaining its default, allowed values and when to change it. The same page applies a preset,
+   tunes the model for this GPU, loads or unloads it, makes it Pi's startup model, and shows its
+   details. **Global settings** apply to every model: `preload`, `models-dir` and `gpu-reserve`.
+   With no Warp model selected, `/warp config` still opens; model settings ask which model first.
 
 Type `/warp` and press Enter for the menu. A subcommand without arguments opens its own menu, and
 Esc backs out without changing anything. Arguments run the same actions directly:
 
 ```text
 models [<model>]                           List local models, or select one
-models add <file.uma> [--context N | --vram F]   Set up a local file
+models add <file.uma> [--context N]              Set up a local file (nothing loads)
 models unlist <model>                      Take a model off the list; its file is kept
 models delete <model>                      Delete a downloaded model from disk (and from Warp); hub downloads it again
 hub [<query>]                              Public .uma repositories on Hugging Face (noumenalabs)
-hub <org/repo>[/<file.uma>] [--revision R] Download into the models folder
+hub <org/repo>[/<file.uma>] [--revision R] Download into the models folder, set it up and use it
 hub cancel                                 Stop the running download; its partial file is kept for resuming
-config [<setting>]                         The selected model's settings, or one setting explained
-config <setting> <value> | reset           Change a setting of the selected model
-config load | unload                       Load the selected model now, or free its GPU memory
+config                                     The selected model's settings, then the global ones
+config [model] <setting> [<value> | reset] Explain or change a setting of the selected model
+config global [<setting> [<value> | reset]] Global settings: preload, models-dir, gpu-reserve
+config load | unload                       Load the selected model now (fitting its window), or free its GPU memory
 config default                             Make it Pi's startup model
 config details                             Sealed metadata, file provenance, Pi model ID
 config tune                                Measure each decode window on this GPU; keep the fastest
-config preset speed | context | default    Apply a set of settings (each refits the window)
-info                                       Status of the selected model, context use, last-request speed
-prefs [<name> [<value> | reset]]           Preload (tui | always | off) and models-dir, for all models
+config preset speed | context | default    Apply a set of settings
+info                                       Status of the selected model, GPU memory, context use, last-request speed
 help                                       This reference
 ```
+
+A global setting can also be named without `global` (`config preload off`).
 
 `<model>` is a list number, a name, a file name, or a unique part of one. `config --model <model> …`
 addresses a model other than the selected one. Pi's own model ID (`warp/<id>`, used by `/model`,
@@ -130,12 +135,13 @@ Noumena publishes `.uma` builds as one Hugging Face repository per model, with a
    model family, tools and thinking support, maximum context, tunables, and whether its weights fit
    this GPU. Weights that cannot fit are refused before anything is downloaded.
 3. Downloads into the shared models folder, `~/.sipp/models/<org>/<repo>/<file>` by default
-   (`SIPP_MODELS_DIR` or `/warp prefs models-dir <path>` changes it), resuming an interrupted
+   (`SIPP_MODELS_DIR` or `/warp config models-dir <path>` changes it), resuming an interrupted
    transfer, verifying size and the published sha256, and recording provenance beside the file.
 
-In Pi the download runs in the background with progress in the footer. The file then appears under
-"Downloaded, not set up yet" in `/warp models`. Only public repositories are supported; `HF_ENDPOINT`
-selects a mirror. A file already present with the same hash is reused.
+In Pi the download runs in the background with progress in the footer. When it finishes, Warp sets
+the model up and, if Pi is idle, switches to it; the preload then fits its window and loads it. From
+the shell, the download becomes Pi's startup model. Only public repositories are supported;
+`HF_ENDPOINT` selects a mirror. A file already present with the same hash is reused.
 
 ## Models and configuration
 
@@ -144,7 +150,7 @@ selects a mirror. A file already present with the same hash is reused.
 
 ```json
 { "version": 2, "models": [
-  { "id": "qwen38-27b-gsq-rco-iq3s-mtp", "artifactPath": "D:/models/qwen.uma", "vramFraction": 0.75, "contextWindow": 124928 }
+  { "id": "qwen38-27b-gsq-rco-iq3s-mtp", "artifactPath": "D:/models/qwen.uma", "fitted": true, "contextWindow": 124928 }
 ] }
 ```
 
@@ -154,19 +160,25 @@ selects a mirror. A file already present with the same hash is reused.
   thinking level means model-default thinking; only `thinking.switchable` artifacts offer off, and
   `low`/`medium` are offered where the artifact's template declares levels of those names (Qwen3.8:
   `low`, `medium`, and `xhigh` as its default).
-- **`context` / `vram`.** Warp allocates a session in full for its window, so the window is fitted:
-  the device budget is the weights plus `vramFraction` (default 0.75) of the memory they leave,
-  capped at what Sipp gives a load now, and Warp reports the largest window that fits. Sipp keeps
-  a reserve free beside every session, a sixth of the card on a Windows desktop GPU (a twentieth
-  otherwise), so other applications can grow without evicting the model; on a 24 GiB card that
-  budget is about 18.8 GiB, whatever `vram` says.
-  Setting `context` (or `--context N` when adding) states a window instead; a stated window is
-  never refitted. At load Warp serves the saved window or refuses with the bytes it needs; it never
-  shrinks it.
-- **`kv-cache-bytes`** (default 0) sizes Warp's pool of settled prefix state. The live conversation
+- **`context`.** Warp allocates a session in full for its window, so the window is fitted to the
+  GPU, at the model's first load rather than at setup: the device budget is what is free less the
+  GPU reserve, and Warp serves the largest window that fits beside the weights and saves it to
+  `contextWindow` (`fitted: true`). Until then Pi plans with a provisional window of 32,768 tokens
+  (or the UMA maximum, if smaller). Changing the pool, the GPU or tuning drops a fitted window, and
+  the next load fits it again. Setting `context` (or `--context N` when adding) states a smaller
+  window instead, to leave memory for other work or load faster; a stated window is never refitted,
+  and `context reset` fits one again. At load Warp serves the saved window or refuses with where the
+  GPU's memory goes; it never shrinks it.
+- **`gpu-reserve`** (global; default 512 MiB, the least) is the GPU memory Warp leaves free beside a
+  session, taken from what is free at load, so memory the desktop and other applications already
+  use is not counted twice. It is the one knob for how much of the GPU Warp takes. Sipp alone keeps
+  a sixth of a Windows desktop (WDDM) card, 2.67 GiB on a 16 GiB card, which refused a 13 GiB model
+  outright. More reserve leaves room for other applications to grow; under WDDM, too little lets
+  Windows page the model out when they do, which Sipp measured slowing decode 5-13x.
+- **`prefix-pool`** (default 0) sizes Warp's pool of settled prefix state. The live conversation
   always reuses its resident prefix; a pool also keeps other branches, but at a large window Sipp's
-  automatic pool (`auto`) cut decode from ~75 to 15-40 tok/s on a 24 GiB card. **`host-memory`**
-  (default 1 GiB) and **`gpu`** (CUDA ordinal) are the other load settings. Changing the pool or the
+  automatic pool (`auto`) cut decode from ~75 to 15-40 tok/s on a 24 GiB card. **`gpu`** (CUDA
+  ordinal) is the other load setting. Changing the pool or the
   GPU refits a fitted window; edits that do not change what is loaded (an ID, an unchanged reload)
   keep the resident model instead of reloading it.
 - **Responses** have no limit of their own: one may use whatever the window leaves, reasoning and
@@ -184,8 +196,8 @@ selects a mirror. A file already present with the same hash is reused.
   least 3% faster than the default and writes the same text. Results are kept per UMA build and GPU
   under `~/.sipp/tuning`. The first run on a large model takes several minutes per load.
 - **Presets** are ordinary edits: `speed` (pool off, f16 KV, and the window `config tune` measured on
-  this GPU), `context` (all the memory Sipp allows plus q8_0 KV where the UMA offers it) and
-  `default`. Each refits the window.
+  this GPU), `context` (all the memory Warp may use plus q8_0 KV where the UMA offers it) and
+  `default`. Each refits the window at the next load.
 - **Compaction.** Pi's defaults assume a huge window; setup writes initial `compaction` settings sized
   for the smallest model, and later runs preserve your edits. See [context management](docs/CONTEXT_RECOVERY.md).
 
@@ -198,9 +210,12 @@ new project does not register and hash the artifact again.
 - **`artifact_build_id ... does not match the sealed content identity ...`**: the UMA itself is
   inconsistent. Rebake it with a Forge CLI built from the same Sipp source as the vendored runtime;
   editing `warp.json` or refitting cannot repair it.
-- **Model fails to load with "needs N device bytes"**: other processes hold GPU memory the fit
-  assumed free, or the window was fitted by an older Sipp with a smaller reserve. Free the GPU, or
-  refit with `/warp config vram reset` (`npm run setup -- --refit` refits every fitted model).
+- **Model fails to load with "Not enough free GPU memory"** or "no context window fits beside
+  them": the message shows what is in use, the reserve, the weights and what is left. Free the GPU,
+  lower a raised reserve (`/warp config gpu-reserve reset`), store the KV cache as q8_0
+  (`/warp config kv_format 1`, where the UMA offers it), or state a smaller window
+  (`/warp config context 8192`). `npm run setup -- --refit` refits every fitted model at its next
+  load. `/warp info` shows the same breakdown.
 - **Slow or stalling decode near full VRAM**: on Windows set NVIDIA Control Panel → *CUDA - Sysmem
   Fallback Policy* → *Prefer No Sysmem Fallback*, so running out of VRAM fails fast instead of
   paging GPU memory to system RAM.
@@ -213,8 +228,8 @@ npm run vendor:sipp   # from an already-built ../Sipp-Internal
 npm run setup -- --refit
 ```
 
-`--refit` refits every fitted window, because a new Sipp may budget GPU memory differently; it loads
-each fitted model once. Plain `npm run setup` loads nothing.
+`--refit` drops every fitted window, because a new Sipp may budget GPU memory differently; each model
+fits its window again at its next load. Setup itself loads nothing.
 `vendor:sipp` runs Sipp's Node packaging script (never a compiler), merges the staged wrapper and
 native packages with existing vendored targets, rewrites their platform dependencies to relative paths, validates, and swaps in
 the replacement with rollback. `--staged --in-place` copies already staged packages when Windows
