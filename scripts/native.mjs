@@ -140,7 +140,8 @@ async function toolsSuite({ descriptor, configuration, manifest }) {
       await rpc.waitFor(event => event.type === 'message_update' && ['text_delta', 'thinking_delta'].includes(event.assistantMessageEvent?.type), after);
       await rpc.command('abort'); await rpc.waitFor(event => event.type === 'agent_end', after);
       assert(rpc.events.slice(after).some(event => event.type === 'message_end' && event.message?.stopReason === 'aborted'), 'Generation finished before interruption');
-      await prompt('Say hello briefly.');
+      // The aborted request stays in the history; a model that answers it again can fill a small window.
+      await prompt('Never mind the list. Just say hello in one short sentence.');
     });
     const state = await rpc.command('get_state');
     await rpc.close(); report.cleanExit = !rpc.forced;
@@ -165,8 +166,10 @@ export function assessRepositoryAnswer(events, traces, fact, commands) {
   const final = events.filter(event => event.type === 'message_end' && event.message?.role === 'assistant').at(-1)?.message;
   const text = final?.content.filter(block => block.type === 'text').map(block => block.text).join('') ?? '';
   const executions = events.filter(event => event.type === 'tool_execution_end' && !event.isError && ['read', 'bash', 'powershell', 'grep', 'find', 'ls'].includes(event.toolName));
-  const replayed = traces.some(trace => trace.kind === 'sipp-request' && trace.data.request.messages.some(message => message.role === 'tool' && executions.some(execution => execution.toolCallId === message.toolCallId && execution.toolName === message.toolName)));
-  const checks = { stopped: final?.stopReason === 'stop', inspected: executions.length > 0, replayed, fact: text.includes(fact), commands: commands.every(command => text.includes(command)) };
+  const replayed = traces.some(trace => trace.kind === 'sipp-request' && trace.data.request?.input?.messages?.some(message => message.role === 'tool' && executions.some(execution => execution.toolCallId === message.toolCallId && execution.toolName === message.toolName)));
+  // An answer may name an npm script as code (`verify-relay`) rather than spell out `npm run verify-relay`.
+  const named = command => text.includes(command) || (command.startsWith('npm run ') && text.includes(`\`${command.slice('npm run '.length)}\``));
+  const checks = { stopped: final?.stopReason === 'stop', inspected: executions.length > 0, replayed, fact: text.includes(fact), commands: commands.every(named) };
   return { passed: Object.values(checks).every(Boolean), checks, text };
 }
 
@@ -174,7 +177,8 @@ async function repositorySuite({ descriptor, configuration, manifest }) {
   const output = path.join(root, '.pi-warp/repository-acceptance'); await mkdir(output, { recursive: true });
   const workspace = await mkdtemp(path.join(output, 'run-'));
   const project = path.join(workspace, 'project'); await mkdir(project);
-  const fact = `relay-${randomUUID()}`;
+  // Short enough that a summary quotes it whole rather than abbreviating it; still random per run.
+  const fact = `relay-${randomUUID().slice(0, 8)}`;
   await writeFile(path.join(project, 'README.md'), `# Parcel relay\n\nThis library attaches the routing code ${fact} to each parcel.\nThe implementation is in relay.js.\n\nChecks: npm run verify-relay and npm run audit-relay.\n`);
   await writeFile(path.join(project, 'relay.js'), `export const routingCode = '${fact}';\nexport const route = parcel => ({ ...parcel, routingCode });\n`);
   await writeJson(path.join(project, 'package.json'), { name: 'parcel-relay', private: true, type: 'module', scripts: { 'verify-relay': 'node --check relay.js', 'audit-relay': 'node --check relay.js' } });
