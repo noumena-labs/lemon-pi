@@ -7,6 +7,10 @@ export interface HubFixture {
   url: string;
   /** Body bytes the CDN has sent. */
   served(): number;
+  /** The CDN requests' Range headers, in arrival order; `-` for a request without one. */
+  ranges: string[];
+  /** The most CDN responses that were in flight at once. */
+  peakConnections(): number;
   faults: { dropAfter?: number; ignoreRange?: boolean; corrupt?: boolean; rateLimit?: boolean; throttleMs?: number };
   close(): Promise<void>;
 }
@@ -14,7 +18,8 @@ export interface HubFixture {
 export const fixtureRevision = 'c0ffee'.padEnd(40, '0');
 
 export async function startHubFixture(repos: Record<string, Record<string, Buffer>>): Promise<HubFixture> {
-  let served = 0;
+  let served = 0, open = 0, peak = 0;
+  const ranges: string[] = [];
   const faults: HubFixture['faults'] = {};
   const sha256 = (buffer: Buffer) => createHash('sha256').update(buffer).digest('hex');
   const json = (response: import('node:http').ServerResponse, value: unknown, status = 200) => { response.writeHead(status, { 'content-type': 'application/json' }); response.end(JSON.stringify(value)); };
@@ -39,6 +44,9 @@ export async function startHubFixture(repos: Record<string, Record<string, Buffe
     match = /^\/cdn\/([^/]+\/[^/]+)\/(.+)$/.exec(url.pathname);
     const file = match && repos[match[1]!]?.[decodeURIComponent(match[2]!)];
     if (!file) return json(response, { error: 'not found' }, 404);
+    ranges.push(request.headers.range ?? '-');
+    peak = Math.max(peak, ++open);
+    response.once('close', () => { open--; });
     let body = file, status = 200;
     const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range ?? '');
     if (range && !faults.ignoreRange) {
@@ -71,6 +79,6 @@ export async function startHubFixture(repos: Record<string, Record<string, Buffe
     response.end(body);
   });
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, served: () => served, faults,
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, served: () => served, ranges, peakConnections: () => peak, faults,
     close: () => new Promise(resolve => { server.closeAllConnections(); server.close(() => resolve()); }) };
 }

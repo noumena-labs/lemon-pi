@@ -67,45 +67,86 @@ it('previews sealed metadata with range requests, reading a small fraction of th
   await expect(readRemoteUmaMetadata(url, large.length)).rejects.toThrow('must support byte ranges');
 });
 
-it('downloads, resumes a dropped transfer, restarts when ranges are ignored, and rejects corrupt bytes', async () => {
-  const url = `${hub.url}/noumenalabs/large-uma/resolve/${fixtureRevision}/large-cuda.uma`;
-  const target = path.join(dir, 'models/large.uma');
+const chunk = 2 ** 20;
+/** Bytes the listed chunks of `size` hold. */
+const chunkBytes = (done: number[], size: number) => done.reduce((total, index) => total + Math.min(size, (index + 1) * chunk) - index * chunk, 0);
+async function largeOptions(target: string) {
   const { createHash } = await import('node:crypto');
   const sha256 = createHash('sha256').update(large).digest('hex');
-  const options = { url, target, size: large.length, sha256, source: { repo: 'noumenalabs/large-uma', revision: fixtureRevision, file: 'large-cuda.uma' } };
-  hub.faults.dropAfter = 2 ** 20;
-  await expect(downloadFile(options)).rejects.toThrow();
-  const kept = (await stat(partialPath(target))).size;
-  expect(kept).toBeGreaterThan(0); expect(kept).toBeLessThanOrEqual(2 ** 20);
-  delete hub.faults.dropAfter;
+  return { url: `${hub.url}/noumenalabs/large-uma/resolve/${fixtureRevision}/large-cuda.uma`, target, size: large.length, sha256,
+    source: { repo: 'noumenalabs/large-uma', revision: fixtureRevision, file: 'large-cuda.uma' }, chunkBytes: chunk, connections: 4, retryDelayMs: 1 };
+}
+
+it('downloads byte ranges over parallel connections and resumes only the chunks still missing', async () => {
+  const target = path.join(dir, 'models/large.uma');
+  const options = await largeOptions(target);
+  hub.faults.throttleMs = 5;
+  const controller = new AbortController();
+  await expect(downloadFile({ ...options, signal: controller.signal, onProgress: progress => { if (progress.received > 4 * chunk) controller.abort(); } })).rejects.toThrow();
+  expect(hub.peakConnections()).toBe(4);
+  const record = JSON.parse(await readFile(`${partialPath(target)}.json`, 'utf8'));
+  expect(record).toMatchObject({ identity: JSON.stringify({ size: large.length, sha256: options.sha256 }), chunkBytes: chunk });
+  expect(record.done.length).toBeGreaterThan(0);
+  expect(record.done.length).toBeLessThan(Math.ceil(large.length / chunk));
+  delete hub.faults.throttleMs;
+  const before = hub.served(), asked = hub.ranges.length;
   const phases = new Set<string>();
   await downloadFile({ ...options, onProgress: progress => { phases.add(progress.phase); } });
-  expect(phases).toEqual(new Set(['verifying', 'downloading']));
+  // A finished chunk is never fetched again; every request names one chunk's range.
+  expect(hub.served() - before).toBe(large.length - chunkBytes(record.done, large.length));
+  expect(hub.ranges.slice(asked).every(range => /^bytes=\d+-\d+$/.test(range))).toBe(true);
+  expect(phases.has('downloading')).toBe(true);
   expect(Buffer.compare(await readFile(target), large)).toBe(0);
-  expect(JSON.parse(await readFile(`${target}.json`, 'utf8'))).toMatchObject({ repo: 'noumenalabs/large-uma', sha256, size: large.length });
-  // A server that ignores Range on resume sends everything again; the partial is replaced, not appended.
-  const second = path.join(dir, 'models/second.uma');
-  hub.faults.dropAfter = 2 ** 20;
-  await expect(downloadFile({ ...options, target: second })).rejects.toThrow();
+  expect(JSON.parse(await readFile(`${target}.json`, 'utf8'))).toMatchObject({ repo: 'noumenalabs/large-uma', sha256: options.sha256, size: large.length });
+  await expect(stat(`${partialPath(target)}.json`)).rejects.toThrow();
+
+  // A partial from before downloads ran in parallel holds a prefix and records the identity alone; its whole chunks are kept.
+  const legacy = path.join(dir, 'models/legacy.uma');
+  await writeFile(partialPath(legacy), large.subarray(0, 3 * chunk + 100));
+  await writeFile(`${partialPath(legacy)}.json`, JSON.stringify({ size: large.length, sha256: options.sha256 }));
+  const legacyBefore = hub.served();
+  await downloadFile({ ...options, target: legacy });
+  expect(hub.served() - legacyBefore).toBe(large.length - 3 * chunk);
+  expect(Buffer.compare(await readFile(legacy), large)).toBe(0);
+});
+
+it('retries a dropped range before giving up, and reads a server without ranges in one stream', async () => {
+  const target = path.join(dir, 'models/dropped.uma');
+  const options = await largeOptions(target);
+  hub.faults.dropAfter = chunk / 2;
+  await expect(downloadFile(options)).rejects.toThrow();
+  // The first range was tried four times before the download gave up, keeping its partial for the next attempt.
+  expect(hub.ranges.filter(range => range === `bytes=0-${chunk - 1}`)).toHaveLength(4);
+  expect(JSON.parse(await readFile(`${partialPath(target)}.json`, 'utf8')).done).not.toContain(0);
   delete hub.faults.dropAfter;
+  // A server that ignores Range answers with the whole file: the partial is rewritten from the start, not spliced.
   hub.faults.ignoreRange = true;
-  await downloadFile({ ...options, target: second });
-  expect(Buffer.compare(await readFile(second), large)).toBe(0);
+  await downloadFile(options);
+  expect(Buffer.compare(await readFile(target), large)).toBe(0);
   delete hub.faults.ignoreRange;
+  const fresh = path.join(dir, 'models/no-ranges.uma');
+  hub.faults.ignoreRange = true;
+  await downloadFile({ ...options, target: fresh });
+  expect(Buffer.compare(await readFile(fresh), large)).toBe(0);
+});
+
+it('starts over a partial of other bytes, and deletes a download that fails its sha256', async () => {
   // A partial of other bytes (another revision, or a file updated since) is started over, never spliced.
-  const fourth = path.join(dir, 'models/fourth.uma');
-  hub.faults.dropAfter = 2 ** 20;
-  await expect(downloadFile({ ...options, target: fourth, sha256: 'f'.repeat(64) })).rejects.toThrow();
+  const target = path.join(dir, 'models/other.uma');
+  const options = await largeOptions(target);
+  hub.faults.dropAfter = chunk / 2;
+  await expect(downloadFile({ ...options, sha256: 'f'.repeat(64) })).rejects.toThrow();
   delete hub.faults.dropAfter;
-  const resumed = new Set<string>();
-  await downloadFile({ ...options, target: fourth, onProgress: progress => { resumed.add(progress.phase); } });
-  expect(resumed).toEqual(new Set(['downloading']));
-  expect(Buffer.compare(await readFile(fourth), large)).toBe(0);
-  await expect(stat(`${partialPath(fourth)}.json`)).rejects.toThrow();
+  const before = hub.served();
+  await downloadFile(options);
+  expect(hub.served() - before).toBe(large.length);
+  expect(Buffer.compare(await readFile(target), large)).toBe(0);
+  await expect(stat(`${partialPath(target)}.json`)).rejects.toThrow();
   hub.faults.corrupt = true;
-  const third = path.join(dir, 'models/third.uma');
-  await expect(downloadFile({ ...options, target: third })).rejects.toThrow('does not match its published sha256');
-  await expect(stat(partialPath(third))).rejects.toThrow();
+  const corrupt = path.join(dir, 'models/corrupt.uma');
+  await expect(downloadFile({ ...options, target: corrupt })).rejects.toThrow('does not match its published sha256');
+  await expect(stat(partialPath(corrupt))).rejects.toThrow();
+  await expect(stat(`${partialPath(corrupt)}.json`)).rejects.toThrow();
 });
 
 it('keeps a cancelled partial and refuses a concurrent transfer of the same file', async () => {
