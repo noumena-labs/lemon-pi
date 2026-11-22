@@ -182,13 +182,13 @@ it('names the selected model everywhere and configures it without an ID', async 
   } finally { await shutdown?.(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
 });
 
-it('explains Qwen KV formats on the settings page, and completes /warp after Tab', async () => {
+it('explains a tunable by the description its UMA declares, and completes /warp after Tab', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-option-help-'));
   const filename = path.join(dir, 'warp.json');
   let shutdown: (() => Promise<void>) | undefined;
   try {
     await writeUmaFixture(path.join(dir, 'qwen.uma'), { family: 'qwen38-27b-gsq-rco-iq3s-mtp',
-      tuning: { kv_format: { minimum: 0, maximum: 1, default: 0 } } });
+      servingTuning: [{ name: 'kv_format', minimum: 0, maximum: 1, default: 0, description: 'KV cache format: 0 = f16, 1 = q8_0 (about half the bytes per position). A value other than the default misses the baked prompt.' }] });
     await writeFile(filename, JSON.stringify({ version: 2, models: [{ artifactPath: 'qwen.uma', contextWindow: 8192 }] }));
     const warp = await registered(dir, filename);
     shutdown = warp.shutdown;
@@ -196,8 +196,10 @@ it('explains Qwen KV formats on the settings page, and completes /warp after Tab
     warp.script.picks.push('Model settings', 'kv_format', 'What does it do?');
     await warp.handler('config', warp.ctx);
     const help = warp.script.messages().find(text => text.startsWith('kv_format'))!;
-    expect(help).toContain('1 — ggml q8_0');
-    expect(help).toContain('0 — f16');
+    expect(help.split('\n')[0]).toBe('kv_format — KV cache format: 0 = f16, 1 = q8_0 (about half the bytes per position) (UMA tuning)');
+    expect(help.split('\n')[1]).toBe('KV cache format: 0 = f16, 1 = q8_0 (about half the bytes per position). A value other than the default misses the baked prompt.');
+    expect(help).toContain('When to change it: Use 1 (q8_0)');
+    expect(help).not.toContain('Explanation source');
     expect(warp.script.ui.input).not.toHaveBeenCalled();
     // Tab after `/warp ` asks Pi's provider for files; the Warp wrapper answers with subcommands instead.
     let wrap!: (current: unknown) => { getSuggestions: (...args: unknown[]) => Promise<{ items: { value: string }[]; prefix: string } | null>; shouldTriggerFileCompletion(...args: unknown[]): boolean };

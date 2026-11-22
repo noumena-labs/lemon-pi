@@ -48,38 +48,33 @@ export interface TuningGuidance {
   description: string;
   values?: Record<number, string>;
   when?: string;
-  /** Where the explanation comes from, when it is not the engine itself. */
-  source?: string;
 }
 
 // The engine reads `window` itself, as the number of decode positions one GPU submission covers,
-// so its meaning is the same in every UMA that declares it.
+// so its meaning is the same in every UMA that declares it. A UMA that describes it is still preferred.
 const windowGuidance: TuningGuidance = {
   summary: 'decode positions per GPU submission',
   description: 'How many decode positions Warp computes in one GPU submission. A wider window spends less time launching work per token; text streams in bursts of one window, and a reply that stops partway through a window still computes the rest of it. The generated text does not change.',
   when: 'Widen it for faster decode on long replies; /warp config tune measures each window on this GPU and keeps the fastest.',
 };
 
-const qwen38Source = 'Explanation source: known Qwen3.8 CUDA package source; not embedded in the UMA.';
-// These explanations are verified against the Qwen3.8 CUDA package source. Current UMA
-// execution_space records carry only integer domains, not these comments or value labels.
-const qwen38Guidance: Record<string, TuningGuidance> = {
-  ffn_dispatch_cap: { description: 'CUDA workgroup count for feed-forward launches.' },
-  down_dispatch_cap: { description: 'CUDA workgroup count for down-projection launches.' },
-  gdn_dispatch_cap: { description: 'CUDA workgroup count for gated-delta-network launches.' },
-  qkv_dispatch_cap: { description: 'CUDA workgroup count for query/key/value projection launches.' },
-  projection_dispatch_cap: { description: 'CUDA workgroup count for attention output-projection launches.' },
-  vocab_dispatch_cap: { description: 'CUDA workgroup count for vocabulary/logit launches.' },
-  mtp_rows: { description: 'Rows verified in one MTP speculative-decode step: one committed token and the remaining draft tokens.' },
-  kv_format: { summary: 'KV cache format: f16, or q8_0 for about twice the context', description: 'Key/value cache storage format. q8_0 uses roughly half the cache bytes per position; quantization can change model output.', values: {
-    0: 'f16: 16-bit floating-point K and V (artifact default).',
-    1: 'ggml q8_0: blocks of 32 signed 8-bit values with one f16 scale per block.',
-  }, when: 'Use q8_0 (1) when you need a longer context window than f16 fits; a fitted window roughly doubles.' },
+// What Pi itself does with a tunable, beside what the UMA says it is.
+const piAdvice: Record<string, string> = {
+  window: windowGuidance.when!,
+  kv_format: 'Use 1 (q8_0) when you need a longer context window than f16 fits: /warp config preset context sets it, and a fitted window roughly doubles.',
 };
 
+/** The description's first sentence, for list rows; the full description is one `/warp config <tunable>` away. */
+export function firstSentence(text: string): string {
+  const match = /^(.+?[.!?])(?:\s+(?=[A-Z0-9(<])|$)/s.exec(text.trim());
+  return (match ? match[1]! : text.trim()).replace(/\.$/, '');
+}
+
+/** How a tunable is explained: by the UMA's own description when its package declared one, else by what Pi knows. */
 export function tuningGuidance(metadata: UmaMetadata, name: string): TuningGuidance | undefined {
-  const known = metadata.family === 'qwen38-27b-gsq-rco-iq3s-mtp' ? qwen38Guidance[name] : undefined;
-  if (known) return { ...known, source: qwen38Source };
+  const domain = Object.hasOwn(metadata.tuningDomains, name) ? metadata.tuningDomains[name] : undefined;
+  const when = Object.hasOwn(piAdvice, name) ? piAdvice[name] : undefined;
+  if (domain?.description) return { summary: firstSentence(domain.description), description: domain.description, ...(when ? { when } : {}) };
   return name === 'window' ? windowGuidance : undefined;
 }
 

@@ -193,12 +193,13 @@ export function createWarpMenus(host: WarpMenuHost) {
       const config = service.catalog.configurations.find(value => value.model.id === id);
       const domains = config?.metadata.tuningDomains ?? {};
       const tuning = Object.keys(domains).sort();
+      const width = Math.max(16, ...tuning.map(name => name.length + 2));
       const tunable = !!domains.window && domains.window.minimum < domains.window.maximum;
       type Action = { kind: 'setting' | 'tuning'; name: string } | { kind: 'load' | 'unload' | 'default' | 'details' | 'switch' | 'preset' | 'tune' };
       const rows: Array<[string, Action]> = [
-        ...settingNames.map((name): [string, Action] => [row(name, `${service.settingValue(id, name)}${name === 'path' ? '' : ` — ${modelSettings[name]!.summary}`}`), { kind: 'setting', name }]),
+        ...settingNames.map((name): [string, Action] => [row(name, `${service.settingValue(id, name)}${name === 'path' ? '' : ` — ${modelSettings[name]!.summary}`}`, width), { kind: 'setting', name }]),
         // Tunables the UMA fixes can only be explained; the rest are edited like any setting.
-        ...tuning.map((name): [string, Action] => [row(name, `${service.settingValue(id, name)} — ${tuningSummary(config!.metadata, name)}`),
+        ...tuning.map((name): [string, Action] => [row(name, `${service.settingValue(id, name)} — ${tuningSummary(config!.metadata, name)}`, width),
           { kind: domains[name]!.minimum === domains[name]!.maximum ? 'tuning' : 'setting', name }]),
         ...(config ? [['Apply a preset (speed, context, default)…', { kind: 'preset' }] as [string, Action]] : []),
         ...(config && tunable ? [['Tune for this GPU (measures each decode window)…', { kind: 'tune' }] as [string, Action]] : []),
