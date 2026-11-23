@@ -256,11 +256,14 @@ it('explicit artifact skips replacement questions, and failed import stops setup
 it('repository acceptance requires inspection, replay and grounded answers together', () => {
   const final = { type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'fact-123 npm run checks' }] } };
   const executed = { type: 'tool_execution_end', toolName: 'read', toolCallId: 'read-1', isError: false };
-  const traces = [{ kind: 'sipp-request', data: { request: { messages: [{ role: 'tool', toolName: 'read', toolCallId: 'read-1', content: 'fact-123' }] } } }];
+  const traces = [{ kind: 'sipp-request', data: { request: { input: { messages: [{ role: 'tool', toolName: 'read', toolCallId: 'read-1', content: 'fact-123' }] } } } }];
   expect(assessRepositoryAnswer([executed, final], traces, 'fact-123', ['npm run checks']).passed).toBe(true);
   expect(assessRepositoryAnswer([final], traces, 'fact-123', ['npm run checks']).passed).toBe(false);
   expect(assessRepositoryAnswer([executed, final], [], 'fact-123', ['npm run checks']).passed).toBe(false);
   expect(assessRepositoryAnswer([executed, final], traces, 'other', ['npm run checks']).passed).toBe(false);
+  const named = text => ({ ...final, message: { ...final.message, content: [{ type: 'text', text }] } });
+  expect(assessRepositoryAnswer([executed, named('fact-123: the `checks` script')], traces, 'fact-123', ['npm run checks']).passed).toBe(true);
+  expect(assessRepositoryAnswer([executed, named('fact-123: run the checks')], traces, 'fact-123', ['npm run checks']).passed).toBe(false);
 });
 
 it('runs the /warp grammar from the shell, treating Pi\'s startup model as the selected one', async () => temporary(async location => {

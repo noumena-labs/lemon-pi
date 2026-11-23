@@ -3,8 +3,9 @@ import path from 'node:path';
 import { blake3 } from '@noble/hashes/blake3.js';
 import type { WarpCapabilities } from './types.js';
 
+/** `description` is the artifact's own explanation of the tunable, when its package declared one. */
+export interface UmaTuningDomain { minimum: number; maximum: number; default: number; description?: string }
 /** `weightBytes` is the length of the weight arena, which Warp keeps resident on the device. */
-export interface UmaTuningDomain { minimum: number; maximum: number; default: number }
 export interface UmaMetadata { modelRevision: string; family: string; sourceCheckpoint?: string; artifactIdentity: string; backend: string; maximumContext: number; weightBytes: number; tools: boolean; thinking: boolean; thinkingSwitchable?: boolean; reasoningEfforts?: string[]; defaultReasoningEffort?: string; continues: boolean; bakedPrompts?: number[]; samplingDefaults?: Record<string, unknown>; tuningDomains: Record<string, UmaTuningDomain> }
 const limit = 32 * 1024 * 1024;
 
@@ -83,7 +84,20 @@ export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
   // baked; Warp reads its output by the same record, so what Pi is told here is what it serves.
   const serving = model?.serving;
   const tuningDomains: Record<string, UmaTuningDomain> = {};
-  if (sections.has('execution_space')) {
+  // A package that declares its deployment tuning lists every tunable once, with its domain and what it does; that list is
+  // the artifact's tuning. Older artifacts declare domains only on the implementations that read them.
+  if (serving?.tuning !== undefined && serving?.tuning !== null) {
+    if (!Array.isArray(serving.tuning)) throw new Error('Invalid UMA serving tuning declaration');
+    for (const raw of serving.tuning as unknown[]) {
+      const name = (raw as { name?: unknown } | null)?.name;
+      if (typeof name !== 'string') throw new Error('Invalid UMA tuning name or domain');
+      const parsed = tuningDomain(name, raw);
+      const description = (raw as { description?: unknown }).description;
+      if (description !== undefined && typeof description !== 'string') throw new Error(`Invalid UMA tuning description: ${name}`);
+      if (Object.hasOwn(tuningDomains, name)) throw new Error(`Duplicate UMA tuning domain: ${name}`);
+      tuningDomains[name] = typeof description === 'string' && description.trim() ? { ...parsed, description: description.trim() } : parsed;
+    }
+  } else if (sections.has('execution_space')) {
     const execution = await section('execution_space');
     const implementations: unknown = execution?.sections?.interfaces?.implementations;
     if (!Array.isArray(implementations)) throw new Error('UMA execution_space has no implementation inventory');
@@ -92,13 +106,7 @@ export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
       if (tuning === undefined || tuning === null) continue;
       if (typeof tuning !== 'object' || Array.isArray(tuning)) throw new Error('Invalid UMA tuning declaration');
       for (const [name, raw] of Object.entries(tuning)) {
-        if (!/^[a-z][a-z0-9_]*$/.test(name) || !raw || typeof raw !== 'object') throw new Error('Invalid UMA tuning name or domain');
-        const domain = raw as Record<string, unknown>;
-        const { minimum, maximum } = domain;
-        const defaultValue = domain.default;
-        if (![minimum, maximum, defaultValue].every(value => Number.isSafeInteger(value) && (value as number) >= 0)
-          || (minimum as number) > (defaultValue as number) || (defaultValue as number) > (maximum as number)) throw new Error(`Invalid UMA tuning domain: ${name}`);
-        const parsed = { minimum: minimum as number, maximum: maximum as number, default: defaultValue as number };
+        const parsed = tuningDomain(name, raw);
         if (Object.hasOwn(tuningDomains, name) && JSON.stringify(tuningDomains[name]) !== JSON.stringify(parsed)) throw new Error(`Conflicting UMA tuning domain: ${name}`);
         tuningDomains[name] = parsed;
       }
@@ -123,6 +131,17 @@ export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
     ...(efforts?.length ? { reasoningEfforts: efforts as string[] } : {}), ...(defaultEffort ? { defaultReasoningEffort: defaultEffort as string } : {}),
     continues: serving?.continues === true, ...(bakedPrompts.length ? { bakedPrompts } : {}),
     ...(samplingDefaults ? { samplingDefaults } : {}), tuningDomains };
+}
+
+/** One declared integer domain: a lowercase name and non-negative whole numbers with the default inside the range. */
+function tuningDomain(name: string, raw: unknown): UmaTuningDomain {
+  if (!/^[a-z][a-z0-9_]*$/.test(name) || !raw || typeof raw !== 'object') throw new Error('Invalid UMA tuning name or domain');
+  const domain = raw as Record<string, unknown>;
+  const { minimum, maximum } = domain;
+  const defaultValue = domain.default;
+  if (![minimum, maximum, defaultValue].every(value => Number.isSafeInteger(value) && (value as number) >= 0)
+    || (minimum as number) > (defaultValue as number) || (defaultValue as number) > (maximum as number)) throw new Error(`Invalid UMA tuning domain: ${name}`);
+  return { minimum: minimum as number, maximum: maximum as number, default: defaultValue as number };
 }
 
 /**

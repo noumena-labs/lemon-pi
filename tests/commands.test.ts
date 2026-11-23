@@ -254,7 +254,8 @@ it('tunes the decode window by measurement, keeping the fastest that writes the 
   expect((await savedModel(filename)).tuning).toBeUndefined();
   expect(await executeWarpCommand(['config', 'preset', 'speed'], service, env)).toContain('Applied the speed preset to qwen38-fixture: prefix-pool 0 (off), window 32;');
   expect(await savedModel(filename)).toMatchObject({ tuning: { window: 32 }, tunedOn: 'Fixture GPU · 24 GiB' });
-  expect(await executeWarpCommand(['config', 'preset', 'context'], service, env)).toBe('Applied the context preset to qwen38-fixture: prefix-pool 0 (off), UMA tuning defaults; context fitted to the GPU at the next load. This UMA offers no smaller KV format, so the window is fitted with its defaults.');
+  expect(await executeWarpCommand(['config', 'preset', 'context'], service, env)).toBe('Applied the context preset to qwen38-fixture: prefix-pool 0 (off), kv_format 1; context fitted to the GPU at the next load.');
+  expect(await savedModel(filename)).toMatchObject({ tuning: { kv_format: 1 } });
   expect(await executeWarpCommand(['config', 'preset'], service, env)).toContain('speed    fastest decode');
   await expect(executeWarpCommand(['config', 'preset', 'turbo'], service, env)).rejects.toThrow('Unknown preset turbo; presets: speed, context, default');
 }));
@@ -322,3 +323,32 @@ it('completes model names, settings for the selected model, allowed values and H
   expect(await labels('hub noumenalabs/tiny-uma --')).toEqual(['--revision']);
   expect(await complete('models "unclosed')).toBeNull();
 }));
+
+it('explains tunables by the descriptions their UMA declares on the settings page, help, details and completion', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-described-'));
+  const filename = path.join(dir, 'extensions', 'warp.json');
+  const artifact = path.join(dir, 'described.uma');
+  vi.stubEnv('SIPP_MODELS_DIR', path.join(dir, 'models'));
+  try {
+    await writeUmaFixture(artifact, { family: 'described-fixture', sampling: { temperature: 1 }, servingTuning: [
+      { name: 'kv_format', minimum: 0, maximum: 1, default: 0, description: 'KV cache format: 0 = f16, 1 = q8_0 (about half the bytes per position). A value other than the default misses the baked prompt.' },
+      { name: 'sample_temp_think', minimum: 0, maximum: 4000, default: 375, description: 'Sampling temperature inside <think>, per mille (375 = 0.375). 0 is greedy.' },
+      { name: 'window', minimum: 16, maximum: 64, default: 64, description: 'Decode steps run on the device before the host reads the committed tokens back.' },
+    ] });
+    const service = new WarpCatalogService(filename, await readCatalog(filename));
+    await executeWarpCommand(['models', 'add', artifact, '--context', '2048'], service, { cwd: dir });
+    const env = { cwd: dir, selected: 'described-fixture' };
+    const page = await executeWarpCommand(['config'], service, env);
+    expect(page).toMatch(/kv_format\s+0 \(UMA default\) — KV cache format: 0 = f16, 1 = q8_0 \(about half the bytes per position\)\n/);
+    expect(page).toMatch(/sample_temp_think\s*375 \(UMA default\) — Sampling temperature inside <think>, per mille \(375 = 0\.375\)\n/);
+    expect(page).toMatch(/window\s+64 \(UMA default\) — Decode steps run on the device before the host reads the committed tokens back\n/);
+    const help = await executeWarpCommand(['config', 'sample_temp_think'], service, env);
+    expect(help.split('\n').slice(0, 3)).toEqual(['sample_temp_think — Sampling temperature inside <think>, per mille (375 = 0.375) (UMA tuning)',
+      'Sampling temperature inside <think>, per mille (375 = 0.375). 0 is greedy.', 'Now: 375 (UMA default). Allowed: 0..4000; UMA default 375.']);
+    expect(await executeWarpCommand(['config', 'window'], service, env)).toContain('When to change it: Widen it for faster decode');
+    expect(await executeWarpCommand(['config', 'details'], service, env)).toContain(`sampling defaults {"temperature":1} (Warp samples by the UMA's sample_* tuning instead)`);
+    const settings = (await completeWarpArgument('config ', service, { selected: 'described-fixture' }))!;
+    expect(settings.find(item => item.label === 'kv_format')?.description).toBe('0 (UMA default) — KV cache format: 0 = f16, 1 = q8_0 (about half the bytes per position)');
+    expect(await executeWarpCommand(['config', 'preset', 'context'], service, env)).toBe('Applied the context preset to described-fixture: prefix-pool 0 (off), kv_format 1; context fitted to the GPU at the next load.');
+  } finally { vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
+});

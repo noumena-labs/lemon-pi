@@ -38,7 +38,7 @@ export function hubSpecFor(modelsDir: string, file: string): string | undefined 
  */
 export async function deleteArtifact(artifact: string): Promise<number> {
   let freed = 0;
-  for (const file of [artifact, partialPath(artifact), sidecarPath(artifact), `${partialPath(artifact)}.json`]) {
+  for (const file of [artifact, partialPath(artifact), sidecarPath(artifact), `${partialPath(artifact)}.json`, `${partialPath(artifact)}.json.tmp`]) {
     const size = (await stat(file).catch(() => undefined))?.size;
     if (size === undefined) continue;
     try { await rm(file); }

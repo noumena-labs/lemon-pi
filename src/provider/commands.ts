@@ -441,7 +441,7 @@ export class WarpCatalogService {
     }
     if (preset === 'context') {
       const kv = metadata.tuningDomains.kv_format;
-      if (kv && kv.maximum >= 1 && tuningGuidance(metadata, 'kv_format')?.values?.[1]) changes.tuning = { ...clear, kv_format: 1 };
+      if (kv && kv.maximum >= 1) changes.tuning = { ...clear, kv_format: 1 };
       else note = ' This UMA offers no smaller KV format, so the window is fitted with its defaults.';
     }
     await this.configure(id, changes);
@@ -479,7 +479,6 @@ export class WarpCatalogService {
       ...(values.length ? ['Values:', ...values] : []),
       ...(guidance?.when ? [`When to change it: ${guidance.when}`] : []),
       ...(entry.tunedOn && entry.tuning?.[name] !== undefined ? [`Measured fastest on ${entry.tunedOn} by /warp config tune.`] : []),
-      ...(guidance?.source ? [guidance.source] : []),
       ...(fixed ? [] : [isFitted(entry) ? 'Saving it refits the context window at the next load; nothing loads now.'
         : 'It applies at the next load; the stated window must still fit, or the load is refused.',
       `Change: ${command} ${name} <value> · reset: ${command} ${name} reset`])].join('\n');
@@ -512,11 +511,13 @@ export class WarpCatalogService {
     const config = this.current.configurations.find(value => value.model.id === this.idAt(index));
     const problem = this.current.errors.find(error => error.index === index);
     const tuning = Object.keys(config?.metadata.tuningDomains ?? {}).sort();
+    // UMA tunables can be longer than Pi's own setting names; one column keeps the page aligned.
+    const width = Math.max(15, ...tuning.map(name => name.length));
     return [heading,
       ...(problem ? [`  Needs attention: ${problem.message}`] : []),
-      ...settingNames.map(name => `  ${name.padEnd(15)} ${this.settingValue(id, name)}${name === 'path' ? '' : ` — ${modelSettings[name]!.summary}`}`),
+      ...settingNames.map(name => `  ${name.padEnd(width)} ${this.settingValue(id, name)}${name === 'path' ? '' : ` — ${modelSettings[name]!.summary}`}`),
       ...(tuning.length ? ['  UMA tuning (declared by the model file):',
-        ...tuning.map(name => `  ${name.padEnd(15)} ${this.settingValue(id, name)} — ${tuningSummary(config!.metadata, name)}`)] : []),
+        ...tuning.map(name => `  ${name.padEnd(width)} ${this.settingValue(id, name)} — ${tuningSummary(config!.metadata, name)}`)] : []),
       `Change: ${command} <setting> <value> · explain: ${command} <setting> · presets: ${command} preset <${Object.keys(presets).join('|')}>${config?.metadata.tuningDomains.window ? ` · measure: ${command} tune` : ''} · more: ${command} details`].join('\n');
   }
   /** Everything else about a model: sealed metadata, provenance, and the internal ID Pi uses. */
@@ -527,6 +528,7 @@ export class WarpCatalogService {
     try { metadata = await readUmaMetadata(this.artifact(entry)); } catch (error) { return `${name} — needs attention\n  File: ${entry.artifactPath}\n  ${error instanceof Error ? error.message : String(error)}`; }
     const source = await readSidecar(this.artifact(entry)).catch(() => undefined);
     const domains = Object.entries(metadata.tuningDomains).sort(([a], [b]) => a.localeCompare(b));
+    const width = Math.max(15, ...domains.map(([tunable]) => tunable.length));
     return [`${name} — ${modelStatus(this.current, index, loaded)}`,
       `  File: ${entry.artifactPath}`,
       ...(source ? [`  From: ${source.repo}/${source.file} @ ${source.revision.slice(0, 12)}${source.sha256 ? ' (sha256 verified)' : ''}`] : []),
@@ -536,9 +538,9 @@ export class WarpCatalogService {
       `  tools ${metadata.tools ? 'yes' : 'no'} · thinking ${metadata.thinking ? metadata.thinkingSwitchable ? 'yes (can be turned off)' : 'yes (always on)' : 'no'} · continuation ${metadata.continues ? 'yes' : 'no'} · maximum context ${count(metadata.maximumContext)}`,
       ...(metadata.reasoningEfforts ? [`  reasoning levels ${metadata.reasoningEfforts.join(', ')}${metadata.defaultReasoningEffort ? ` (default ${metadata.defaultReasoningEffort}${highIsDefault(metadata) ? ", Pi's high" : ''})` : ''}`] : []),
       ...(metadata.bakedPrompts ? [`  baked prompt ${metadata.bakedPrompts.map(count).join(' / ')} tokens: a request that starts with it begins after it`] : []),
-      ...(metadata.samplingDefaults ? [`  sampling defaults ${JSON.stringify(metadata.samplingDefaults)} (Warp decodes greedily)`] : []),
+      ...(metadata.samplingDefaults ? [`  sampling defaults ${JSON.stringify(metadata.samplingDefaults)} (${Object.keys(metadata.tuningDomains).some(tunable => tunable.startsWith('sample_')) ? "Warp samples by the UMA's sample_* tuning instead" : 'Warp decodes greedily'})`] : []),
       ...(domains.length ? [`UMA tuning${entry.tunedOn ? ` (measured on ${entry.tunedOn})` : ''}:`,
-        ...domains.map(([tunable]) => `  ${tunable.padEnd(15)} ${this.settingValue(id, tunable)} — ${tuningSummary(metadata, tunable)}`)] : []),
+        ...domains.map(([tunable]) => `  ${tunable.padEnd(width)} ${this.settingValue(id, tunable)} — ${tuningSummary(metadata, tunable)}`)] : []),
       `Pi model ID: warp/${this.idAt(index)} (for /model and scripts)`].join('\n');
   }
 }
@@ -829,7 +831,7 @@ function settingChoices(service: WarpCatalogService, id: string | undefined, mor
   const current = (name: string) => { try { return id ? service.settingValue(id, name) : undefined; } catch { return undefined; } };
   const config = id ? service.catalog.configurations.find(value => value.model.id === id) : undefined;
   return [...settingNames.map(name => ({ value: name, description: `${current(name) ? `${current(name)} — ` : ''}${modelSettings[name]!.summary}`, more })),
-    ...Object.keys(config?.metadata.tuningDomains ?? {}).sort().map(name => ({ value: name, description: `UMA tuning, ${current(name)}`, more }))];
+    ...Object.keys(config?.metadata.tuningDomains ?? {}).sort().map(name => ({ value: name, description: `${current(name)} — ${config ? tuningSummary(config.metadata, name) : 'UMA tuning'}`, more }))];
 }
 
 function valueChoices(service: WarpCatalogService, id: string | undefined, name: string): Choice[] {

@@ -1,6 +1,6 @@
 import { blake3 } from '@noble/hashes/blake3.js';
 import { writeFile } from 'node:fs/promises';
-export function umaFixture(overrides: { maximumContext?: number; backend?: string; revision?: string; family?: string; build?: string; checkpoint?: string; tools?: boolean; thinking?: boolean; efforts?: string[]; defaultEffort?: string; continues?: boolean; bakedPrompts?: number[]; sampling?: Record<string, number>; tuning?: Record<string, { minimum: number; maximum: number; default: number }>; tuningImplementations?: Array<Record<string, { minimum: number; maximum: number; default: number }>>; weightBytes?: number } = {}): Buffer {
+export function umaFixture(overrides: { maximumContext?: number; backend?: string; revision?: string; family?: string; build?: string; checkpoint?: string; tools?: boolean; thinking?: boolean; efforts?: string[]; defaultEffort?: string; continues?: boolean; bakedPrompts?: number[]; sampling?: Record<string, number>; tuning?: Record<string, { minimum: number; maximum: number; default: number }>; tuningImplementations?: Array<Record<string, { minimum: number; maximum: number; default: number }>>; servingTuning?: unknown[]; weightBytes?: number } = {}): Buffer {
   const sections = {
     manifest: { identity: { model_family_id: overrides.family ?? 'fixture-family', model_revision_id: overrides.revision ?? 'registration-fixture', artifact_build_id: overrides.build ?? 'fixture-build', ...(overrides.checkpoint ? { source_checkpoint: { name: overrides.checkpoint, bytes: 4096 } } : {}) } },
     target: { backend: overrides.backend ?? 'cuda' },
@@ -10,6 +10,7 @@ export function umaFixture(overrides: { maximumContext?: number; backend?: strin
       ...(overrides.thinking ? { thinking: { open: '<think>', close: '</think>', switchable: true,
         ...(overrides.efforts ? { efforts: overrides.efforts } : {}), ...(overrides.defaultEffort ? { default_effort: overrides.defaultEffort } : {}) } } : {}),
       ...(overrides.continues ? { continues: true } : {}),
+      ...(overrides.servingTuning ? { tuning: overrides.servingTuning } : {}),
       ...(overrides.bakedPrompts ? { baked_prompts: overrides.bakedPrompts.map(length => ({ ids: Array.from({ length }, (_, i) => i) })) } : {}),
     } },
     ...(overrides.tuning || overrides.tuningImplementations ? { execution_space: { sections: { interfaces: { implementations: (overrides.tuningImplementations ?? [overrides.tuning]).map(tuning => ({ tuning })) } } } } : {}),
