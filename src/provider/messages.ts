@@ -1,6 +1,7 @@
 import { getCurrentSystemPrompt, getCurrentTools, type Message, type SimpleStreamOptions, type SystemMessage, type TranscriptContext } from '@earendil-works/pi-ai';
 import type { WarpCapabilities, WarpContent, WarpMessage, WarpRequest } from '../runtime/types.js';
 import { convertTools } from './tools.js';
+import { exhausting, partialWork, smallWindow } from './window-exhaustion.js';
 
 // Pi's own wording, so a Warp model reads an omitted image the way Pi's other text-only models do.
 const userImagePlaceholder = '(image omitted: model does not support images)';
@@ -26,7 +27,7 @@ function textOnly(content: readonly { type: string; text?: string }[], placehold
  * provider metadata, which no Warp model can use, are dropped. System messages carry the prompt and tools,
  * which Sipp takes separately: convertContext replays them.
  */
-export function convertMessages(context: TranscriptContext, capabilities: WarpCapabilities, model?: string): WarpMessage[] {
+export function convertMessages(context: TranscriptContext, capabilities: WarpCapabilities, model?: string, contextWindow?: number): WarpMessage[] {
   const conversation = context.messages.filter((message): message is Exclude<Message, SystemMessage> =>
     message.role !== 'system' && (message.role !== 'assistant' || (message.stopReason !== 'error' && message.stopReason !== 'aborted')));
   return conversation.map((message): WarpMessage => {
@@ -38,7 +39,11 @@ export function convertMessages(context: TranscriptContext, capabilities: WarpCa
       return { role: 'toolResult', toolCallId: message.toolCallId, toolName: message.toolName, content: textOnly(message.content, toolImagePlaceholder), isError: message.isError };
     }
     const reasons = capabilities.thinking && message.provider === 'warp' && message.model === model;
-    return { role: 'assistant', content: message.content.flatMap((block): WarpContent[] => {
+    // In a small window, a reply that used it all up would leave no room for the next request, and Pi cannot
+    // compact a single reply: it is replayed as its answer and the newest part of its reasoning.
+    const replayed = model && contextWindow && smallWindow(contextWindow) && exhausting(message, { id: model, contextWindow })
+      ? partialWork(message, Math.floor(contextWindow / 4)) : message;
+    return { role: 'assistant', content: replayed.content.flatMap((block): WarpContent[] => {
       if (block.type === 'text') return [{ type: 'text', text: block.text }];
       if (block.type === 'thinking') {
         if (block.redacted || !block.thinking?.trim()) return [];
@@ -50,7 +55,7 @@ export function convertMessages(context: TranscriptContext, capabilities: WarpCa
   });
 }
 
-export function convertContext(context: TranscriptContext, model: string, capabilities: WarpCapabilities, options: SimpleStreamOptions = {}): WarpRequest {
+export function convertContext(context: TranscriptContext, model: string, capabilities: WarpCapabilities, options: SimpleStreamOptions = {}, contextWindow?: number): WarpRequest {
   if (options.toolChoice !== undefined && options.toolChoice !== 'auto' && options.toolChoice !== 'none') throw new Error('Unsupported tool choice: Sipp supports auto and none only');
   // Pi chooses between auto and none; none means the model is offered nothing to call.
   const tools = options.toolChoice === 'none' ? [] : convertTools(getCurrentTools(context.messages));
@@ -59,8 +64,9 @@ export function convertContext(context: TranscriptContext, model: string, capabi
   if (options.temperature !== undefined && (!Number.isFinite(options.temperature) || options.temperature < 0)) throw new Error('temperature must be finite and nonnegative');
   return {
     // Sipp takes one leading prompt: every system message replayed in order, as Pi does for such models.
-    model, systemPrompt: getCurrentSystemPrompt(context.messages) || undefined, messages: convertMessages(context, capabilities, model), tools,
+    model, systemPrompt: getCurrentSystemPrompt(context.messages) || undefined, messages: convertMessages(context, capabilities, model, contextWindow), tools,
     // Pi sets a limit only for summaries; a turn's response may use whatever the window leaves.
     maxTokens: options.maxTokens, temperature: options.temperature, thinking: options.reasoning, toolChoice: options.toolChoice,
+    ...(options.sessionId ? { sessionId: options.sessionId } : {}),
   };
 }

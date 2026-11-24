@@ -42,6 +42,8 @@ export interface WarpRequest {
   temperature?: number;
   thinking?: string;
   toolChoice?: 'auto' | 'none' | 'required' | { name: string };
+  /** Pi's session, which scopes what a small window remembers of earlier requests. */
+  sessionId?: string;
 }
 
 export interface WarpUsage {

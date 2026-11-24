@@ -213,3 +213,109 @@ it('finds history to summarise after a checkpoint in a small fitted window', asy
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+/**
+ * A stock Pi session on one Warp model. `respond` scripts each runtime call: `summary` for a checkpoint request,
+ * otherwise the 1-based count of normal requests so far.
+ */
+async function windowSession(contextWindow: number, respond: (call: 'summary' | number) => { steps: FakeRuntime['steps']; result: FakeRuntime['result'] }, guidance = 110) {
+  const directory = await mkdtemp(path.join(tmpdir(), 'warp-compaction-'));
+  const runtime = new FakeRuntime();
+  let normal = 0;
+  const generate = runtime.generate.bind(runtime);
+  runtime.generate = async (request, options) => {
+    if (runtime.requests.length >= 12) throw new Error('Fixture exceeded its request limit');
+    ({ steps: runtime.steps, result: runtime.result } = respond(request.systemPrompt?.includes('characters of summary prose') ? 'summary' : ++normal));
+    return generate(request, options);
+  };
+  const filename = path.join(directory, 'agent/extensions/warp.json');
+  await mkdir(path.dirname(filename), { recursive: true });
+  await writeUmaFixture(path.join(directory, 'model.uma'), { tools: true, thinking: true, maximumContext: 65536 });
+  await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'window-fixture', artifactPath: '../../model.uma', contextWindow }] }));
+  const catalog = await readCatalog(filename);
+  const model = catalog.configurations[0]!.model;
+  const settings = SettingsManager.inMemory({ compaction: { enabled: true, ...compactionSettings(contextWindow) }, retry: { enabled: false } });
+  // Pi's own system prompt and tool guidance run to about 1,500 tokens in a real session; more history than Pi
+  // keeps verbatim is what lets its overflow recovery compact at all.
+  const loader = new DefaultResourceLoader({ cwd: directory, agentDir: directory, settingsManager: settings,
+    noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
+    appendSystemPrompt: ['Project guidance: keep files small and self-contained. '.repeat(guidance)],
+    extensionFactories: [pi => { registerWarpCatalog(pi, filename, catalog, undefined, { runtimeFactory: () => runtime }); }] });
+  await loader.reload();
+  const { session } = await createAgentSession({ cwd: directory, agentDir: directory, resourceLoader: loader,
+    sessionManager: SessionManager.inMemory(directory), settingsManager: settings, model: toPiModel(model), thinkingLevel: 'high', tools: ['read'] });
+  await session.bindExtensions({});
+  const normalRequests = () => runtime.requests.filter(request => !request.systemPrompt?.includes('characters of summary prose'));
+  const summaryRequests = () => runtime.requests.filter(request => request.systemPrompt?.includes('characters of summary prose'));
+  return { session, runtime, normalRequests, summaryRequests, async close() {
+    session.dispose();
+    await runtime.dispose();
+    if (path.dirname(directory) !== path.resolve(tmpdir()) || !path.basename(directory).startsWith('warp-compaction-')) throw new Error('Unsafe temporary path');
+    await rm(directory, { recursive: true, force: true });
+  } };
+}
+/** A reply that reasoned until its window was full. */
+const usedUp = (contextWindow: number, mark: string) => ({
+  steps: [{ type: 'thinking' as const, delta: `${mark} HEAD plan.\n` + 'Reasoning about the bricks.\n'.repeat(Math.ceil(contextWindow * 3 / 28)) + `${mark} TAIL paddle code.` }],
+  result: { stopReason: 'length' as const, usage: { inputTokens: 1912, outputTokens: contextWindow - 1912 } } });
+const checkpoint = { steps: [{ type: 'text' as const, delta: 'Checkpoint: continue the breakout game from the paddle code.' }], result: { stopReason: 'stop' as const, usage: { inputTokens: 2000, outputTokens: 20 } } };
+const done = (text: string) => ({ steps: [{ type: 'text' as const, delta: text }], result: { stopReason: 'stop' as const, usage: { inputTokens: 2000, outputTokens: 4 } } });
+
+it('continues a reply that used up a small window from a checkpoint of its work, reasoning less until the prompt settles', async () => {
+  const w = await windowSession(6144, call => call === 'summary' ? checkpoint : call === 1 ? usedUp(6144, 'FIRST') : done(call === 2 ? 'Wrote breakout.html.' : 'Added sound.'));
+  try {
+    await w.session.prompt('Build a breakout game.');
+    expect(w.summaryRequests()).toHaveLength(1);
+    const summary = JSON.stringify(w.summaryRequests()[0]!.messages);
+    expect(summary).toContain('Build a breakout game.');
+    expect(summary).toContain('FIRST TAIL paddle code.');
+    expect(summary).not.toContain('FIRST HEAD plan.');
+    const [, retry] = w.normalRequests();
+    expect(retry?.thinking).toBeUndefined();
+    expect(JSON.stringify(retry?.messages)).toContain('Checkpoint: continue the breakout game');
+    expect(JSON.stringify(retry?.messages)).not.toContain('Reasoning about the bricks');
+    expect(w.session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Wrote breakout.html.' }] });
+    await w.session.prompt('Add sound.');
+    expect(w.normalRequests().map(request => request.thinking)).toEqual(['high', undefined, 'high']);
+  } finally { await w.close(); }
+});
+
+it('replays a reply that used up a small window trimmed, so the next prompt continues it', async () => {
+  const w = await windowSession(6144, call => call === 'summary' ? checkpoint : call <= 2 ? usedUp(6144, call === 1 ? 'FIRST' : 'SECOND') : done('Finished breakout.html.'));
+  try {
+    // The retry uses up the window too, and Pi leaves that reply in context.
+    await w.session.prompt('Build a breakout game.');
+    expect(w.normalRequests()).toHaveLength(2);
+    await w.session.prompt('continue');
+    const next = w.normalRequests().at(-1)!;
+    const replayed = JSON.stringify(next.messages);
+    expect(replayed).toContain('SECOND TAIL paddle code.');
+    expect(replayed).not.toContain('SECOND HEAD plan.');
+    expect(replayed.length).toBeLessThan(6144 * 3 / 2);
+    expect(next.thinking).toBe('high');
+    expect(w.session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop' });
+  } finally { await w.close(); }
+});
+
+it('keeps stock recovery for a reply that used up a large window', async () => {
+  const w = await windowSession(65536, call => call === 'summary' ? checkpoint : call === 1 ? usedUp(65536, 'FIRST') : done('Wrote breakout.html.'), 800);
+  try {
+    await w.session.prompt('Build a breakout game.');
+    expect(w.summaryRequests().length).toBeGreaterThan(0);
+    expect(w.summaryRequests().map(request => JSON.stringify(request.messages)).join()).not.toContain('paddle code');
+    expect(w.summaryRequests().every(request => !request.systemPrompt?.includes('Quote the latest user request verbatim'))).toBe(true);
+    expect(w.normalRequests().map(request => request.thinking)).toEqual(['high', 'high']);
+  } finally { await w.close(); }
+});
+
+it('tells the next prompt that a cut-off reply lost an unfinished tool call', async () => {
+  // As in the session: the retry, with reasoning off, spends its room on a tool call Sipp never returns.
+  const dropped = { steps: [], result: { stopReason: 'length' as const, usage: { inputTokens: 2864, outputTokens: 3280 } } };
+  const w = await windowSession(6144, call => call === 'summary' ? checkpoint : call === 1 ? usedUp(6144, 'FIRST') : call === 2 ? dropped : done('Wrote the first part.'));
+  try {
+    await w.session.prompt('Build a breakout game.');
+    expect(w.normalRequests()).toHaveLength(2);
+    await w.session.prompt('continue');
+    expect(JSON.stringify(w.normalRequests().at(-1)!.messages)).toContain('cut off after 3,280 output tokens while writing a tool call that did not fit');
+  } finally { await w.close(); }
+});

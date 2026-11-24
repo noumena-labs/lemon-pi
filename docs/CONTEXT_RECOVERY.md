@@ -116,7 +116,8 @@ Summary prose targets `min(4000, responseReserve)` characters, divided between h
 turn-prefix summaries when both are needed. Pi's file-operation appendix is excluded.
 Instructions prioritize the task, constraints, verified findings, unresolved work and next
 actions, consolidating repeated details rather than copying source files. This is prompt
-guidance: complete summaries exceeding the target are accepted without truncation or retry.
+guidance: complete summaries exceeding the target are accepted without retry, and truncated
+only in a small window (see Small windows).
 A summary that hits its output token limit gets one fresh attempt with half the prose target
 and the same generation token allowance. Pi updates a previous checkpoint with a prompt that
 preserves every item it holds and adds the new ones, so each checkpoint is longer than the last
@@ -124,7 +125,7 @@ until one no longer fits the allowance; asked again for a shorter one under that
 cannot drop anything. The retry therefore hands the previous checkpoint over as history and
 summarises it with the new messages under Pi's initial-summary prompt, so the checkpoint is
 rewritten and can shrink. Empty output, tool calls, provider errors and cancellation do
-not retry. Incomplete checkpoints are never saved.
+not retry. Outside a small window, incomplete checkpoints are never saved.
 
 If compaction fails, the extension preserves history and stops the active run. A provider
 gate blocks normal generation and further automatic compaction attempts until `/compact`
@@ -137,6 +138,56 @@ This policy prevents repeated failed summaries followed by more tool reads and e
 overflow. It cannot guarantee that every model will produce a usable summary. If `/compact`
 continues to fail, start a new session with a concise handoff. Cumulative read/modified file
 metadata is carried forward explicitly for extension-produced checkpoints.
+
+## Small windows
+
+In a window of 32,768 tokens or less (`smallWindow()` in `src/provider/window-exhaustion.ts`)
+one reply can use up the whole window, and Pi's system prompt and tools alone can take a
+third of it. Stock recovery then stops the task: Pi compacts and retries once, finds nothing to
+compact when the history since the last checkpoint is one reply, and skips compaction without a
+message. Warp instead keeps the task moving, compacting aggressively and carrying the work
+forward. Larger windows keep everything above unchanged.
+
+In the runtime (`src/runtime/sipp-warp.ts`), for requests that offer tools:
+
+- **Output room.** The final user or tool message states the room the window leaves and a
+  part size, and asks for large files in parts: a first part ending with a marker comment, then
+  edits that replace the marker with the next part. The note goes on the last message, not the
+  cached system prompt, and Pi never stores it.
+- **Replay cuts.** When what earlier turns replay leaves a reply less than a quarter of the
+  window, the largest replayed text (a tool result, a file part an earlier call wrote, or
+  reasoning) is cut in the middle at line boundaries, for that request only, with a marker
+  naming the lines cut. Pi sizes recent history at four characters a token, so its kept tail
+  can fill the window by itself.
+- **Passes.** One response may take up to three Sipp runs. Reasoning that passes a third of
+  the room is stopped and handed to a run without reasoning that acts on it. A run that loses
+  its tool call runs again, asking for a part half the size of the last. Sipp streams text and
+  reasoning but returns a call only once it finishes, so a run whose output mostly never
+  streamed is a call the window cut off (`lostCall()`). The reasoning line in Pi shows a
+  `[Warp: …]` note for each.
+- **Repeats.** Warp decodes greedily, and a checkpoint the summarizer has nothing to add to
+  brings the same context back, so a task can loop between the same calls. Per session, Warp
+  remembers the calls made from each context (call ids and replayed reasoning ignored). When a
+  context comes back, the model is told which calls it already made from there.
+
+In compaction (`src/provider/compaction.ts`):
+
+- **Checkpoint cap.** Pi's checkpoint grows with every update until it fills the window it is
+  meant to free. Summary instructions ask for one-line items and the latest three completed
+  ones, and a checkpoint over an eighth of the window (`checkpointChars()`) is trimmed: the
+  oldest completed items, then the oldest decisions, then the last critical-context and
+  constraint items, each section noting how many it lost. The goal, work in progress, blockers
+  and next steps stay whole; the files hold what was done.
+- **Cut-off summaries.** When the shorter retry also reaches its output limit, the checkpoint is
+  kept to its last complete line, with a note, rather than failing and stopping the task.
+- **Carried work.** When Pi's overflow recovery drops a reply that used up the window, the
+  checkpoint summarises that reply's work too, as unfinished, and the retry reasons less (none
+  where the model can turn it off, else its lowest level) until the prompt settles. Pi shows a
+  notice and a status line while reasoning is reduced.
+
+A call cut off at the limit cannot be recovered: Sipp does not return its text. When every pass
+of a response loses its call and the history since the last checkpoint is that one response,
+Pi still has nothing to compact and ends the run with "Response was truncated before completion."
 
 ## Limits
 

@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { compact } from '@earendil-works/pi-coding-agent';
 import type { ExtensionContext, SessionBeforeCompactEvent } from '@earendil-works/pi-coding-agent';
-import { preparationForModel, registerWarpCompaction } from '../src/provider/compaction.js';
+import { checkpointChars, fitCheckpoint, preparationForModel, registerWarpCompaction } from '../src/provider/compaction.js';
 import { createWarpProvider } from '../src/provider/provider.js';
 import { FakeRuntime } from './fake-runtime.js';
 import { context, model as fixtureModel } from './fixtures.js';
@@ -15,20 +15,21 @@ const preparation = (): Parameters<typeof compact>[0] => ({
   settings: { enabled: true, reserveTokens: 8960, keepRecentTokens: 4864 },
 });
 
-function harness(runtime = new FakeRuntime([{ type: 'text', delta: 'Complete checkpoint.' }]), switchable = true) {
-  const configured = { ...model, capabilities: { ...model.capabilities, thinkingSwitchable: switchable } };
+function harness(runtime = new FakeRuntime([{ type: 'text', delta: 'Complete checkpoint.' }]), switchable = true, base: typeof model = model) {
+  const configured = { ...base, capabilities: { ...base.capabilities, thinkingSwitchable: switchable } };
   const integration = createWarpProvider(runtime, configured);
   const piModel = integration.provider.getModels()[0]!;
   type Handler = (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => Promise<{ compaction?: Awaited<ReturnType<typeof compact>>; cancel?: boolean } | void>;
   const handlers = new Map<string, Handler>();
   registerWarpCompaction({ on: ((name: string, handler: Handler) => handlers.set(name, handler)) } as never, configured, integration);
-  const abort = vi.fn(), notify = vi.fn();
-  const ctx = { model: piModel, thinkingLevel: 'high', abort, ui: { notify } } as unknown as ExtensionContext;
+  const abort = vi.fn(), notify = vi.fn(), setStatus = vi.fn();
+  const ctx = { model: piModel, thinkingLevel: 'high', abort, ui: { notify, setStatus } } as unknown as ExtensionContext;
   const event: SessionBeforeCompactEvent = { type: 'session_before_compact', preparation: preparation(), branchEntries: [], reason: 'threshold', willRetry: false, signal: new AbortController().signal };
-  return { runtime, integration, piModel, event, ctx, abort, notify,
+  return { runtime, integration, piModel, event, ctx, abort, notify, setStatus,
     run: () => handlers.get('session_before_compact')!(event, ctx),
     saved: () => handlers.get('session_compact')!(event, ctx),
     start: () => handlers.get('session_start')!(event, ctx),
+    settled: () => handlers.get('agent_settled')!(event, ctx),
     normal: () => integration.provider.streamSimple(piModel, context, { reasoning: 'high' }).result(),
   };
 }
@@ -102,12 +103,70 @@ it('rewrites rather than extends the previous checkpoint when an update reaches 
   expect(rewrite).toContain('Audit the source files.');
 });
 
+it('trims a small window\'s checkpoint to an eighth of the window, oldest completed items and decisions first', () => {
+  const items = (name: string, n: number) => Array.from({ length: n }, (_, i) => `- ${name} ${String(i + 1).padStart(2, '0')}: ${'detail '.repeat(13)}`);
+  const checkpoint = ['## Goal', 'Build breakout.html in parts.', '', '## Constraints & Preferences', ...items('constraint', 4), '', '## Progress', '### Done', ...items('done', 12),
+    '', '### In Progress', '- [ ] Part 3: update loop.', '', '### Blocked', '- None.', '', '## Key Decisions', ...items('decision', 8), '', '## Next Steps', '1. Replace //__PART3__ with Part 3.', '',
+    '## Critical Context', ...items('fact', 9), '- fact 10: markers', '  - //__PART3__ ends the file'].join('\n');
+  expect(checkpointChars(6144)).toBe(2304);
+  const fitted = fitCheckpoint(checkpoint, 2304, 6144);
+  expect(fitted.length).toBeLessThanOrEqual(2304);
+  // The newest two completed items stay; the oldest decisions go next; the rest is whole.
+  expect(fitted).toContain('### Done\n- [… 10 items cut to fit the 6,144-token window]\n- done 11');
+  expect(fitted).toContain('- done 12');
+  expect(fitted).toMatch(/## Key Decisions\n- \[… \d items cut to fit the 6,144-token window\]\n/);
+  expect(fitted).toContain('- decision 08');
+  expect(fitted).not.toContain('- decision 01');
+  for (const kept of ['## Goal\nBuild breakout.html in parts.', '### In Progress\n- [ ] Part 3: update loop.', '### Blocked\n- None.', '## Next Steps\n1. Replace //__PART3__ with Part 3.', '- constraint 04', '- fact 10: markers\n  - //__PART3__ ends the file'])
+    expect(fitted).toContain(kept);
+  // A checkpoint within its share, or not in Pi's format, is left as it is.
+  expect(fitCheckpoint(checkpoint, checkpoint.length, 6144)).toBe(checkpoint);
+  expect(fitCheckpoint('x'.repeat(5000), 2304, 6144)).toBe('x'.repeat(5000));
+  // Past the decisions, the last facts go, then the last constraints, keeping a few of each.
+  const tight = fitCheckpoint(checkpoint, 1200, 6144);
+  expect(tight).not.toContain('decision');
+  expect(tight).toContain('- fact 04');
+  expect(tight).not.toContain('- fact 10');
+  expect(tight).toContain('### In Progress\n- [ ] Part 3: update loop.');
+});
+
+it('trims a small window\'s summary before Pi saves it', async () => {
+  const long = ['## Goal', 'Build it.', '## Progress', '### Done', ...Array.from({ length: 600 }, (_, i) => `- [x] Step ${i}.`), '### In Progress', '- [ ] Next part.'].join('\n');
+  const h = harness(new FakeRuntime([{ type: 'text', delta: long }]));
+  const summary = (await h.run())?.compaction?.summary ?? '';
+  expect(long.length).toBeGreaterThan(checkpointChars(model.contextWindow));
+  expect(summary).toContain('- [x] Step 599.');
+  expect(summary).not.toContain('- [x] Step 0.');
+  expect(summary).toContain('### In Progress\n- [ ] Next part.');
+  expect(h.runtime.requests[0]?.systemPrompt).toContain('list only the latest 3 items under Done');
+  // A large window keeps the whole summary.
+  const large = harness(new FakeRuntime([{ type: 'text', delta: long }]), true, { ...model, contextWindow: 65536 });
+  expect((await large.run())?.compaction?.summary).toContain('- [x] Step 0.');
+  expect(large.runtime.requests[0]?.systemPrompt).not.toContain('latest 3 items');
+});
+
+it('keeps a small window\'s cut-off checkpoint to its last complete line when the shorter retry is cut off too', async () => {
+  const checkpoint = '## Goal\nBuild breakout.html.\n\n## Next Steps\n1. Write part 7.\n- `slow` is a seconds timer; `freeze';
+  const runtime = new FakeRuntime([{ type: 'text', delta: checkpoint }], { stopReason: 'length' });
+  const h = harness(runtime);
+  const summary = (await h.run())?.compaction?.summary;
+  expect(runtime.requests).toHaveLength(2);
+  expect(summary).toContain('## Goal\nBuild breakout.html.\n\n## Next Steps\n1. Write part 7.\n\n[… the rest of this checkpoint was cut off at its output limit]');
+  expect(summary).not.toContain('`freeze');
+  expect(h.abort).not.toHaveBeenCalled();
+  expect(h.notify).not.toHaveBeenCalled();
+  // A cut-off attempt with no complete line still fails.
+  runtime.steps = [{ type: 'text', delta: 'Partial checkpoint' }];
+  expect(await harness(runtime).run()).toEqual({ cancel: true });
+});
+
 it.each(['length', 'empty', 'error', 'tool'] as const)('stops after %s failure, gates normal generation, and allows manual recovery', async failure => {
   const runtime = new FakeRuntime(failure === 'error' ? [{ type: 'error', message: 'native failed' }] : failure === 'tool'
     ? [{ type: 'tool-call', id: 'call', name: 'read', arguments: { path: 'x' } }]
     : [{ type: 'text', delta: failure === 'empty' ? '' : 'Partial checkpoint' }],
   { stopReason: failure === 'length' ? 'length' : failure === 'tool' ? 'toolUse' : 'stop' });
-  const h = harness(runtime);
+  // A small window keeps a cut-off checkpoint instead; a large one fails as Pi would.
+  const h = harness(runtime, true, failure === 'length' ? { ...model, contextWindow: 65536 } : model);
   expect(await h.run()).toEqual({ cancel: true });
   const attempts = failure === 'length' ? 2 : 1;
   expect(runtime.requests).toHaveLength(attempts);
@@ -185,4 +244,75 @@ it('summary and normal requests share the native generation lease', async () => 
   expect((await h.normal()).errorMessage).toContain('already running');
   expect((await summary)?.compaction).toBeDefined();
   expect(h.runtime.requests).toHaveLength(1);
+});
+
+/** Pi's overflow recovery after one reply used up the window: the reply is dropped and the request is the turn prefix. */
+function exhausted(h: ReturnType<typeof harness>, contextWindow: number, reason: SessionBeforeCompactEvent['reason'] = 'overflow') {
+  const thinking = 'HEAD plan.\n' + 'Reasoning about the bricks.\n'.repeat(1500) + 'TAIL paddle code.';
+  const usage = { input: 1912, output: contextWindow - 1912, cacheRead: 0, cacheWrite: 0, totalTokens: contextWindow, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  const at = { parentId: null, timestamp: new Date().toISOString() };
+  const request = { role: 'user' as const, content: 'Build a breakout game.', timestamp: 1 };
+  h.event.reason = reason;
+  h.event.willRetry = reason === 'overflow';
+  h.event.branchEntries = [
+    { type: 'message', id: 'request', ...at, message: request },
+    { type: 'message', id: 'attempt', ...at, message: { role: 'assistant', api: 'warp-local', provider: 'warp', model: h.piModel.id, stopReason: 'length', timestamp: 2, usage, content: [{ type: 'thinking', thinking }] } },
+    { type: 'context_edit', id: 'edit', ...at, targetId: 'attempt', replacement: null },
+  ];
+  h.event.preparation = { ...h.event.preparation, firstKeptEntryId: 'attempt', isSplitTurn: true, previousSummary: undefined,
+    messagesToSummarize: [], turnPrefixMessages: [request], fileOps: { read: new Set(), written: new Set(), edited: new Set() } };
+}
+const small = { ...model, contextWindow: 6144 };
+
+it('carries the work of a reply that used up a small window into the checkpoint and retries with less reasoning', async () => {
+  const h = harness(undefined, true, small);
+  exhausted(h, small.contextWindow);
+  const result = await h.run();
+  expect(result?.compaction).toMatchObject({ firstKeptEntryId: 'attempt' });
+  expect(h.runtime.requests).toHaveLength(1);
+  const summary = h.runtime.requests[0]!;
+  const input = JSON.stringify(summary.messages);
+  expect(input).toContain('Build a breakout game.');
+  expect(input).toContain('TAIL paddle code.');
+  expect(input).not.toContain('HEAD plan.');
+  // The summary request fits the window with room for its response.
+  expect(input.length).toBeLessThanOrEqual((small.contextWindow - 1536) * 3);
+  expect(summary.systemPrompt).toContain('Quote the latest user request verbatim');
+  expect(h.notify).toHaveBeenCalledWith(expect.stringContaining('continues without reasoning instead of at high'), 'info');
+  expect(h.setStatus).toHaveBeenCalledWith('warp-reasoning', 'Warp · reasoning off to fit the window');
+  await h.saved();
+  await h.normal();
+  expect(h.runtime.requests[1]?.thinking).toBeUndefined();
+  // Once Pi settles the prompt, the model reasons at its own level again.
+  await h.settled();
+  expect(h.setStatus).toHaveBeenLastCalledWith('warp-reasoning', undefined);
+  await h.normal();
+  expect(h.runtime.requests[2]?.thinking).toBe('high');
+});
+
+it('carries the work forward without a notice when reasoning cannot go lower', async () => {
+  const h = harness(undefined, false, small);
+  exhausted(h, small.contextWindow);
+  await h.run();
+  expect(JSON.stringify(h.runtime.requests[0]!.messages)).toContain('TAIL paddle code.');
+  expect(h.notify).not.toHaveBeenCalled();
+  await h.saved();
+  await h.normal();
+  expect(h.runtime.requests[1]?.thinking).toBe('high');
+});
+
+it.each([
+  ['a large window', { ...model, contextWindow: 65536 }, 'overflow'],
+  ['threshold compaction', small, 'threshold'],
+] as const)('leaves %s to stock recovery', async (_name, base, reason) => {
+  const h = harness(undefined, true, base);
+  exhausted(h, base.contextWindow, reason);
+  const result = await h.run();
+  expect(result?.compaction).toMatchObject({ firstKeptEntryId: 'attempt' });
+  expect(h.runtime.requests.map(request => JSON.stringify(request.messages)).join()).not.toContain('paddle code');
+  expect(h.runtime.requests[0]?.systemPrompt).not.toContain('Quote the latest user request verbatim');
+  expect(h.notify).not.toHaveBeenCalled();
+  await h.saved();
+  await h.normal();
+  expect(h.runtime.requests.at(-1)?.thinking).toBe('high');
 });
