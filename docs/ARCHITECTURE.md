@@ -86,8 +86,8 @@ and the same budget: what the window leaves goes to longer prefill submissions.
 `config tune` measures decode windows in the same maintenance slot fitting uses, one load per
 candidate, and saves results per UMA build and GPU under `~/.sipp/tuning`.
 The prefix-state pool is off (`warp.kv_cache_bytes: 0`): at 124,928 positions on a 24 GiB card
-Sipp's automatic pool cut short-prompt decode from ~75 to 15-40 tok/s, and live continuation
-reuses the resident prefix without it. Warp sizes a session without
+Sipp's automatic pool cut short-prompt decode from ~75 to 15-40 tok/s, and a request that
+extends the last prompt continues the live state without it. Warp sizes a session without
 allocating it, so only the weights are loaded to ask. At run time the saved window is stated
 as `n_ctx`, which Warp serves or refuses at load; it is never shrunk. A missing window or a different artifact build is a configuration
 error. Output defaults to min(16384, max(1, floor(context / 4))): a

@@ -1,7 +1,8 @@
 // Opt-in real CUDA acceptance through stock Pi. Run it under the watchdog: `npm run test:native`.
-//   node scripts/native.mjs [--suite tools,repo,switch] [--model <id>] [--catalog <warp.json>] [--artifact <a.uma> --artifact <b.uma>]
+//   node scripts/native.mjs [--suite tools,repo,cache,switch] [--model <id>] [--catalog <warp.json>] [--artifact <a.uma> --artifact <b.uma>]
 // tools: read, edit, skill, thinking, abort and resume in one Pi session.
 // repo: unchanged repository prompts, three fresh trials each, graded against request traces.
+// cache: in-process, a request that extends the last one reads the last prompt from Warp's live state.
 // switch: in-process load, switch and switch back between two artifacts, then release.
 import { mkdir, mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -13,7 +14,7 @@ import { ensureSippInstalled } from './lib/sipp-install.mjs';
 import { PiRpc } from './lib/pi-rpc.mjs';
 
 const assert = (value, message) => { if (!value) throw new Error(message); };
-const suites = ['tools', 'repo', 'switch'];
+const suites = ['tools', 'repo', 'cache', 'switch'];
 
 export function parseArgs(argv) {
   const options = { suites: ['tools', 'repo'], artifacts: [] };
@@ -221,6 +222,29 @@ async function repositorySuite({ descriptor, configuration, manifest }) {
   return report.passed;
 }
 
+/**
+ * A tool step's next request extends the last one, so Warp continues its live state: the second request reads at
+ * least the whole first prompt from it. In a small window both carry Warp's output-room notes.
+ */
+async function cacheSuite({ configuration }) {
+  const { SippWarpRuntime } = await import(pathToFileURL(path.join(root, 'dist/src/runtime/sipp-warp.js')).href);
+  const runtime = new SippWarpRuntime(configuration);
+  const read = { name: 'read', description: 'Read a file.', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } };
+  const first = { model: configuration.model.id, systemPrompt: 'You are a coding agent. Read files with the read tool.', tools: [read], maxTokens: 32,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'What does notes.txt say?' }] }] };
+  const next = { ...first, messages: [...first.messages,
+    { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'notes.txt' } }] },
+    { role: 'toolResult', toolCallId: 'call-1', toolName: 'read', content: [{ type: 'text', text: 'The meeting moved to Thursday.' }], isError: false }] };
+  const options = { signal: AbortSignal.timeout(600000), onEvent: () => {} };
+  try {
+    const opening = await runtime.generate(first, options), continued = await runtime.generate(next, options);
+    console.log(JSON.stringify({ window: configuration.model.contextWindow, opening: opening.nativeStats, continued: continued.nativeStats }));
+    const reused = continued.usage.cacheReadTokens ?? 0, prompt = opening.nativeStats?.inputTokens ?? Infinity;
+    assert(reused >= prompt, `The continued request read ${reused} cached tokens; the prompt it extends had ${prompt}`);
+    return true;
+  } finally { await runtime.dispose(); }
+}
+
 /** Loads, switches and switches back without Pi; the developer's catalog is untouched. */
 async function switchSuite(artifacts) {
   await ensureSippInstalled(); await build();
@@ -251,11 +275,12 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   try {
     const options = parseArgs(process.argv.slice(2));
     let passed = true;
-    if (options.suites.includes('tools') || options.suites.includes('repo')) {
+    if (['tools', 'repo', 'cache'].some(suite => options.suites.includes(suite))) {
       const prepared = await prepare(options.model, options.catalog);
       // Ordinary repository questions are a separate gate; transport controls cannot replace it.
       if (options.suites.includes('tools')) passed = await toolsSuite(prepared) && passed;
       if (options.suites.includes('repo')) passed = await repositorySuite(prepared) && passed;
+      if (options.suites.includes('cache')) passed = await cacheSuite(prepared) && passed;
     }
     if (options.suites.includes('switch')) passed = await switchSuite(options.artifacts) && passed;
     process.exitCode = passed ? 0 : 1;
