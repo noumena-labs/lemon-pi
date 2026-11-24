@@ -154,14 +154,17 @@ In the runtime (`src/runtime/sipp-warp.ts`), for requests that offer tools:
   size for each tool call. Above 16K tokens it also asks for a large file as a skeleton first:
   every constant, the state with all its fields, and every function as a one-line stub with a
   `STUB` comment, then one edit per stub (a tiny window's prompt says this instead). The note
-  goes on the last message, not the cached system prompt, and Pi never stores it.
+  goes on the last message, not the system prompt. Pi never stores it, so Warp sends it again
+  with the requests that extend this one, which keeps their prompts extending this one's (see
+  Limits).
 - **Replay cuts.** Pi sizes recent history at four characters a token, so its kept tail can fill
   the window by itself, and it skips a compaction that would cut into that tail. The largest
-  replayed texts are cut in the middle at line boundaries, for that request only, with a
-  `[Warp: …]` line naming the lines not repeated and saying the file itself is unchanged, so the
-  model does not take the cut for damage to the file. Earlier reasoning and the arguments of calls that already ran (file parts
-  that are on disk) go first, until a reply has three eighths of the window, room for the parts
-  the model writes; a tool result the model asked for is cut only until a reply has a quarter.
+  replayed texts are cut in the middle at line boundaries, for that request and the ones that
+  extend it, with a `[Warp: …]` line naming the lines not repeated and saying the file itself is
+  unchanged, so the model does not take the cut for damage to the file. Earlier reasoning and the
+  arguments of calls that already ran (file parts that are on disk) go first, until a reply has
+  three eighths of the window, room for the parts the model writes; a tool result the model
+  asked for is cut only until a reply has a quarter.
 - **Passes.** One response may take up to three Sipp runs. Reasoning that passes a third of
   the room is stopped and handed to a run without reasoning that acts on it. A run that loses
   its tool call runs again, asking for a part half the size of the last. Sipp streams text and
@@ -283,10 +286,17 @@ noted there.
 - One message larger than the window cannot be recovered: compaction summarises history,
   not the newest message. Pi's built-in tools cap their output well below a default window,
   so this needs a small `contextWindow` override to occur. It surfaces as Pi's overflow error.
-- Warp reuses the resident state of the live conversation by exact token prefix, so a turn
-  prefills only what was added since the last one; Pi reports those tokens as cache reads.
-  Settled branches are not kept (`warp.kv_cache_bytes: 0`), so returning to an older branch,
-  or a compaction that rewrites history, prefills again.
+- Warp keeps one live state: that of the last prompt it ran. A request that begins with that
+  whole prompt prefills only what follows it; Pi reports the rest as cache reads. For a model
+  with recurrent layers, such as Qwen3.8, that is the only reuse: a request that differs from
+  the last prompt anywhere, even in its last token, prefills from zero, and the state settles at
+  the end of the prompt, so the response is prefilled again with the request that replays it.
+  Warp's small-window notes and cuts are therefore sent again with the requests that extend
+  their own (`continuing()` in `src/runtime/sipp-warp.ts`). A pass that follows stopped
+  reasoning in the same response changes the last message and the reasoning setting, so it
+  prefills again. Settled branches are not kept (`warp.kv_cache_bytes: 0`), so a side request
+  such as a compaction summary, returning to an older branch, or a compaction that rewrites
+  history, prefills again.
 
 ## Verification
 

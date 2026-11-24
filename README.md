@@ -175,8 +175,8 @@ the shell, the download becomes Pi's startup model. Only public repositories are
   a sixth of a Windows desktop (WDDM) card, 2.67 GiB on a 16 GiB card, which refused a 13 GiB model
   outright. More reserve leaves room for other applications to grow; under WDDM, too little lets
   Windows page the model out when they do, which Sipp measured slowing decode 5-13x.
-- **`prefix-pool`** (default 0) sizes Warp's pool of settled prefix state. The live conversation
-  always reuses its resident prefix; a pool also keeps other branches, but at a large window Sipp's
+- **`prefix-pool`** (default 0) sizes Warp's pool of settled prefix state. A request that extends
+  the last prompt continues the live state; a pool also keeps other branches, but at a large window Sipp's
   automatic pool (`auto`) cut decode from ~75 to 15-40 tok/s on a 24 GiB card. **`gpu`** (CUDA
   ordinal) is the other load setting. Changing the pool or the
   GPU refits a fitted window; edits that do not change what is loaded (an ID, an unchanged reload)

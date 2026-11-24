@@ -163,6 +163,32 @@ it('states the output room on the final message of a small-window request that o
   await large.runtime.dispose();
 });
 
+it('sends a small-window request that extends the last one that request\'s notes again, so its prompt extends the last prompt', async () => {
+  const h = harness(declaring), options = { signal: new AbortController().signal, onEvent: vi.fn() };
+  h.prepareChat.mockResolvedValue({ inputTokens: 2864, outputTokens: 1, contextWindow: 8192, fits: true });
+  const sent = (call: number) => (h.chat.mock.calls[call]![0] as { messages: { role: string; content: string }[] }).messages;
+  const first: WarpRequest = { ...request, tools: [read], thinking: 'high' };
+  await h.runtime.generate(first, options);
+  const next: WarpRequest = { ...first, messages: [...first.messages,
+    { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'a.txt' } }] } as WarpRequest['messages'][number],
+    { role: 'toolResult', toolCallId: 'call-1', toolName: 'read', content: [{ type: 'text', text: 'contents' }], isError: false } as WarpRequest['messages'][number]] };
+  await h.runtime.generate(next, options);
+  // Everything the first request sent, its note included, opens the second; the new last message has its own note.
+  // The 8,192-token window is tiny, so the note states only the room (tiny windows' prompt holds the workflow).
+  expect(sent(0).at(-1)!.content).toMatch(/^again\n\n\[Room for this reply:/);
+  expect(sent(1).slice(0, sent(0).length)).toEqual(sent(0));
+  expect(sent(1).at(-1)!.content).toMatch(/^contents\n\n\[Room for this reply:/);
+  // A history that does not extend the last one, or one with other reasoning, is sent as Pi gave it.
+  const noted = (call: number) => sent(call).filter(message => message.content.includes('[Room for this reply:')).length;
+  const changed: WarpRequest = { ...next, messages: [{ role: 'user', content: [{ type: 'text', text: 'changed' }] }, ...next.messages.slice(1)] };
+  await h.runtime.generate(changed, options);
+  expect(sent(2)[1]!.content).toBe('changed');
+  expect(noted(2)).toBe(1);
+  await h.runtime.generate({ ...changed, messages: [...changed.messages, { role: 'user', content: [{ type: 'text', text: 'more' }] }], thinking: undefined }, options);
+  expect(noted(3)).toBe(1);
+  await h.runtime.dispose();
+});
+
 it('stops reasoning at a third of a small window\'s room and acts on it in a pass without reasoning', async () => {
   const h = harness(declaring), onEvent = vi.fn(), options = { signal: new AbortController().signal, onEvent };
   h.prepareChat.mockResolvedValue({ inputTokens: 2864, outputTokens: 1, contextWindow: 8192, fits: true });

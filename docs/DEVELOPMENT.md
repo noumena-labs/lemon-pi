@@ -50,6 +50,7 @@ model's size; a runaway crosses the 1.5 GiB floor well before the machine stalls
 ```sh
 npm run test:native                                   # tools and repo suites on the default model
 npm run test:native -- --suite tools --model <id>
+npm run test:native -- --suite cache --model <id>     # a request that extends the last one reads it from Warp's live state
 npm run test:native -- --suite switch --artifact a.uma --artifact b.uma
 npm run test:native -- --suite tools --catalog path/to/warp.json   # another catalog, e.g. a small model
 ```
@@ -58,6 +59,8 @@ npm run test:native -- --suite tools --catalog path/to/warp.json   # another cat
   one isolated Pi agent. Each scenario is capped at six agent turns; nothing retries automatically.
 - **repo**: unchanged repository questions ("Explain this repo."), three fresh processes each, graded
   on inspection, replay of the tool result into the next request, and grounded answers. Uses traces.
+- **cache**: in-process, a tool step whose request extends the last one; it must read at least the
+  whole last prompt from Warp's live state (`cacheHits`).
 - **switch**: in-process load of one artifact, switch to another and back, then release.
 
 Reports, fixtures and sessions stay under `.pi-warp/native-acceptance/` and
