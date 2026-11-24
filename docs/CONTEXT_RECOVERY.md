@@ -141,12 +141,12 @@ metadata is carried forward explicitly for extension-produced checkpoints.
 
 ## Small windows
 
-In a window of 32,768 tokens or less (`smallWindow()` in `src/provider/window-exhaustion.ts`)
+In a window of 32,768 tokens or less (`smallWindow()` in `src/provider/small-window.ts`)
 one reply can use up the whole window, and Pi's system prompt and tools alone can take a
 third of it. Stock recovery then stops the task: Pi compacts and retries once, finds nothing to
 compact when the history since the last checkpoint is one reply, and skips compaction without a
-message. Warp instead keeps the task moving, compacting aggressively and carrying the work
-forward. Larger windows keep everything above unchanged.
+message. Warp instead keeps each response within the window and keeps the checkpoint small.
+Larger windows keep everything above unchanged.
 
 In the runtime (`src/runtime/sipp-warp.ts`), for requests that offer tools:
 
@@ -163,8 +163,8 @@ In the runtime (`src/runtime/sipp-warp.ts`), for requests that offer tools:
   the room is stopped and handed to a run without reasoning that acts on it. A run that loses
   its tool call runs again, asking for a part half the size of the last. Sipp streams text and
   reasoning but returns a call only once it finishes, so a run whose output mostly never
-  streamed is a call the window cut off (`lostCall()`). The reasoning line in Pi shows a
-  `[Warp: …]` note for each.
+  streamed is a call the window cut off (`lostCall()`). Each shows as a `[Warp: …]` line in the
+  response's reasoning, which Pi keeps with it.
 - **Repeats.** Warp decodes greedily, and a checkpoint the summarizer has nothing to add to
   brings the same context back, so a task can loop between the same calls. Per session, Warp
   remembers the calls made from each context (call ids and replayed reasoning ignored). When a
@@ -180,10 +180,6 @@ In compaction (`src/provider/compaction.ts`):
   and next steps stay whole; the files hold what was done.
 - **Cut-off summaries.** When the shorter retry also reaches its output limit, the checkpoint is
   kept to its last complete line, with a note, rather than failing and stopping the task.
-- **Carried work.** When Pi's overflow recovery drops a reply that used up the window, the
-  checkpoint summarises that reply's work too, as unfinished, and the retry reasons less (none
-  where the model can turn it off, else its lowest level) until the prompt settles. Pi shows a
-  notice and a status line while reasoning is reduced.
 
 A call cut off at the limit cannot be recovered: Sipp does not return its text. When every pass
 of a response loses its call and the history since the last checkpoint is that one response,

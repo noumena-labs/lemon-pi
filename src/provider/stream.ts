@@ -13,8 +13,6 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
   let disposed = false;
   let runtimeDisposed = false;
   let compactionBlocked = false;
-  // Models whose retry after a reply used up a small window reasons less (undefined: no reasoning), until Pi settles.
-  const reducedReasoning = new Map<string, string | undefined>();
   let active: AbortController | undefined;
   let settled: Promise<void> = Promise.resolve();
 
@@ -73,9 +71,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         const configured = runtime.modelFor?.(model.id);
         if (runtime.modelFor && !configured) throw new Error(`Warp model ${model.id} is unavailable; use /warp config`);
         const capabilities = configured?.capabilities ?? runtime.capabilities;
-        const reduced = !summary && options.reasoning !== undefined && reducedReasoning.has(model.id);
-        const request = convertContext(context, model.id, capabilities, reduced ? { ...options, reasoning: reducedReasoning.get(model.id) as SimpleStreamOptions['reasoning'] } : options,
-          configured?.contextWindow ?? model.contextWindow);
+        const request = convertContext(context, model.id, capabilities, options);
         diagnosticTrace('warp-request', request, traceId);
         metrics = { model: model.id, engine: runtime.identity.engine, backend: runtime.identity.backend, startedAt: Date.now(), status: 'running' };
         state.start(metrics);
@@ -169,10 +165,6 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
     streamCompaction: (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) => generate(model, context, options, true),
     setCompactionBlocked: (blocked: boolean) => { compactionBlocked = blocked; },
     isCompactionBlocked: () => compactionBlocked,
-    /** Has the model's next requests reason at `level` (undefined: not at all) until `clearReducedReasoning`. */
-    reduceReasoning: (modelId: string, level: string | undefined) => { reducedReasoning.set(modelId, level); },
-    /** Restores every model's own reasoning; returns whether any was reduced. */
-    clearReducedReasoning: () => { const any = reducedReasoning.size > 0; reducedReasoning.clear(); return any; },
     state,
     /** Ends this session's streams; the runtime, and any loaded model, stays for the next session. */
     async detach() {

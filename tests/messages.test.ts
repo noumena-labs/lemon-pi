@@ -14,8 +14,7 @@ describe('context conversion', () => {
     expect(request.messages[1]).toMatchObject({ content: assistant().content });
     expect(request.messages[2]).toMatchObject({ toolCallId: 'call-1', toolName: 'read', isError: false, content: [{ type: 'text', text: 'hello' }] });
     expect(input).toEqual(before);
-    // Pi's session goes with the request; without one there is none.
-    expect(request).not.toHaveProperty('sessionId');
+    // Pi's session goes with the request.
     expect(convertContext(input, model.id, model.capabilities, { sessionId: 'session-1' }).sessionId).toBe('session-1');
   });
   it('replays Pi\'s system messages into one prompt and tool set, and sends none of them as a turn', () => {

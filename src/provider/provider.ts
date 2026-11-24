@@ -20,5 +20,5 @@ export function createWarpProvider(runtime: WarpRuntime, model?: WarpModel | (()
   provider.filterModels = catalog => catalog.filter(item => models().some(model => model.id === item.id));
   return { provider, state: streams.state, dispose: streams.dispose, detach: streams.detach,
     streamCompaction: streams.streamCompaction, setCompactionBlocked: streams.setCompactionBlocked,
-    isCompactionBlocked: streams.isCompactionBlocked, reduceReasoning: streams.reduceReasoning, clearReducedReasoning: streams.clearReducedReasoning };
+    isCompactionBlocked: streams.isCompactionBlocked };
 }

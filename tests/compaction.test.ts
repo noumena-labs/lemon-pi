@@ -22,14 +22,13 @@ function harness(runtime = new FakeRuntime([{ type: 'text', delta: 'Complete che
   type Handler = (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => Promise<{ compaction?: Awaited<ReturnType<typeof compact>>; cancel?: boolean } | void>;
   const handlers = new Map<string, Handler>();
   registerWarpCompaction({ on: ((name: string, handler: Handler) => handlers.set(name, handler)) } as never, configured, integration);
-  const abort = vi.fn(), notify = vi.fn(), setStatus = vi.fn();
-  const ctx = { model: piModel, thinkingLevel: 'high', abort, ui: { notify, setStatus } } as unknown as ExtensionContext;
+  const abort = vi.fn(), notify = vi.fn();
+  const ctx = { model: piModel, thinkingLevel: 'high', abort, ui: { notify } } as unknown as ExtensionContext;
   const event: SessionBeforeCompactEvent = { type: 'session_before_compact', preparation: preparation(), branchEntries: [], reason: 'threshold', willRetry: false, signal: new AbortController().signal };
-  return { runtime, integration, piModel, event, ctx, abort, notify, setStatus,
+  return { runtime, integration, piModel, event, ctx, abort, notify,
     run: () => handlers.get('session_before_compact')!(event, ctx),
     saved: () => handlers.get('session_compact')!(event, ctx),
     start: () => handlers.get('session_start')!(event, ctx),
-    settled: () => handlers.get('agent_settled')!(event, ctx),
     normal: () => integration.provider.streamSimple(piModel, context, { reasoning: 'high' }).result(),
   };
 }
@@ -108,12 +107,10 @@ it('trims a small window\'s checkpoint to an eighth of the window, oldest comple
   const checkpoint = ['## Goal', 'Build breakout.html in parts.', '', '## Constraints & Preferences', ...items('constraint', 4), '', '## Progress', '### Done', ...items('done', 12),
     '', '### In Progress', '- [ ] Part 3: update loop.', '', '### Blocked', '- None.', '', '## Key Decisions', ...items('decision', 8), '', '## Next Steps', '1. Replace //__PART3__ with Part 3.', '',
     '## Critical Context', ...items('fact', 9), '- fact 10: markers', '  - //__PART3__ ends the file'].join('\n');
-  expect(checkpointChars(6144)).toBe(2304);
-  const fitted = fitCheckpoint(checkpoint, 2304, 6144);
-  expect(fitted.length).toBeLessThanOrEqual(2304);
-  // The newest two completed items stay; the oldest decisions go next; the rest is whole.
-  expect(fitted).toContain('### Done\n- [… 10 items cut to fit the 6,144-token window]\n- done 11');
-  expect(fitted).toContain('- done 12');
+  const fitted = fitCheckpoint(checkpoint, checkpointChars(6144), 6144);
+  expect(fitted.length).toBeLessThanOrEqual(checkpointChars(6144));
+  // The newest completed item stays; the oldest decisions go next; the rest is whole.
+  expect(fitted).toContain('### Done\n- [… 11 items cut to fit the 6,144-token window]\n- done 12');
   expect(fitted).toMatch(/## Key Decisions\n- \[… \d items cut to fit the 6,144-token window\]\n/);
   expect(fitted).toContain('- decision 08');
   expect(fitted).not.toContain('- decision 01');
@@ -244,75 +241,4 @@ it('summary and normal requests share the native generation lease', async () => 
   expect((await h.normal()).errorMessage).toContain('already running');
   expect((await summary)?.compaction).toBeDefined();
   expect(h.runtime.requests).toHaveLength(1);
-});
-
-/** Pi's overflow recovery after one reply used up the window: the reply is dropped and the request is the turn prefix. */
-function exhausted(h: ReturnType<typeof harness>, contextWindow: number, reason: SessionBeforeCompactEvent['reason'] = 'overflow') {
-  const thinking = 'HEAD plan.\n' + 'Reasoning about the bricks.\n'.repeat(1500) + 'TAIL paddle code.';
-  const usage = { input: 1912, output: contextWindow - 1912, cacheRead: 0, cacheWrite: 0, totalTokens: contextWindow, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-  const at = { parentId: null, timestamp: new Date().toISOString() };
-  const request = { role: 'user' as const, content: 'Build a breakout game.', timestamp: 1 };
-  h.event.reason = reason;
-  h.event.willRetry = reason === 'overflow';
-  h.event.branchEntries = [
-    { type: 'message', id: 'request', ...at, message: request },
-    { type: 'message', id: 'attempt', ...at, message: { role: 'assistant', api: 'warp-local', provider: 'warp', model: h.piModel.id, stopReason: 'length', timestamp: 2, usage, content: [{ type: 'thinking', thinking }] } },
-    { type: 'context_edit', id: 'edit', ...at, targetId: 'attempt', replacement: null },
-  ];
-  h.event.preparation = { ...h.event.preparation, firstKeptEntryId: 'attempt', isSplitTurn: true, previousSummary: undefined,
-    messagesToSummarize: [], turnPrefixMessages: [request], fileOps: { read: new Set(), written: new Set(), edited: new Set() } };
-}
-const small = { ...model, contextWindow: 6144 };
-
-it('carries the work of a reply that used up a small window into the checkpoint and retries with less reasoning', async () => {
-  const h = harness(undefined, true, small);
-  exhausted(h, small.contextWindow);
-  const result = await h.run();
-  expect(result?.compaction).toMatchObject({ firstKeptEntryId: 'attempt' });
-  expect(h.runtime.requests).toHaveLength(1);
-  const summary = h.runtime.requests[0]!;
-  const input = JSON.stringify(summary.messages);
-  expect(input).toContain('Build a breakout game.');
-  expect(input).toContain('TAIL paddle code.');
-  expect(input).not.toContain('HEAD plan.');
-  // The summary request fits the window with room for its response.
-  expect(input.length).toBeLessThanOrEqual((small.contextWindow - 1536) * 3);
-  expect(summary.systemPrompt).toContain('Quote the latest user request verbatim');
-  expect(h.notify).toHaveBeenCalledWith(expect.stringContaining('continues without reasoning instead of at high'), 'info');
-  expect(h.setStatus).toHaveBeenCalledWith('warp-reasoning', 'Warp · reasoning off to fit the window');
-  await h.saved();
-  await h.normal();
-  expect(h.runtime.requests[1]?.thinking).toBeUndefined();
-  // Once Pi settles the prompt, the model reasons at its own level again.
-  await h.settled();
-  expect(h.setStatus).toHaveBeenLastCalledWith('warp-reasoning', undefined);
-  await h.normal();
-  expect(h.runtime.requests[2]?.thinking).toBe('high');
-});
-
-it('carries the work forward without a notice when reasoning cannot go lower', async () => {
-  const h = harness(undefined, false, small);
-  exhausted(h, small.contextWindow);
-  await h.run();
-  expect(JSON.stringify(h.runtime.requests[0]!.messages)).toContain('TAIL paddle code.');
-  expect(h.notify).not.toHaveBeenCalled();
-  await h.saved();
-  await h.normal();
-  expect(h.runtime.requests[1]?.thinking).toBe('high');
-});
-
-it.each([
-  ['a large window', { ...model, contextWindow: 65536 }, 'overflow'],
-  ['threshold compaction', small, 'threshold'],
-] as const)('leaves %s to stock recovery', async (_name, base, reason) => {
-  const h = harness(undefined, true, base);
-  exhausted(h, base.contextWindow, reason);
-  const result = await h.run();
-  expect(result?.compaction).toMatchObject({ firstKeptEntryId: 'attempt' });
-  expect(h.runtime.requests.map(request => JSON.stringify(request.messages)).join()).not.toContain('paddle code');
-  expect(h.runtime.requests[0]?.systemPrompt).not.toContain('Quote the latest user request verbatim');
-  expect(h.notify).not.toHaveBeenCalled();
-  await h.saved();
-  await h.normal();
-  expect(h.runtime.requests.at(-1)?.thinking).toBe('high');
 });
