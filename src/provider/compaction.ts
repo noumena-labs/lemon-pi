@@ -1,12 +1,15 @@
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
 import type { AssistantMessage } from '@earendil-works/pi-ai';
 import { compact, findCutPoint, sessionEntryToContextMessages } from '@earendil-works/pi-coding-agent';
-import type { ExtensionAPI, SessionBeforeCompactEvent } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, SessionBeforeCompactEvent, SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import type { WarpModel } from '../runtime/types.js';
 import type { createWarpProvider } from './provider.js';
 import { keepRecentTokens, reserveCeiling, responseReserve } from './models.js';
-import { charsPerToken, smallWindow } from './small-window.js';
+import { fileViewChars, renderFileView, touchedFiles } from './file-view.js';
+import { charsPerToken, smallWindow, tinyWindow } from './small-window.js';
+import { tinyCompaction } from './tiny-compaction.js';
+import { leastResultChars, requestChars, resultRoom } from './steps.js';
 
 class SummaryTokenLimit extends Error {}
 
@@ -123,10 +126,23 @@ export function checkpointChars(contextWindow: number): number {
   return keepRecentTokens(contextWindow) * charsPerToken;
 }
 
-const smallInstructions = ' Keep each item to one short line, and list only the latest 3 items under Done.';
+const smallInstructions = ' Keep each item to one short line, and list only the latest 3 items under Done. Under In Progress, list the functions of each file still to write or fill.';
+
+/**
+ * A small window's checkpoint section stating what each written or edited file holds on disk, so the next part is
+ * written against the file rather than the summary's memory of it (file-view.ts), in at most about `chars`.
+ * Pi's file lists cover only the history it summarizes, so the calls it keeps are read too. Empty when no file was written.
+ */
+function fileState(cwd: string, entries: readonly SessionEntry[], fileOps: SessionBeforeCompactEvent['preparation']['fileOps'], chars: number): string {
+  const view = renderFileView(cwd, [...new Set([...touchedFiles(entries), ...fileOps.written, ...fileOps.edited])], chars);
+  return view ? `
+
+## File State
+${view}` : '';
+}
 
 /** Pi owns boundaries and persistence; this hook owns only Warp's summary policy. */
-export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on'>, source: WarpModel | ((id: string) => WarpModel | undefined),
+export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on' | 'getActiveTools' | 'getAllTools'>, source: WarpModel | ((id: string) => WarpModel | undefined),
   integration: Pick<ReturnType<typeof createWarpProvider>, 'streamCompaction' | 'setCompactionBlocked' | 'isCompactionBlocked'>): void {
   pi.on('session_start', async () => { integration.setCompactionBlocked(false); });
   const resolve = (id: string) => typeof source === 'function' ? source(id) : source.id === id ? source : undefined;
@@ -143,6 +159,21 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on'>, source: War
       return { cancel: true };
     }
     try {
+      // A tiny window culls its history and writes most of its checkpoint itself (tiny-compaction.ts).
+      if (tinyWindow(model.contextWindow)) {
+        // A tiny window's request lists its history as steps and shows results only as room allows (steps.ts), so it
+        // grows only with the user's messages and the step lines. Pi's threshold counts the stored history instead;
+        // a checkpoint before the request is full shrinks nothing and drops what the model has read (two in one run
+        // left the next request larger than before). Full is when, beside the prompt, tools, file view and listed
+        // history, a third of the window for the reply leaves no room for even the least of a result.
+        if (event.reason === 'threshold') {
+          const view = renderFileView(ctx.cwd, touchedFiles(event.branchEntries), fileViewChars(model.contextWindow))?.length ?? 0;
+          const room = resultRoom(ctx.sessionManager.buildSessionProjection().messages, model.contextWindow, requestChars(pi, ctx) + view);
+          if (room >= leastResultChars(model.contextWindow)) return { cancel: true };
+        }
+        const preparation = preparationForModel(event, model);
+        return { compaction: await tinyCompaction({ ...event, preparation }, ctx.cwd, model, ctx.model, integration) };
+      }
       const preparation = preparationForModel(event, model);
       const small = smallWindow(model.contextWindow);
       // Pi does not inherit file lists from hook-produced checkpoints itself.
@@ -154,6 +185,9 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on'>, source: War
           if (Array.isArray(files)) for (const file of files) if (typeof file === 'string') target.add(file);
         }
       }
+      // The checkpoint's share of a small window holds the file state first, then the summary.
+      const state = small ? fileState(ctx.cwd, event.branchEntries, preparation.fileOps, Math.floor(checkpointChars(model.contextWindow) / 2)) : '';
+      const share = Math.max(0, checkpointChars(model.contextWindow) - state.length);
       for (let attempt = 0; attempt < 2; attempt++) {
         event.signal.throwIfAborted();
         const target = Math.max(1, Math.floor(Math.min(4000, responseReserve(model.contextWindow)) / (attempt + 1)));
@@ -181,7 +215,7 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on'>, source: War
           const prose = message.content.filter(block => block.type === 'text').map(block => block.text).join('');
           if (!prose.trim()) throw new Error('Summary generation returned no text');
           // A small window's checkpoint must leave the next reply room: it is trimmed to its share.
-          const fitted = small ? fitCheckpoint(prose, Math.floor(checkpointChars(model.contextWindow) / parts), model.contextWindow) : prose;
+          const fitted = small ? fitCheckpoint(prose, Math.floor(share / parts), model.contextWindow) : prose;
           if (message === response && fitted === prose) return responseStream;
           const events = createAssistantMessageEventStream();
           events.push({ type: 'done', reason: 'stop', message: { ...message, content: [{ type: 'text', text: fitted }] } });
@@ -192,7 +226,7 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on'>, source: War
           const result = await compact(attempt ? consolidating(preparation) : preparation, ctx.model, undefined, undefined, event.customInstructions,
             event.signal, model.capabilities.thinkingSwitchable ? 'off' : ctx.thinkingLevel, stream);
           event.signal.throwIfAborted();
-          return { compaction: result };
+          return { compaction: { ...result, summary: result.summary + state } };
         } catch (error) {
           if (!(error instanceof SummaryTokenLimit) || attempt === 1 || event.signal.aborted) throw error;
         }

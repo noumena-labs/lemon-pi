@@ -9,6 +9,12 @@ import { WarpRuntimeCoordinator } from '../runtime/coordinator.js';
 import { forgetResident, residentCoordinator } from '../runtime/residency.js';
 import { createWarpProvider } from './provider.js';
 import { registerWarpCompaction } from './compaction.js';
+import { registerFileCheck } from './file-check.js';
+import { registerLeanPrompt } from './lean-prompt.js';
+import { registerFileView } from './file-view.js';
+import { registerCulls } from './cull.js';
+import { registerStepLog } from './steps.js';
+import { registerCompletionGate } from './completion-gate.js';
 import { syncCompactionSettings } from './compaction-settings.js';
 import { inspectNativeReadiness } from '../runtime/readiness.js';
 import { activePiProcesses, markPiActive } from '../runtime/live-process.js';
@@ -63,6 +69,13 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
   const publish = () => pi.registerProvider(integration.provider);
   publish();
   registerWarpCompaction(pi, id => runtime.modelFor(id), integration);
+  registerFileCheck(pi, id => runtime.modelFor(id));
+  // Windows of 16K tokens or less work from disk (docs/CONTEXT_RECOVERY.md, "Tiny windows").
+  registerLeanPrompt(pi, id => runtime.modelFor(id));
+  registerFileView(pi, id => runtime.modelFor(id));
+  registerCulls(pi, id => runtime.modelFor(id));
+  registerStepLog(pi, id => runtime.modelFor(id));
+  registerCompletionGate(pi, id => runtime.modelFor(id));
 
   // A replaced session's context is stale; its status line and notices are best-effort.
   const setStatus = (ctx: ExtensionContext, text: string | undefined, key = 'warp') => { try { ctx.ui.setStatus(key, text); } catch { /* Session replaced. */ } };

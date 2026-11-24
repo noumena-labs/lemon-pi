@@ -4,6 +4,7 @@ import type { WarpRuntime } from '../runtime/types.js';
 import type { GenerationMetrics } from '../telemetry/metrics.js';
 import { MetricsState } from '../telemetry/state.js';
 import { convertContext } from './messages.js';
+import { tinyWindow } from './small-window.js';
 import { ContentStream } from './content-stream.js';
 import { randomUUID } from 'node:crypto';
 import { diagnosticTrace } from '../telemetry/trace.js';
@@ -71,7 +72,7 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         const configured = runtime.modelFor?.(model.id);
         if (runtime.modelFor && !configured) throw new Error(`Warp model ${model.id} is unavailable; use /warp config`);
         const capabilities = configured?.capabilities ?? runtime.capabilities;
-        const request = convertContext(context, model.id, capabilities, options);
+        const request = convertContext(context, model.id, capabilities, options, tinyWindow(configured?.contextWindow ?? model.contextWindow));
         diagnosticTrace('warp-request', request, traceId);
         metrics = { model: model.id, engine: runtime.identity.engine, backend: runtime.identity.backend, startedAt: Date.now(), status: 'running' };
         state.start(metrics);

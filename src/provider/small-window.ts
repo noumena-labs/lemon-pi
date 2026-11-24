@@ -11,6 +11,17 @@ export function smallWindow(contextWindow: number): boolean {
   return contextWindow <= smallWindowTokens;
 }
 
+/**
+ * Windows at or below this are too small to hold the code a task has written, so Warp works them from disk instead:
+ * a lean prompt, a view of each written file every request, history culled to references, and a check before the
+ * model finishes (docs/CONTEXT_RECOVERY.md, "Tiny windows").
+ */
+export const tinyWindowTokens = 16384;
+
+export function tinyWindow(contextWindow: number): boolean {
+  return contextWindow <= tinyWindowTokens;
+}
+
 /** Characters a token of a small window's model covers: about 2.8 measured on code and prose, rounded up. */
 export const charsPerToken = 3;
 

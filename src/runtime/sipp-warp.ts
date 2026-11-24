@@ -7,7 +7,7 @@ import { namedEffort } from './uma.js';
 import { createClient, gpuInfo, loadSipp, memoryBreakdown, sessionFixes, warpRuntimeConfig, type GpuInfo, type SippNative } from './sipp.js';
 import { assertWeightsFit } from './fitting.js';
 import { diagnosticTrace } from '../telemetry/trace.js';
-import { charsPerToken, lostCall, reducedReasoning, smallWindow } from '../provider/small-window.js';
+import { charsPerToken, lostCall, reducedReasoning, smallWindow, tinyWindow } from '../provider/small-window.js';
 export type SippModule = Pick<SippNative, 'SippClient' | 'Endpoint' | 'getActiveBackend' | 'backendObservabilityJson' | 'warpDeviceBudget'>;
 /** What a runtime reports to its owner: the window a load fitted, for a configuration whose window was pending. */
 export interface WarpRuntimeHooks { onFitted?(contextWindow: number): void }
@@ -50,39 +50,48 @@ const count = (value: number) => value.toLocaleString('en-US');
 function lostNote(lost: number, tokens: number): string {
   const attempts = lost > 1 ? `Your previous ${count(lost)} attempts at this response were each cut off while writing a tool call that did not fit (the last after ${count(tokens)} output tokens), and the calls were lost.`
     : `Your previous attempt at this response was cut off after ${count(tokens)} output tokens while writing a tool call that did not fit, and the call was lost.`;
-  return `[${attempts} Write a smaller part this time: end it at the size below, even in the middle of a function, and continue it in the next call.]`;
+  return `[${attempts} Write less in one call this time: a skeleton with stubs, or fill a stub in two steps by moving part of it into a new helper stub.]`;
 }
 /** Characters in a typical line of code, to state a part's size in lines. */
 const lineChars = 40;
 /**
  * The chat with its output room stated on the final user or tool message. Sipp returns a tool call only once it
  * finishes, so a call the window cuts off is lost whole; a model that knows its room, and a part size, can write
- * in parts. An earlier pass's reasoning and lost call are stated first. The notes stay off the system prompt, the
- * cached prefix, and Pi never stores them.
+ * a skeleton and fill it a stub at a time. A tiny window's prompt already describes that (lean-prompt.ts), so it is
+ * told only its room. An earlier pass's reasoning and lost call are stated first. The notes stay off the system
+ * prompt, the cached prefix, and Pi never stores them.
  */
-function withOutputLimit<T extends { messages: ChatMessage[] }>(input: T, room: number, carried: Carried = {}): T {
+function withOutputLimit<T extends { messages: ChatMessage[] }>(input: T, room: number, window: number, carried: Carried = {}): T {
   const last = input.messages.at(-1)!;
   // Each lost call halves the part asked for, so a pass after one differs from the last and asks for less.
-  const part = Math.max(1, Math.floor(room / 2 ** (1 + (carried.lost ?? 0))));
+  const part = Math.max(1, Math.floor(room / 2 ** (1 + (carried.lost ?? 0)))), lines = Math.max(1, Math.round(part * charsPerToken / lineChars));
   const notes = [
     ...(carried.tried?.length ? [`[This exact context came up before in this session, and each step taken from it led back here:\n${carried.tried.map(call => `- ${call}`).join('\n')}\nRepeating one of them will loop again. Take a different step toward the task, or stop if it is done.]`] : []),
     ...(carried.reasoning ? [`[Your reasoning for this response so far, stopped to leave room for the answer. Act on it now, without reasoning again:\n<reasoning>\n${carried.reasoning}\n</reasoning>]`] : []),
     ...(carried.lostTokens ? [lostNote(carried.lost ?? 1, carried.lostTokens)] : []),
-    `[Output limit: this response has room for about ${count(room)} tokens (about ${count(room * charsPerToken)} characters), counting reasoning and tool-call arguments. A tool call cut off at the limit is lost entirely, so keep each call under about ${count(part)} tokens (about ${count(Math.max(1, Math.round(part * charsPerToken / lineChars)))} lines of code): write a large file in parts. Write the first part ending with a unique marker comment, then call edit to replace the marker with the next part plus the marker, and repeat until the file is complete.]`,
+    tinyWindow(window)
+      ? `[Room for this reply: about ${count(room)} tokens; keep each tool call under about ${count(part)} tokens (about ${count(lines)} lines). A call cut off at the limit is lost whole.]`
+      : `[Output limit: this response has room for about ${count(room)} tokens (about ${count(room * charsPerToken)} characters), counting reasoning and tool-call arguments. A tool call cut off at the limit is lost entirely, so keep each call under about ${count(part)} tokens (about ${count(lines)} lines of code). For a larger file, first write a skeleton: every constant, the state with all its fields, and every function as a one-line stub with its parameters and a STUB comment saying what it does; then replace one stub per edit with the whole function.]`,
   ];
   return { ...input, messages: [...input.messages.slice(0, -1), { ...last, content: `${last.content}\n\n${notes.join('\n\n')}` }] };
 }
-/** The share of a small window a response needs to work in: a quarter. */
+/** The share of a small window a response needs to work in at all: a quarter. */
 const smallWindowShare = 4;
+/**
+ * The room a response needs to write a part whole, in eighths of a small window: at 6,144 tokens the model writes
+ * parts of 1,500 to 2,000 tokens, ignoring smaller sizes it is asked for.
+ */
+const partEighths = 3;
 /** Characters cut beyond a deficit, for the marker and the count's error. */
 const cutSlack = 300;
 /** Characters a cut text keeps at least, to show what it was. */
 const keptChars = 600;
 type Path = readonly (string | number)[];
+type Replayed = 'result' | 'argument' | 'reasoning';
 /** The text an earlier turn replays that can be cut: a tool result, a call's string arguments, its reasoning. */
-function replayedTexts(messages: readonly ChatMessage[]): { message: number; path: Path; text: string; kind: 'result' | 'argument' | 'reasoning' }[] {
+function replayedTexts(messages: readonly ChatMessage[]): { message: number; path: Path; text: string; kind: Replayed }[] {
   const found: ReturnType<typeof replayedTexts> = [];
-  const walk = (message: number, value: unknown, path: Path, kind: 'result' | 'argument' | 'reasoning') => {
+  const walk = (message: number, value: unknown, path: Path, kind: Replayed) => {
     if (typeof value === 'string') found.push({ message, path, text: value, kind });
     else if (Array.isArray(value)) value.forEach((item, at) => walk(message, item, [...path, at], kind));
     else if (value && typeof value === 'object') for (const [key, item] of Object.entries(value)) walk(message, item, [...path, key], kind);
@@ -101,12 +110,12 @@ function replaced(value: unknown, path: Path, text: string): unknown {
   return copy;
 }
 /**
- * The chat with the largest text an earlier turn replays (a tool result, a call's argument such as a file part
- * already written, or reasoning) cut in the middle by about `chars`, at line boundaries, with a marker naming
- * what was cut. Undefined when nothing is long enough to cut.
+ * The chat with the largest text of the given kinds an earlier turn replays (a tool result, a call's argument such
+ * as a file part already written, or reasoning) cut in the middle by about `chars`, at line boundaries, with a
+ * marker naming what was cut. Undefined when nothing is long enough to cut.
  */
-function withReplayCut<T extends { messages: ChatMessage[] }>(input: T, chars: number, window: number): { input: T; cut: { message: number; path: Path; lines: [number, number]; chars: number } } | undefined {
-  const target = replayedTexts(input.messages).filter(found => found.text.length > keptChars).sort((a, b) => b.text.length - a.text.length)[0];
+function withReplayCut<T extends { messages: ChatMessage[] }>(input: T, chars: number, window: number, kinds: readonly Replayed[]): { input: T; cut: { message: number; path: Path; lines: [number, number]; chars: number } } | undefined {
+  const target = replayedTexts(input.messages).filter(found => kinds.includes(found.kind) && found.text.length > keptChars).sort((a, b) => b.text.length - a.text.length)[0];
   if (!target) return undefined;
   const content = target.text;
   const kept = Math.max(keptChars, content.length - Math.ceil(chars));
@@ -119,9 +128,10 @@ function withReplayCut<T extends { messages: ChatMessage[] }>(input: T, chars: n
   const line = (at: number) => content.slice(0, at).split('\n').length;
   const lines: [number, number] = [line(start), line(end) - 1];
   const room = `to leave room in the ${count(window)}-token window`;
-  const marker = target.kind === 'result' ? `[… lines ${count(lines[0])}–${count(lines[1])} of this result (${count(end - start)} characters) cut ${room}; read a smaller range, or search, to see them]\n`
-    : target.kind === 'argument' ? `[… lines ${count(lines[0])}–${count(lines[1])} of this argument (${count(end - start)} characters) cut ${room}; the call already ran, so read the file to see them]\n`
-    : `[… ${count(end - start)} characters of this reasoning cut ${room}]\n`;
+  // Worded so the model cannot take a cut for damage to the file.
+  const marker = target.kind === 'result' ? `[Warp: lines ${count(lines[0])}–${count(lines[1])} of this earlier result are not repeated here ${room}; the file itself is unchanged, so read that range again if you need it]\n`
+    : target.kind === 'argument' ? `[Warp: lines ${count(lines[0])}–${count(lines[1])} of this earlier call are not repeated here ${room}; the call ran and the file on disk is complete]\n`
+    : `[Warp: ${count(end - start)} characters of this earlier reasoning are not repeated here ${room}]\n`;
   const messages = input.messages.map((message, at) => at === target.message ? replaced(message, target.path, content.slice(0, start) + marker + content.slice(end)) as ChatMessage : message);
   return { input: { ...input, messages }, cut: { message: target.message, path: target.path, lines, chars: end - start } };
 }
@@ -268,20 +278,23 @@ export class SippWarpRuntime implements WarpRuntime {
       carried.tried = key ? this.tried.get(key) : undefined;
       // The room left once the notes are in place, measured with the window as the stated room: never a shorter number.
       const measure = async (chat: typeof input) => {
-        const budget = await this.client!.prepareChat(withOutputLimit(chat, window, carried), { endpoint: this.endpoint, maxTokens: 1 }); guard();
+        const budget = await this.client!.prepareChat(withOutputLimit(chat, window, window, carried), { endpoint: this.endpoint, maxTokens: 1 }); guard();
         return budget.contextWindow - budget.inputTokens;
       };
       // What earlier turns replay can leave a response no room: Pi keeps recent calls and results whole, sized at 4
-      // characters a token. The largest of those texts are cut in the middle, for this request only, until a response
-      // has a quarter of the window, and the model is told which lines to read again if it needs them. A response
-      // with less room than that runs as it is, and an input that outgrows the window goes to Sipp to refuse for
-      // Pi's overflow recovery.
-      const least = Math.floor(window / smallWindowShare);
+      // characters a token, and skips a compaction that would cut into them. The largest texts are cut in the middle,
+      // for this request only, and the model is told which lines to read again if it needs them. Earlier reasoning
+      // and the arguments of calls that already ran, whose files are on disk, go first, until a response has room
+      // for a whole part; a result the model asked for is cut only until a response has a quarter of the window. A
+      // response with less room than that runs as it is, and an input that outgrows the window goes to Sipp to
+      // refuse for Pi's overflow recovery.
+      const least = Math.floor(window / smallWindowShare), wanted = Math.floor(window * partEighths / 8);
       let fitted = input, room = await measure(fitted);
-      for (let cuts = 0; room < least && cuts < 4; cuts++) {
-        const cut = withReplayCut(fitted, (least - room) * charsPerToken + cutSlack, window);
+      for (let cuts = 0; room < wanted && cuts < 6; cuts++) {
+        const cut = withReplayCut(fitted, (wanted - room) * charsPerToken + cutSlack, window, ['reasoning', 'argument'])
+          ?? (room < least ? withReplayCut(fitted, (least - room) * charsPerToken + cutSlack, window, ['result']) : undefined);
         if (!cut) break;
-        diagnosticTrace('small-window-cut', { deficit: least - room, cut: cut.cut }, traceId);
+        diagnosticTrace('small-window-cut', { room, cut: cut.cut }, traceId);
         fitted = cut.input;
         room = await measure(fitted);
       }
@@ -299,7 +312,7 @@ export class SippWarpRuntime implements WarpRuntime {
         const base = pass === 0 || !reduced ? fitted : { ...this.chatInput({ ...request, thinking: reduced.level }), messages: fitted.messages };
         if (pass > 0) room = Math.max(1, await measure(base));
         const reasoningBudget = pass === 0 && reduced ? Math.floor(room / reasoningShare) : undefined;
-        const run = await this.complete(withOutputLimit(base, room, carried), limit(room), request.temperature, guard, onEvent, traceId, reasoningBudget);
+        const run = await this.complete(withOutputLimit(base, room, window, carried), limit(room), request.temperature, guard, onEvent, traceId, reasoningBudget);
         if (pass === smallWindowPasses - 1 || (!run.reasoningStopped && !run.lostTokens)) {
           if (key) this.remember(key, run.calls);
           return run.result;

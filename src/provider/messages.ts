@@ -1,6 +1,7 @@
 import { getCurrentSystemPrompt, getCurrentTools, type Message, type SimpleStreamOptions, type SystemMessage, type TranscriptContext } from '@earendil-works/pi-ai';
 import type { WarpCapabilities, WarpContent, WarpMessage, WarpRequest } from '../runtime/types.js';
 import { convertTools } from './tools.js';
+import { leanTools } from './lean-prompt.js';
 
 // Pi's own wording, so a Warp model reads an omitted image the way Pi's other text-only models do.
 const userImagePlaceholder = '(image omitted: model does not support images)';
@@ -50,10 +51,12 @@ export function convertMessages(context: TranscriptContext, capabilities: WarpCa
   });
 }
 
-export function convertContext(context: TranscriptContext, model: string, capabilities: WarpCapabilities, options: SimpleStreamOptions = {}): WarpRequest {
+export function convertContext(context: TranscriptContext, model: string, capabilities: WarpCapabilities, options: SimpleStreamOptions = {}, lean = false): WarpRequest {
   if (options.toolChoice !== undefined && options.toolChoice !== 'auto' && options.toolChoice !== 'none') throw new Error('Unsupported tool choice: Sipp supports auto and none only');
   // Pi chooses between auto and none; none means the model is offered nothing to call.
-  const tools = options.toolChoice === 'none' ? [] : convertTools(getCurrentTools(context.messages));
+  // A tiny window declares Pi's built-in tools briefly (lean-prompt.ts).
+  const declared = options.toolChoice === 'none' ? [] : convertTools(getCurrentTools(context.messages));
+  const tools = lean ? leanTools(declared) : declared;
   if (tools.length && !capabilities.tools) throw new Error('Unsupported capability: runtime does not expose structured tools. This UMA artifact declares no tool-call family ([model] chat in its forge.toml); rebake it with one, or use npm run dev -- --safe-mode for text chat.');
   if (options.reasoning && !capabilities.thinking) throw new Error('Unsupported capability: reasoning');
   if (options.temperature !== undefined && (!Number.isFinite(options.temperature) || options.temperature < 0)) throw new Error('temperature must be finite and nonnegative');

@@ -139,8 +139,9 @@ it('states the output room on the final message of a small-window request that o
   await h.runtime.generate({ ...request, tools: [read] }, options);
   const sent = (call: number) => (h.chat.mock.calls[call]![0] as { messages: { role: string; content: string }[] }).messages;
   // Measured with the note in place, the window standing in for the room.
-  expect((h.prepareChat.mock.calls[0]![0] as { messages: { content: string }[] }).messages.at(-1)!.content).toContain('room for about 8,192 tokens');
-  expect(sent(0).at(-1)!.content).toMatch(/^again\n\n\[Output limit: this response has room for about 5,328 tokens \(about 15,984 characters\)/);
+  expect((h.prepareChat.mock.calls[0]![0] as { messages: { content: string }[] }).messages.at(-1)!.content).toContain('Room for this reply: about 8,192 tokens');
+  // A tiny window's prompt describes the skeleton workflow, so its note states only the room.
+  expect(sent(0).at(-1)!.content).toBe(`again\n\n[Room for this reply: about 5,328 tokens; keep each tool call under about 2,664 tokens (about 200 lines). A call cut off at the limit is lost whole.]`);
   expect(sent(0).slice(0, -1).map(message => message.content)).toEqual(['system', 'hello', 'hi']);
   expect((h.chat.mock.calls[0]![1] as { maxTokens: number }).maxTokens).toBe(5328);
   // No tools (a summary), a chat that ends on an assistant message: no note.
@@ -149,6 +150,12 @@ it('states the output room on the final message of a small-window request that o
   await h.runtime.generate({ ...request, tools: [read], messages: request.messages.slice(0, 2) }, options);
   expect(sent(2).at(-1)!.content).toBe('hi');
   await h.runtime.dispose();
+  // A small window above 16K tokens is told how to write a large file too.
+  const small = harness({ ...declaring, model: { ...declaring.model, contextWindow: 24576 } });
+  small.prepareChat.mockResolvedValue({ inputTokens: 2864, outputTokens: 1, contextWindow: 24576, fits: true });
+  await small.runtime.generate({ ...request, tools: [read] }, options);
+  expect((small.chat.mock.calls[0]![0] as { messages: { content: string }[] }).messages.at(-1)!.content).toBe('again\n\n[Output limit: this response has room for about 21,712 tokens (about 65,136 characters), counting reasoning and tool-call arguments. A tool call cut off at the limit is lost entirely, so keep each call under about 10,856 tokens (about 814 lines of code). For a larger file, first write a skeleton: every constant, the state with all its fields, and every function as a one-line stub with its parameters and a STUB comment saying what it does; then replace one stub per edit with the whole function.]');
+  await small.runtime.dispose();
   // A large window is left as it was.
   const large = harness({ ...declaring, model: { ...declaring.model, contextWindow: 65536 } });
   await large.runtime.generate({ ...request, tools: [read] }, options);
@@ -178,7 +185,7 @@ it('stops reasoning at a third of a small window\'s room and acts on it in a pas
   expect(kept.length).toBeGreaterThanOrEqual(5328); expect(kept.length).toBeLessThan(5328 + chunk.length);
   expect(streamed.at(-1)).toContain('[Warp: reasoning stopped at about 1,776 tokens, a third of the room this 8,192-token window leaves');
   expect(second.messages.at(-1)!.content).toBe(`again\n\n[Your reasoning for this response so far, stopped to leave room for the answer. Act on it now, without reasoning again:\n<reasoning>\n${kept}\n</reasoning>]\n\n`
-    + '[Output limit: this response has room for about 5,328 tokens (about 15,984 characters), counting reasoning and tool-call arguments. A tool call cut off at the limit is lost entirely, so keep each call under about 2,664 tokens (about 200 lines of code): write a large file in parts. Write the first part ending with a unique marker comment, then call edit to replace the marker with the next part plus the marker, and repeat until the file is complete.]');
+    + '[Room for this reply: about 5,328 tokens; keep each tool call under about 2,664 tokens (about 200 lines). A call cut off at the limit is lost whole.]');
   expect(onEvent).toHaveBeenCalledWith({ type: 'tool-call', id: 'call-1', name: 'read', arguments: { path: 'index.html' } });
   // Reasoning that finishes within its budget, and a request without reasoning, take one pass.
   h.chat.mockClear();
@@ -196,9 +203,9 @@ it('runs a small-window pass again when the window cut off its tool call, up to 
   expect(result.stopReason).toBe('stop');
   expect(h.chat).toHaveBeenCalledTimes(2);
   expect((h.chat.mock.calls[1]![0] as { messages: { content: string }[] }).messages.at(-1)!.content)
-    .toContain('again\n\n[Your previous attempt at this response was cut off after 3,047 output tokens while writing a tool call that did not fit, and the call was lost. Write a smaller part this time: end it at the size below, even in the middle of a function, and continue it in the next call.]\n\n[Output limit:');
+    .toContain('again\n\n[Your previous attempt at this response was cut off after 3,047 output tokens while writing a tool call that did not fit, and the call was lost. Write less in one call this time: a skeleton with stubs, or fill a stub in two steps by moving part of it into a new helper stub.]\n\n[Room for this reply:');
   // The part asked for halves with each lost call: a quarter of the room, then an eighth.
-  expect((h.chat.mock.calls[1]![0] as { messages: { content: string }[] }).messages.at(-1)!.content).toContain('keep each call under about 1,273 tokens (about 95 lines of code)');
+  expect((h.chat.mock.calls[1]![0] as { messages: { content: string }[] }).messages.at(-1)!.content).toContain('keep each tool call under about 1,273 tokens (about 95 lines)');
   expect(onEvent).toHaveBeenCalledWith({ type: 'thinking', delta: '\n\n[Warp: a tool call of about 3,047 tokens did not fit this 8,192-token window and was lost; writing it again in a smaller part.]\n' });
   // A line of text before the call does not hide it: most of the output never streamed.
   h.chat.mockClear();
@@ -215,7 +222,7 @@ it('runs a small-window pass again when the window cut off its tool call, up to 
   expect(h.chat).toHaveBeenCalledTimes(3);
   expect((h.chat.mock.calls[2]![0] as { messages: { content: string }[] }).messages.at(-1)!.content)
     .toContain('[Your previous 2 attempts at this response were each cut off while writing a tool call that did not fit (the last after 3,047 output tokens), and the calls were lost.');
-  expect((h.chat.mock.calls[2]![0] as { messages: { content: string }[] }).messages.at(-1)!.content).toContain('keep each call under about 636 tokens (about 48 lines of code)');
+  expect((h.chat.mock.calls[2]![0] as { messages: { content: string }[] }).messages.at(-1)!.content).toContain('keep each tool call under about 636 tokens (about 48 lines)');
   h.chat.mockClear();
   h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () { yield { kind: 'thinking', text: 'x'.repeat(9000) }; })(),
     response: Promise.resolve({ text: '', thinking: 'x'.repeat(9000), toolCalls: [], finishReason: 'length', usage: { outputTokens: 3047 } }) }));
@@ -241,7 +248,7 @@ it('tells a small-window request whose context repeats an earlier one of its ses
   expect(last(0)).not.toContain('came up before');
   // The same context again: the note lists the call made from it, and Pi sees that said.
   await h.runtime.generate(again, options);
-  expect(last(1)).toMatch(/\n\n\[This exact context came up before in this session, and each step taken from it led back here:\n- bash \{"command":"sed -n '28,40p' _smoke\.js"\}\nRepeating one of them will loop again\. Take a different step toward the task, or stop if it is done\.\]\n\n\[Output limit:/);
+  expect(last(1)).toMatch(/\n\n\[This exact context came up before in this session, and each step taken from it led back here:\n- bash \{"command":"sed -n '28,40p' _smoke\.js"\}\nRepeating one of them will loop again\. Take a different step toward the task, or stop if it is done\.\]\n\n\[Room for this reply:/);
   expect(onEvent).toHaveBeenCalledWith({ type: 'thinking', delta: '[Warp: this context repeats an earlier one of this session exactly, so the model is told the step it took from here before.]\n\n' });
   // Every call made from that context is listed, once each.
   await h.runtime.generate(looping, options);
@@ -271,12 +278,14 @@ it('cuts the largest tool result of a small-window request until a response has 
   const result = sent.messages.find(message => message.role === 'tool')!.content;
   expect(result.startsWith('line 1: ')).toBe(true);
   expect(result).toContain('line 135: ');
-  expect(result).toMatch(/\n\[… lines (\d+)–(\d+) of this result \([\d,]+ characters\) cut to leave room in the 6,144-token window; read a smaller range, or search, to see them\]\nline \d+: /);
+  expect(result).toMatch(/\n\[Warp: lines (\d+)–(\d+) of this earlier result are not repeated here to leave room in the 6,144-token window; the file itself is unchanged, so read that range again if you need it\]\nline \d+: /);
   const [, first, last] = /lines (\d+)–(\d+)/.exec(result)!;
   expect(result).toContain(`line ${Number(first) - 1}: `); expect(result).not.toContain(`line ${first}: `);
   expect(result).not.toContain(`line ${last}: `); expect(result).toContain(`line ${Number(last) + 1}: `);
-  // The response now has at least a quarter of the window, and the rest of the request is as Pi sent it.
+  // The response now has a quarter of the window, and no more: the model asked for this result. The rest of the
+  // request is as Pi sent it.
   expect((h.chat.mock.calls[0]![1] as { maxTokens: number }).maxTokens).toBeGreaterThanOrEqual(1536);
+  expect((h.chat.mock.calls[0]![1] as { maxTokens: number }).maxTokens).toBeLessThan(2304);
   expect(sent.messages.map(message => message.role)).toEqual(['system', 'user', 'assistant', 'tool']);
   expect(h.chat).toHaveBeenCalledTimes(1);
   // With nothing to cut, a request without that room runs as it is, with no notes and no passes.
@@ -452,16 +461,17 @@ it('cuts the file parts earlier calls replay when they leave a small-window resp
     { role: 'toolResult', toolCallId: 'call-2', toolName: 'edit', content: [{ type: 'text', text: 'Successfully replaced 1 block(s) in breakout.html.' }], isError: false }] };
   await h.runtime.generate(writing, options);
   const sent = h.chat.mock.calls[0]![0] as Chat;
-  expect((h.chat.mock.calls[0]![1] as { maxTokens: number }).maxTokens).toBeGreaterThanOrEqual(1536);
+  // Calls that already ran are cut until a response has room for a whole part: three eighths of the window.
+  expect((h.chat.mock.calls[0]![1] as { maxTokens: number }).maxTokens).toBeGreaterThanOrEqual(2304);
   const [write, edit] = [sent.messages[2]!.toolCalls![0]!.arguments, sent.messages[4]!.toolCalls![0]!.arguments];
   const newText = (edit.edits as { oldText: string; newText: string }[])[0]!;
   // The cut parts keep their start and their end marker, and say the call ran; the rest of each call is intact.
   for (const text of [write.content as string, newText.newText]) {
-    expect(text).toMatch(/\n\[… lines \d+–\d+ of this argument \([\d,]+ characters\) cut to leave room in the 6,144-token window; the call already ran, so read the file to see them\]\n/);
+    expect(text).toMatch(/\n\[Warp: lines \d+–\d+ of this earlier call are not repeated here to leave room in the 6,144-token window; the call ran and the file on disk is complete\]\n/);
     expect(text).toMatch(/^\/\/ (head|logic) 1: /); expect(text).toMatch(/\/\/ __PART\d__$/);
   }
   expect(write.path).toBe('breakout.html'); expect(newText.oldText).toBe('// __PART2__');
   // Pi's own messages are untouched.
-  expect(((writing.messages[1]!.content as unknown as { arguments: { content: string } }[])[0]!).arguments.content).not.toContain('[…');
+  expect(((writing.messages[1]!.content as unknown as { arguments: { content: string } }[])[0]!).arguments.content).not.toContain('[Warp:');
   await h.runtime.dispose();
 });
