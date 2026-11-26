@@ -2,6 +2,7 @@ import { getCurrentSystemPrompt, getCurrentTools, type Message, type SimpleStrea
 import type { WarpCapabilities, WarpContent, WarpMessage, WarpRequest } from '../runtime/types.js';
 import { convertTools } from './tools.js';
 import { leanTools } from './lean-prompt.js';
+import { replayedReasoningChars } from './small-window.js';
 
 // Pi's own wording, so a Warp model reads an omitted image the way Pi's other text-only models do.
 const userImagePlaceholder = '(image omitted: model does not support images)';
@@ -25,9 +26,12 @@ function textOnly(content: readonly { type: string; text?: string }[], placehold
  * History as a Warp model reads it. An aborted or failed turn is incomplete, so it is left out and the model
  * resumes from the last finished one. Another model's reasoning is kept as text, and opaque signatures and
  * provider metadata, which no Warp model can use, are dropped. System messages carry the prompt and tools,
- * which Sipp takes separately: convertContext replays them.
+ * which Sipp takes separately: convertContext replays them. A tiny window (`leanWindow`, its size) replays a reply's
+ * reasoning only when it is short (small-window.ts): the reply needs the room, but a prompt without the reasoning the
+ * last one led into does not extend it, and Warp then prefills it from the start.
  */
-export function convertMessages(context: TranscriptContext, capabilities: WarpCapabilities, model?: string): WarpMessage[] {
+export function convertMessages(context: TranscriptContext, capabilities: WarpCapabilities, model?: string, leanWindow?: number): WarpMessage[] {
+  const reasoningChars = leanWindow === undefined ? Infinity : replayedReasoningChars(leanWindow);
   const conversation = context.messages.filter((message): message is Exclude<Message, SystemMessage> =>
     message.role !== 'system' && (message.role !== 'assistant' || (message.stopReason !== 'error' && message.stopReason !== 'aborted')));
   return conversation.map((message): WarpMessage => {
@@ -42,7 +46,7 @@ export function convertMessages(context: TranscriptContext, capabilities: WarpCa
     return { role: 'assistant', content: message.content.flatMap((block): WarpContent[] => {
       if (block.type === 'text') return [{ type: 'text', text: block.text }];
       if (block.type === 'thinking') {
-        if (block.redacted || !block.thinking?.trim()) return [];
+        if (block.redacted || !block.thinking?.trim() || block.thinking.length > reasoningChars) return [];
         return [reasons ? { type: 'thinking', thinking: block.thinking } : { type: 'text', text: block.thinking }];
       }
       if (!capabilities.tools) throw new Error('Unsupported input capability: tool calls');
@@ -51,18 +55,18 @@ export function convertMessages(context: TranscriptContext, capabilities: WarpCa
   });
 }
 
-export function convertContext(context: TranscriptContext, model: string, capabilities: WarpCapabilities, options: SimpleStreamOptions = {}, lean = false): WarpRequest {
+export function convertContext(context: TranscriptContext, model: string, capabilities: WarpCapabilities, options: SimpleStreamOptions = {}, leanWindow?: number): WarpRequest {
   if (options.toolChoice !== undefined && options.toolChoice !== 'auto' && options.toolChoice !== 'none') throw new Error('Unsupported tool choice: Sipp supports auto and none only');
   // Pi chooses between auto and none; none means the model is offered nothing to call.
   // A tiny window declares Pi's built-in tools briefly (lean-prompt.ts).
   const declared = options.toolChoice === 'none' ? [] : convertTools(getCurrentTools(context.messages));
-  const tools = lean ? leanTools(declared) : declared;
+  const tools = leanWindow === undefined ? declared : leanTools(declared);
   if (tools.length && !capabilities.tools) throw new Error('Unsupported capability: runtime does not expose structured tools. This UMA artifact declares no tool-call family ([model] chat in its forge.toml); rebake it with one, or use npm run dev -- --safe-mode for text chat.');
   if (options.reasoning && !capabilities.thinking) throw new Error('Unsupported capability: reasoning');
   if (options.temperature !== undefined && (!Number.isFinite(options.temperature) || options.temperature < 0)) throw new Error('temperature must be finite and nonnegative');
   return {
     // Sipp takes one leading prompt: every system message replayed in order, as Pi does for such models.
-    model, systemPrompt: getCurrentSystemPrompt(context.messages) || undefined, messages: convertMessages(context, capabilities, model), tools,
+    model, systemPrompt: getCurrentSystemPrompt(context.messages) || undefined, messages: convertMessages(context, capabilities, model, leanWindow), tools,
     // Pi sets a limit only for summaries; a turn's response may use whatever the window leaves.
     maxTokens: options.maxTokens, temperature: options.temperature, thinking: options.reasoning, toolChoice: options.toolChoice,
     sessionId: options.sessionId,

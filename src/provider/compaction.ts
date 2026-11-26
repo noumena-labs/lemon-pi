@@ -5,11 +5,10 @@ import type { ExtensionAPI, SessionBeforeCompactEvent, SessionEntry } from '@ear
 import type { StreamFn } from '@earendil-works/pi-agent-core';
 import type { WarpModel } from '../runtime/types.js';
 import type { createWarpProvider } from './provider.js';
-import { keepRecentTokens, reserveCeiling, responseReserve } from './models.js';
-import { fileViewChars, renderFileView, touchedFiles } from './file-view.js';
+import { compactionSettings, keepRecentTokens, reserveCeiling, responseReserve } from './models.js';
+import { buildCheckpoint, requestChars } from './checkpoint.js';
+import { renderFileView, touchedFiles } from './file-view.js';
 import { charsPerToken, smallWindow, tinyWindow } from './small-window.js';
-import { tinyCompaction } from './tiny-compaction.js';
-import { leastResultChars, requestChars, resultRoom } from './steps.js';
 
 class SummaryTokenLimit extends Error {}
 
@@ -144,7 +143,8 @@ ${view}` : '';
 /** Pi owns boundaries and persistence; this hook owns only Warp's summary policy. */
 export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on' | 'getActiveTools' | 'getAllTools'>, source: WarpModel | ((id: string) => WarpModel | undefined),
   integration: Pick<ReturnType<typeof createWarpProvider>, 'streamCompaction' | 'setCompactionBlocked' | 'isCompactionBlocked'>): void {
-  pi.on('session_start', async () => { integration.setCompactionBlocked(false); });
+  let staleLimits = false;
+  pi.on('session_start', async () => { integration.setCompactionBlocked(false); staleLimits = false; });
   const resolve = (id: string) => typeof source === 'function' ? source(id) : source.id === id ? source : undefined;
   pi.on('session_compact', async (_event, ctx) => {
     if (ctx.model?.provider === 'warp' && resolve(ctx.model.id)) integration.setCompactionBlocked(false);
@@ -159,20 +159,19 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on' | 'getActiveT
       return { cancel: true };
     }
     try {
-      // A tiny window culls its history and writes most of its checkpoint itself (tiny-compaction.ts).
+      // A tiny window's checkpoint is Warp's own, written at once from the session and the files (checkpoint.ts). Warp
+      // writes it at the end of a turn that leaves the reply too little room; Pi asks for one here when its own count
+      // or the window says so, or the user does. After an overflow nothing before it is kept: the room is needed.
       if (tinyWindow(model.contextWindow)) {
-        // A tiny window's request lists its history as steps and shows results only as room allows (steps.ts), so it
-        // grows only with the user's messages and the step lines. Pi's threshold counts the stored history instead;
-        // a checkpoint before the request is full shrinks nothing and drops what the model has read (two in one run
-        // left the next request larger than before). Full is when, beside the prompt, tools, file view and listed
-        // history, a third of the window for the reply leaves no room for even the least of a result.
-        if (event.reason === 'threshold') {
-          const view = renderFileView(ctx.cwd, touchedFiles(event.branchEntries), fileViewChars(model.contextWindow))?.length ?? 0;
-          const room = resultRoom(ctx.sessionManager.buildSessionProjection().messages, model.contextWindow, requestChars(pi, ctx) + view);
-          if (room >= leastResultChars(model.contextWindow)) return { cancel: true };
+        // Pi holds the limits it read when it started. One that asks well below the limit Warp set is still on older
+        // ones and asks after nearly every turn: a 28-turn run got 22 checkpoints that way. Said once a session.
+        if (event.reason === 'threshold' && !staleLimits && event.preparation.tokensBefore < (model.contextWindow - compactionSettings(model.contextWindow).reserveTokens) * 0.9) {
+          staleLimits = true;
+          ctx.ui.notify(`Pi is compacting ${model.name ?? model.id} on limits older than the ones Warp set for its context window, so checkpoints come more often than they need to. Run /reload to apply the new limits.`, 'warning');
         }
-        const preparation = preparationForModel(event, model);
-        return { compaction: await tinyCompaction({ ...event, preparation }, ctx.cwd, model, ctx.model, integration) };
+        const { summary, firstKeptEntryId, details } = buildCheckpoint(ctx.cwd, event.branchEntries, model.contextWindow, requestChars(pi, ctx), event.reason === 'threshold');
+        // Pi keeps nothing before a checkpoint whose kept entry it does not find; its type has no word for that.
+        return { compaction: { summary, firstKeptEntryId: firstKeptEntryId as string, tokensBefore: event.preparation.tokensBefore, details } };
       }
       const preparation = preparationForModel(event, model);
       const small = smallWindow(model.contextWindow);

@@ -355,11 +355,11 @@ it("keeps Pi's compaction limits in step with each model's window and reloads Pi
     expect(script.messages()).toContain("Warp updated Pi's compaction limits for fixture-family to fit their context windows; reloading Pi to apply them.");
     // The first load fits the window, and the limits follow it; Pi is not reloaded while the model is loaded.
     await handler('config --model fixture-family load', ctx);
-    expect((await overrides())['warp/fixture-family']).toEqual({ reserveTokens: 3456, keepRecentTokens: 1152 });
+    expect((await overrides())['warp/fixture-family']).toEqual({ reserveTokens: 1152, keepRecentTokens: 1152 });
     expect(reload).toHaveBeenCalledTimes(1);
     // A stated window updates them too, and unloads the model, so Pi reloads; a command that changes no window reloads nothing.
     await handler('config --model fixture-family context 16384', ctx);
-    expect((await overrides())['warp/fixture-family']).toEqual({ reserveTokens: 6144, keepRecentTokens: 2048 });
+    expect((await overrides())['warp/fixture-family']).toEqual({ reserveTokens: 2048, keepRecentTokens: 2048 });
     expect(reload).toHaveBeenCalledTimes(2);
     await handler('info', ctx);
     expect(reload).toHaveBeenCalledTimes(2);

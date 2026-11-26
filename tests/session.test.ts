@@ -20,14 +20,10 @@ class ScriptedRuntime extends FakeRuntime {
     return super.generate(request, options);
   }
 }
-/** The file view a tiny window's request ends with, after the message the script answers. */
-const isView = (message: WarpRequest['messages'][number]) => message.role === 'user' && message.content.some(part => part.type === 'text' && part.text.startsWith('[Warp file view'));
-/** A tiny window's list of the steps taken, in place of earlier replies and results. */
-const isSteps = (message: WarpRequest['messages'][number]) => message.role === 'user' && message.content.some(part => part.type === 'text' && part.text.startsWith('[Warp: your steps'));
 const lastText = (request: WarpRequest) => {
-  const last = [...request.messages].reverse().find(message => !isView(message));
+  const last = request.messages.at(-1);
   const text = last?.content.map(part => part.type === 'text' ? part.text : '').join('') ?? '';
-  return last?.role === 'toolResult' || last && isSteps(last) ? `tool:${text}` : text;
+  return last?.role === 'toolResult' ? `tool:${text}` : text;
 };
 
 it('runs Pi read and edit tools through the production registration, aborts and recovers', async () => {
@@ -64,11 +60,10 @@ it('runs Pi read and edit tools through the production registration, aborts and 
       : { steps: [{ type: 'tool-call', id: 'edit-1', name: 'edit', arguments: { path: 'greeting.js', edits: [{ oldText: 'Hello', newText: 'Hi' }] } }], stopReason: 'toolUse' };
     await session.prompt('Change Hello to Hi in greeting.js.');
     expect(await readFile(path.join(directory, 'greeting.js'), 'utf8')).toBe('export const greeting = "Hi";\n');
-    // The 8,192-token window is tiny: the steps taken, then the view of the file the edit changed.
-    expect(isSteps(runtime.requests.at(-1)!.messages.at(-2)!)).toBe(true);
-    expect(JSON.stringify(runtime.requests.at(-1)!.messages.at(-2))).toContain('2. edit greeting.js: replaced \\"Hello\\" (1 line now) → done');
-    expect(isView(runtime.requests.at(-1)!.messages.at(-1)!)).toBe(true);
-    expect(JSON.stringify(runtime.requests.at(-1)!.messages.at(-1))).toContain('greeting.js (2 lines): syntax OK');
+    // The 8,192-token window is tiny: the model sees its own call and the result as they were made.
+    expect(runtime.requests.at(-1)!.messages.slice(-2).map(message => message.role)).toEqual(['assistant', 'toolResult']);
+    expect(JSON.stringify(runtime.requests.at(-1)!.messages.at(-1))).toContain('Successfully replaced');
+    expect(JSON.stringify(runtime.requests.at(-1)!.messages.at(-1))).toContain('[Warp check of greeting.js: 2 lines; syntax OK; no stubs left.]');
 
     runtime.script = () => ({ steps: [{ type: 'text', delta: 'One, ' }, { type: 'delay', ms: 10_000 }, { type: 'text', delta: 'two.' }], stopReason: 'stop' });
     const running = session.prompt('Count slowly.');

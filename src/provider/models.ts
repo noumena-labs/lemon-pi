@@ -4,6 +4,7 @@ import type { WarpModel } from '../runtime/types.js';
 import { namedEffort, readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
 import { provisionalContext } from '../runtime/fitting.js';
 import type { WarpLoadSettings } from '../runtime/sipp.js';
+import { tinyWindow } from './small-window.js';
 
 export function assertLocalArtifactPath(value: unknown): asserts value is string {
   // Windows reads either separator, so `\/host/share` is as much a network share as `\\host\share`; a long
@@ -101,8 +102,11 @@ export function keepRecentTokens(contextWindow: number): number {
  * the window. That room is 4096 tokens, or an eighth of a window too small to spare it: a fixed 4096 held every
  * window under about 11K at the ceiling, where compaction is due at three eighths of the window - less than the
  * system prompt, a checkpoint and the kept tail fill - so a compaction was due again as soon as it finished.
+ * A tiny window reserves only an eighth: Warp writes its checkpoint itself when a reply would lack its room
+ * (checkpoint.ts), and Pi's count, which takes a reply's reasoning for history, is left as the backstop.
  */
 export function compactionSettings(contextWindow: number): { reserveTokens: number; keepRecentTokens: number } {
+  if (tinyWindow(contextWindow)) return { reserveTokens: Math.max(1, Math.floor(contextWindow / 8)), keepRecentTokens: keepRecentTokens(contextWindow) };
   const estimated = Math.min(4096, Math.floor(contextWindow / 8));
   return { reserveTokens: Math.min(Math.max(Math.floor(contextWindow / 8), responseReserve(contextWindow) + estimated), reserveCeiling(contextWindow)), keepRecentTokens: keepRecentTokens(contextWindow) };
 }

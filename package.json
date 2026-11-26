@@ -29,6 +29,7 @@
     "src",
     "dist/src",
     "scripts/warp-cli.mjs",
+    "scripts/page-run.mjs",
     "vendor/sipp",
     "README.md",
     "LICENSE"

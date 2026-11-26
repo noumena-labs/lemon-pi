@@ -46,6 +46,10 @@ describe('context conversion', () => {
       { type: 'toolCall' as const, id: 'call-1', name: 'read', arguments: { path: 'a' }, thoughtSignature: 'opaque', namespace: 'tools' }] };
     expect(convertContext(transcript({ messages: [foreign] }), model.id, model.capabilities).messages[0]).toEqual({ role: 'assistant', content: [
       { type: 'text', text: 'signed plan' }, { type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'a' } }] });
+    // A tiny window replays a reply's reasoning only up to an eighth of the window, so the prompt extends the last one.
+    const long = { ...assistant(), content: [{ type: 'thinking' as const, thinking: 'x'.repeat(1844) }, { type: 'text' as const, text: 'Done.' }] };
+    expect(convertContext(transcript({ messages: [message, long] }), model.id, model.capabilities, {}, 6144).messages).toEqual([
+      { role: 'assistant', content: [{ type: 'thinking', thinking: 'plan' }] }, { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }]);
   });
   it('leaves aborted and failed turns out of the history', () => {
     const partial = { ...assistant(), stopReason: 'aborted' as const, content: [{ type: 'text' as const, text: 'Half an ans' }] };

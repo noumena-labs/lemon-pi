@@ -289,11 +289,15 @@ export class SippWarpRuntime implements WarpRuntime {
       // for this request and those that extend it, and the model is told which lines to read again if it needs them.
       // Earlier reasoning and the arguments of calls that already ran, whose files are on disk, go first, until a
       // response has room for a whole part; a result the model asked for is cut only until a response has a quarter
-      // of the window. A response with less room than that runs as it is, and an input that outgrows the window goes
-      // to Sipp to refuse for Pi's overflow recovery.
+      // of the window. A response with less room than that still runs in passes, its reasoning stopped at a third of
+      // its room: sent as it was, a 6,144-token request that left 1,499 tokens reasoned through all of them, and Pi's
+      // compact-and-retry left it less room still. An input that outgrows the window goes to Sipp to refuse for Pi's
+      // overflow recovery. A tiny window is never cut: its results are bounded when they are made and Warp writes its
+      // checkpoint before the room runs out (provider/tiny-guard.ts, checkpoint.ts), and a cut would send the model
+      // to read lines again and change the prompt the next request continues.
       const least = Math.floor(window / smallWindowShare), wanted = Math.floor(window * partEighths / 8);
       let fitted = this.continuing(input), room = await measure(fitted);
-      for (let cuts = 0; room < wanted && cuts < 6; cuts++) {
+      for (let cuts = 0; !tinyWindow(window) && room < wanted && cuts < 6; cuts++) {
         const cut = withReplayCut(fitted, (wanted - room) * charsPerToken + cutSlack, window, ['reasoning', 'argument'])
           ?? (room < least ? withReplayCut(fitted, (least - room) * charsPerToken + cutSlack, window, ['result']) : undefined);
         if (!cut) break;
@@ -301,7 +305,7 @@ export class SippWarpRuntime implements WarpRuntime {
         fitted = cut.input;
         room = await measure(fitted);
       }
-      if (room < least) return await plain(fitted);
+      if (room <= 0) return await plain(fitted);
       if (carried.tried) {
         diagnosticTrace('small-window-repeat', { tried: carried.tried }, traceId);
         onEvent({ type: 'thinking', delta: `[Warp: this context repeats an earlier one of this session exactly, so the model is told the ${carried.tried.length === 1 ? 'step' : `${count(carried.tried.length)} steps`} it took from here before.]\n\n` });

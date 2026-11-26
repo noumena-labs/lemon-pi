@@ -5,7 +5,7 @@ import { tinyWindow } from './small-window.js';
 /**
  * Pi's prompt and tool declarations take about 1,840 tokens, 30% of a 6,144-token window, and its documentation
  * section is irrelevant to the model's task. A tiny window gets a short prompt about working from disk instead, and
- * short tool declarations: the room goes to the file view and the reply (docs/CONTEXT_RECOVERY.md, "Tiny windows").
+ * short tool declarations: the room goes to the model's own turns and the reply (docs/CONTEXT_RECOVERY.md, "Tiny windows").
  */
 
 /** Lines of code past which a tiny window's model writes a file as a skeleton first. */
@@ -14,12 +14,13 @@ export const skeletonLines = (contextWindow: number) => Math.max(40, Math.round(
 export function leanPrompt(contextWindow: number): string {
   return [
     'You are a coding agent with a small context window. Work through tools; the files on disk are the truth, not your memory.',
-    'Each request ends with a Warp file view of the files you wrote: variables, object fields, shapes built, functions with lines, stubs, problems. Use exactly the names, fields and argument order it shows.',
-    `A file over about ${skeletonLines(contextWindow)} lines: first write a skeleton with every constant, the state object with all its fields (comment units such as px/s), and every function as a one-line stub: function name(args){ /* STUB: what it does; fields it uses */ }. Then replace one stub line per edit with the whole function.`,
-    'edit: oldText is one or a few whole lines copied exactly; a stub\'s line is shown exactly in the file view, so it needs no read.',
-    'read: use offset and limit, at most 80 lines.',
-    'Your earlier steps are listed one line each; their work is in the files. Text starting [Warp: is Warp\'s, never code to write.',
-    'Before you say you are done, fix every problem the file view lists and fill every stub.',
+    'Your last steps are above as you made them. Older ones are summarized with a Warp file view of your files: variables, object fields, shapes built, functions with lines, stubs, problems. Use exactly the names, fields and argument order it shows.',
+    `A file over about ${skeletonLines(contextWindow)} lines: first write a skeleton with every constant and shared variable (such as a canvas and its context), the state object with all its fields (comment units such as px/s), and every function as a one-line stub: function name(args){ /* STUB: what it does; fields it uses */ }, and last the lines that wire and start it (event listeners, the first call). Then replace stub lines with whole functions, a few per edit.`,
+    'edit: oldText is one or a few whole lines copied exactly; the file view quotes stub lines exactly, so they need no read.',
+    'read: returns as many lines as fit and says where to read on. Lines already above are not read again; act on them.',
+    'A whole file may not fit: work on the part you can see. Fix a bug in the step you notice it; what you only note is forgotten. Text starting [Warp is Warp\'s, never code.',
+    'Warp runs a finished HTML page (frames, keys, mouse) and reports what throws, what draws nothing and controls that change nothing, with the line: fix those. A page that runs without errors needs no rereading.',
+    'Before you say you are done, fix every problem Warp lists and fill every stub.',
   ].join('\n');
 }
 

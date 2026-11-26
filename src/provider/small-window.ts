@@ -13,14 +13,30 @@ export function smallWindow(contextWindow: number): boolean {
 
 /**
  * Windows at or below this are too small to hold the code a task has written, so Warp works them from disk instead:
- * a lean prompt, a view of each written file every request, history culled to references, and a check before the
- * model finishes (docs/CONTEXT_RECOVERY.md, "Tiny windows").
+ * a lean prompt, the model's last turns as it made them, a checkpoint Warp writes from the files when the reply
+ * runs out of room, and a check before the model finishes (docs/CONTEXT_RECOVERY.md, "Tiny windows").
  */
 export const tinyWindowTokens = 16384;
 
 export function tinyWindow(contextWindow: number): boolean {
   return contextWindow <= tinyWindowTokens;
 }
+
+/**
+ * Characters a token of a tiny window's request covers: code, chat markup and tool JSON tokenize densely. A
+ * 6,144-token window's requests of 8,549 characters measured 3,567 tokens.
+ */
+export const tinyCharsPerToken = 2.4;
+
+/**
+ * Characters of a reply's reasoning a tiny window sends again with that reply: up to an eighth of the window. Warp
+ * reuses its live state only for a request whose prompt begins with the whole prompt before it, and that prompt ends
+ * where the reply's reasoning starts. Sent without their reasoning, none of a run's 28 requests reused anything, and
+ * each prefilled 2,100 to 4,200 tokens; the 9 requests of earlier runs that sent it reused the whole prompt before.
+ * Longer reasoning is left out, since the reply needs the room, and the request after it prefills in full: with
+ * a twelfth, one reply of the next run reasoned for 1,449 characters and the request after it prefilled 4,883 tokens.
+ */
+export const replayedReasoningChars = (contextWindow: number) => Math.floor(contextWindow / 8 * tinyCharsPerToken);
 
 /** Characters a token of a small window's model covers: about 2.8 measured on code and prose, rounded up. */
 export const charsPerToken = 3;

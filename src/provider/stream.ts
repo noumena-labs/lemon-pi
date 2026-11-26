@@ -72,7 +72,8 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         const configured = runtime.modelFor?.(model.id);
         if (runtime.modelFor && !configured) throw new Error(`Warp model ${model.id} is unavailable; use /warp config`);
         const capabilities = configured?.capabilities ?? runtime.capabilities;
-        const request = convertContext(context, model.id, capabilities, options, tinyWindow(configured?.contextWindow ?? model.contextWindow));
+        const window = configured?.contextWindow ?? model.contextWindow;
+        const request = convertContext(context, model.id, capabilities, options, tinyWindow(window) ? window : undefined);
         diagnosticTrace('warp-request', request, traceId);
         metrics = { model: model.id, engine: runtime.identity.engine, backend: runtime.identity.backend, startedAt: Date.now(), status: 'running' };
         state.start(metrics);

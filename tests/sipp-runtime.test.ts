@@ -290,36 +290,47 @@ it('tells a small-window request whose context repeats an earlier one of its ses
 });
 
 it('cuts the largest tool result of a small-window request until a response has a quarter of the window', async () => {
-  // The session: a checkpoint kept the read of a 135-line file whole, and the next request outgrew 6,144 tokens.
-  const h = harness({ ...declaring, model: { ...declaring.model, contextWindow: 6144 } }), options = { signal: new AbortController().signal, onEvent: vi.fn() };
+  // The session: a checkpoint kept the read of a 540-line file whole, and the next request outgrew 24,576 tokens.
+  const h = harness({ ...declaring, model: { ...declaring.model, contextWindow: 24576 } }), options = { signal: new AbortController().signal, onEvent: vi.fn() };
   type Chat = { messages: { role: string; content: string }[] };
-  const measure = (input: unknown) => ({ inputTokens: 3600 + Math.ceil((input as Chat).messages.reduce((sum, message) => sum + message.content.length, 0) / 3), outputTokens: 1, contextWindow: 6144, fits: true });
+  const measure = (input: unknown, window = 24576, fixed = 14332) => ({ inputTokens: fixed + Math.ceil((input as Chat).messages.reduce((sum, message) => sum + message.content.length, 0) / 3), outputTokens: 1, contextWindow: window, fits: true });
   h.prepareChat.mockImplementation(async input => measure(input));
-  const file = Array.from({ length: 135 }, (_, line) => `line ${line + 1}: ${'const juice = shake(particles);'.padEnd(48, ' ')}`).join('\n');
-  const reading: WarpRequest = { ...request, tools: [read], messages: [{ role: 'user', content: [{ type: 'text', text: 'Build it.' }] },
+  const page = (count: number) => Array.from({ length: count }, (_, line) => `line ${line + 1}: ${'const juice = shake(particles);'.padEnd(48, ' ')}`).join('\n'), file = page(540);
+  const reading = (file: string): WarpRequest => ({ ...request, tools: [read], messages: [{ role: 'user', content: [{ type: 'text', text: 'Build it.' }] },
     { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'breakout.html' } }] },
-    { role: 'toolResult', toolCallId: 'call-1', toolName: 'read', content: [{ type: 'text', text: file }], isError: false }] };
-  await h.runtime.generate(reading, options);
+    { role: 'toolResult', toolCallId: 'call-1', toolName: 'read', content: [{ type: 'text', text: file }], isError: false }] });
+  await h.runtime.generate(reading(file), options);
   const sent = h.chat.mock.calls[0]![0] as Chat;
   const result = sent.messages.find(message => message.role === 'tool')!.content;
   expect(result.startsWith('line 1: ')).toBe(true);
-  expect(result).toContain('line 135: ');
-  expect(result).toMatch(/\n\[Warp: lines (\d+)–(\d+) of this earlier result are not repeated here to leave room in the 6,144-token window; the file itself is unchanged, so read that range again if you need it\]\nline \d+: /);
+  expect(result).toContain('line 540: ');
+  expect(result).toMatch(/\n\[Warp: lines (\d+)–(\d+) of this earlier result are not repeated here to leave room in the 24,576-token window; the file itself is unchanged, so read that range again if you need it\]\nline \d+: /);
   const [, first, last] = /lines (\d+)–(\d+)/.exec(result)!;
   expect(result).toContain(`line ${Number(first) - 1}: `); expect(result).not.toContain(`line ${first}: `);
   expect(result).not.toContain(`line ${last}: `); expect(result).toContain(`line ${Number(last) + 1}: `);
   // The response now has a quarter of the window, and no more: the model asked for this result. The rest of the
   // request is as Pi sent it.
-  expect((h.chat.mock.calls[0]![1] as { maxTokens: number }).maxTokens).toBeGreaterThanOrEqual(1536);
-  expect((h.chat.mock.calls[0]![1] as { maxTokens: number }).maxTokens).toBeLessThan(2304);
+  expect((h.chat.mock.calls[0]![1] as { maxTokens: number }).maxTokens).toBeGreaterThanOrEqual(6144);
+  expect((h.chat.mock.calls[0]![1] as { maxTokens: number }).maxTokens).toBeLessThan(9216);
   expect(sent.messages.map(message => message.role)).toEqual(['system', 'user', 'assistant', 'tool']);
   expect(h.chat).toHaveBeenCalledTimes(1);
-  // With nothing to cut, a request without that room runs as it is, with no notes and no passes.
-  h.chat.mockClear();
-  await h.runtime.generate({ ...request, tools: [read], messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(6000) }] }] }, options);
-  expect((h.chat.mock.calls[0]![0] as Chat).messages.at(-1)!.content).toBe('x'.repeat(6000));
-  expect(h.chat).toHaveBeenCalledTimes(1);
   await h.runtime.dispose();
+  // A tiny window is never cut: its results are bounded when they are made, and Warp writes its checkpoint first.
+  const tiny = harness({ ...declaring, model: { ...declaring.model, contextWindow: 6144 } });
+  tiny.prepareChat.mockImplementation(async input => measure(input, 6144, 3000));
+  await tiny.runtime.generate(reading(page(135)), options);
+  const kept = (tiny.chat.mock.calls[0]![0] as Chat).messages.find(message => message.role === 'tool')!.content;
+  expect(kept.startsWith(page(135))).toBe(true);
+  expect(kept).not.toContain('not repeated here');
+  expect(kept).toContain('[Room for this reply: about ');
+  // A request without room still states its room and stops reasoning at a third of it: sent as it was, a
+  // 6,144-token run reasoned through all of its 1,499 tokens and was cut off.
+  tiny.chat.mockClear();
+  tiny.prepareChat.mockImplementation(async input => measure(input, 6144, 3600));
+  await tiny.runtime.generate({ ...request, tools: [read], thinking: 'high', messages: [{ role: 'user', content: [{ type: 'text', text: 'x'.repeat(6000) }] }] }, options);
+  expect((tiny.chat.mock.calls[0]![0] as Chat).messages.at(-1)!.content.startsWith('x'.repeat(6000) + '\n\n[Room for this reply: about ')).toBe(true);
+  expect(tiny.chat).toHaveBeenCalledTimes(1);
+  await tiny.runtime.dispose();
 });
 
 it('carries tools, calls and results to Sipp and hands calls and reasoning back as Pi events', async () => {
@@ -474,12 +485,12 @@ it('fits a pending window at load within the budget the GPU reserve leaves, and 
 
 it('cuts the file parts earlier calls replay when they leave a small-window response no room', async () => {
   // The session: Pi kept a write and an edit whole (it sizes them at 4 characters a token), and the next
-  // response had 235 tokens of a 6,144-token window.
-  const h = harness({ ...declaring, model: { ...declaring.model, contextWindow: 6144 } }), options = { signal: new AbortController().signal, onEvent: vi.fn() };
+  // response had 235 tokens of a 24,576-token window.
+  const h = harness({ ...declaring, model: { ...declaring.model, contextWindow: 24576 } }), options = { signal: new AbortController().signal, onEvent: vi.fn() };
   type Chat = { messages: { role: string; content: string; thinking?: string; toolCalls?: { arguments: Record<string, unknown> }[] }[] };
   const size = (input: unknown) => (input as Chat).messages.reduce((sum, message) => sum + message.content.length + (message.thinking ?? '').length + JSON.stringify(message.toolCalls ?? []).length, 0);
-  h.prepareChat.mockImplementation(async input => ({ inputTokens: 3000 + Math.ceil(size(input) / 3), outputTokens: 1, contextWindow: 6144, fits: true }));
-  const part = (name: string) => Array.from({ length: 90 }, (_, line) => `// ${name} ${line + 1}: ${'draw(particles, shake);'.padEnd(36, ' ')}`).join('\n');
+  h.prepareChat.mockImplementation(async input => ({ inputTokens: 12000 + Math.ceil(size(input) / 3), outputTokens: 1, contextWindow: 24576, fits: true }));
+  const part = (name: string) => Array.from({ length: 360 }, (_, line) => `// ${name} ${line + 1}: ${'draw(particles, shake);'.padEnd(36, ' ')}`).join('\n');
   const writing: WarpRequest = { ...request, tools: [read], messages: [{ role: 'user', content: [{ type: 'text', text: 'Build it.' }] },
     { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'write', arguments: { path: 'breakout.html', content: `${part('head')}\n// __PART2__` } }] },
     { role: 'toolResult', toolCallId: 'call-1', toolName: 'write', content: [{ type: 'text', text: 'Successfully wrote to breakout.html' }], isError: false },
@@ -488,12 +499,12 @@ it('cuts the file parts earlier calls replay when they leave a small-window resp
   await h.runtime.generate(writing, options);
   const sent = h.chat.mock.calls[0]![0] as Chat;
   // Calls that already ran are cut until a response has room for a whole part: three eighths of the window.
-  expect((h.chat.mock.calls[0]![1] as { maxTokens: number }).maxTokens).toBeGreaterThanOrEqual(2304);
+  expect((h.chat.mock.calls[0]![1] as { maxTokens: number }).maxTokens).toBeGreaterThanOrEqual(9216);
   const [write, edit] = [sent.messages[2]!.toolCalls![0]!.arguments, sent.messages[4]!.toolCalls![0]!.arguments];
   const newText = (edit.edits as { oldText: string; newText: string }[])[0]!;
   // The cut parts keep their start and their end marker, and say the call ran; the rest of each call is intact.
   for (const text of [write.content as string, newText.newText]) {
-    expect(text).toMatch(/\n\[Warp: lines \d+–\d+ of this earlier call are not repeated here to leave room in the 6,144-token window; the call ran and the file on disk is complete\]\n/);
+    expect(text).toMatch(/\n\[Warp: lines \d+–\d+ of this earlier call are not repeated here to leave room in the 24,576-token window; the call ran and the file on disk is complete\]\n/);
     expect(text).toMatch(/^\/\/ (head|logic) 1: /); expect(text).toMatch(/\/\/ __PART\d__$/);
   }
   expect(write.path).toBe('breakout.html'); expect(newText.oldText).toBe('// __PART2__');

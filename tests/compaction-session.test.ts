@@ -204,10 +204,9 @@ it('finds history to summarise after a checkpoint in a small fitted window', asy
     await warp.compact();
     const checkpoints = warp.sessionManager.getBranch().filter(entry => entry.type === 'compaction');
     expect(checkpoints).toHaveLength(2);
-    expect(checkpoints[1]).toMatchObject({ summary: expect.stringContaining('Checkpoint: the review continues') });
-    // A 9,216-token window is tiny: its checkpoint wraps a short summary of the culled history.
-    expect(checkpoints[1]).toMatchObject({ summary: expect.stringMatching(/^## Summary\nCheckpoint: the review continues/) });
-    expect(runtime.requests.some(request => request.systemPrompt?.includes('memory of a coding agent'))).toBe(true);
+    // A 9,216-token window is tiny: Warp writes its checkpoint itself, from the session, with no request to the model.
+    expect(checkpoints[1]).toMatchObject({ summary: expect.stringContaining('## Requests\n- Review the repository.\n## Steps so far\n1. read file-1.ts\n2. read file-2.ts\n3. read file-3.ts') });
+    expect(runtime.requests).toHaveLength(0);
   } finally {
     for (const session of sessions) session.dispose();
     await runtime.dispose();

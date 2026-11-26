@@ -48,6 +48,22 @@ consider making the reserve a deployment setting, or counting memory already in 
 (`reserve = max(floor, total / 6 - (total - free))`), so callers that pass no budget get the same.
 Note that an explicit `device_memory_bytes` is used as given, with no safety-margin cap.
 
+Measured on 2026-11-25 (RTX 3080 Ti Laptop, 16 GiB, WDDM, 12.9 GiB model fitted to 6,144 tokens at the
+512 MiB reserve): free memory at load does not count what other processes have committed but had
+evicted. The compositor had 4.6 GiB committed and under 2 GiB resident when the model loaded, so the
+load took the rest. During a stall the model's process showed 15.1 GiB dedicated and 458 MiB shared,
+and the adapter 16.1 of 16.4 GiB dedicated with 2.8 GiB shared. Prefill ran at about 200 tokens a
+second for five minutes of an 85-minute run and at 2 to 40 otherwise. Two things would help a client:
+a budget that counts other processes' committed memory, and a signal when a session's memory has
+been demoted to shared memory.
+
+## Tool calls are not streamed (from lemon-pi)
+
+`chat()` with `emitTokens` yields `text` and `thinking` batches; a reply's tool calls arrive only with
+the final response. While a model writes a long call (a 1,500-token `edit`), a client can show nothing,
+and at a throttled token rate that is many minutes with no sign of life. A batch kind for tool-call
+tokens, or a running token count, would let a client show progress.
+
 ## Found while verifying (pre-existing at 500d996, unrelated to tuning)
 
 With `lfm2-q4km-cuda.uma` on an RTX 3090, `cargo test -p sipp-warp --test generates -- --ignored`:
