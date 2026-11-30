@@ -2,59 +2,37 @@ import { readFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { WarpModel } from '../runtime/types.js';
-import { checkable, fileFacts, problems, sound, stubsLeft } from './file-facts.js';
+import { outline, pathOutline, stubMark, stubsLeft, syntaxPhrase, writtenStubs, type Outline } from './outline.js';
 import { smallWindow, tinyWindow } from './small-window.js';
 
 /**
- * In a small window a file is written in parts, each from a checkpoint rather than the code already written, so a
- * part can call a helper no part defines, read a field no part sets, or define something twice. After each write and
- * edit Warp states what the file on disk holds (file-facts.ts), and what an HTML page with no stub left threw when
- * Warp ran it (page-run.ts); a tiny window gets the short form, since its checkpoints hold the whole view
- * (file-view.ts). After an edit that matched nothing, Warp quotes the lines it was
- * closest to.
+ * In a small window a file is written in parts and edited from memory. After each write and edit Warp states what it
+ * can be certain of: the file's length, whether its JavaScript parses, and the STUB lines the session wrote that are
+ * still there (outline.ts). After an edit that matched nothing, Warp quotes the lines it was closest to.
  */
 
-/** Characters of defined names a check lists. */
-const definesChars = 600;
-/** Names never used that a tiny window's check lists. */
-const unusedNames = 8;
+/** STUB lines a check names by their line. */
+const stubsNamed = 12;
 /** Lines of the file an edit-miss hint quotes, and characters per line. */
 const hintLines = 6, hintLineChars = 160;
 
-/** Warp's check of a file's text, or nothing for a file it does not check. */
-export function checkFile(file: string, text: string): string | undefined {
-  const facts = fileFacts(file, text);
-  if (!facts) return undefined;
-  const unique = [...new Set(facts.functions.map(entry => entry.name))];
-  let listed = '';
-  for (const [at, name] of unique.entries()) {
-    if (listed.length + name.length > definesChars) { listed += `, and ${unique.length - at} more`; break; }
-    listed += (listed ? ', ' : '') + name;
-  }
-  const stubs = stubsLeft(facts);
-  const notes = [...(facts.syntax ? [] : [sound(facts)]), ...problems(facts), ...(stubs ? [stubs] : []), ...(listed ? [`defines ${listed}`] : [])];
-  return `[Warp check of ${basename(file)}: ${notes.join('; ')}.]`;
+/** Warp's check of an outline in one line, or nothing when it has nothing certain to say. */
+function checkOf(file: string, found: Outline, written: ReadonlySet<string>): string | undefined {
+  const stubs = stubsLeft(found, written);
+  if (!found.checked && !stubs.length && !written.size) return undefined;
+  const notes = [`${found.lines} line${found.lines === 1 ? '' : 's'}`, ...(found.syntax ? [syntaxPhrase(found.syntax)] : found.checked ? ['syntax OK'] : []),
+    ...(stubs.length ? [`${stubs.length} STUB line${stubs.length === 1 ? '' : 's'} left, at ${stubs.slice(0, stubsNamed).map(stub => stub.line).join(', ')}${stubs.length > stubsNamed ? ', …' : ''}`] : written.size ? ['no STUB left'] : [])];
+  return [`[Warp check of ${basename(file)}: ${notes.join('; ')}.]`,
+    ...(found.syntax?.text ? [`line ${found.syntax.line}, exactly as on disk:`, found.syntax.text.length > hintLineChars ? `${found.syntax.text.slice(0, hintLineChars - 1)}…` : found.syntax.text] : [])].join('\n');
 }
 
-/**
- * Warp's check for a tiny window: the file's length, the stubs left and its problems, without the names it defines.
- * It stays in the history until the next checkpoint, whose file view has the names. Once a page has no stub left it
- * names what nothing uses: `never used: startGame, launch` is how a model found that a finished page had no
- * listeners. A script may be used from another file, so only an HTML page is told.
- */
-export function checkNote(file: string, text: string): string | undefined {
-  const facts = fileFacts(file, text);
-  if (!facts) return undefined;
-  const stubs = stubsLeft(facts);
-  const notes = [`${facts.lines} lines`, ...(facts.syntax ? [] : [sound(facts)]), ...(stubs ? [stubs] : ['no stubs left']), ...problems(facts),
-    ...(!stubs && facts.unused.length && /\.html?$/i.test(file) ? [`never used: ${facts.unused.slice(0, unusedNames).join(', ')}${facts.unused.length > unusedNames ? ', …' : ''}`] : [])];
-  return `[Warp check of ${basename(file)}: ${notes.join('; ')}.]`;
-}
+/** Warp's check of a file's text; `written` holds the STUB lines the session wrote. */
+export const checkFile = (file: string, text: string, written: ReadonlySet<string> = new Set()) => checkOf(file, outline(file, text), written);
 
-/** Warp's check of a file on disk, short for a tiny window, or nothing for a file it does not check or cannot read. */
-export function checkPath(cwd: string, file: string, short = false): string | undefined {
-  if (!checkable(file)) return undefined;
-  try { return (short ? checkNote : checkFile)(file, readFileSync(resolve(cwd, file), 'utf8')); } catch { return undefined; }
+/** Warp's check of a file on disk, or nothing for one it cannot read as text. */
+export function checkPath(cwd: string, file: string, written: ReadonlySet<string> = new Set()): string | undefined {
+  const found = pathOutline(cwd, file);
+  return found ? checkOf(file, found, written) : undefined;
 }
 
 const words = (line: string) => new Set(line.match(/[A-Za-z_$][\w$]*|\d+/g) ?? []);
@@ -100,15 +78,15 @@ export function editMissHint(file: string, text: string, edits: readonly { oldTe
 /** The lines an edit's old text may lose from its start and its end when the file has them nowhere: fewest first, two at most. */
 const edgeCuts = [[0, 1], [1, 0], [0, 2], [1, 1], [2, 0]] as const;
 
-/** A line's code without its comments and spacing, and the least of it that tells one line from another. */
-const codeOf = (line: string) => line.replace(/\/\*.*?\*\/|\/\/.*$/g, '').replace(/\s+/g, ''), codeChars = 8;
+/** A STUB line's text before its marker, without spacing, and the least of it that tells one stub from another. */
+const stubHead = (line: string) => line.slice(0, line.search(stubMark)).replace(/\s+/g, ''), headChars = 8;
 
 /** Text without what Pi's edit overlooks when it matches (spacing, the style of quotes and dashes): what differs after this cannot match. */
 const squashed = (text: string) => text.normalize('NFKC').replace(/[\s'"`‘-‟‐-―−-]/g, '');
 
 /**
- * For a small-window Warp model: adds Warp's check to each successful write and edit (its short form in a tiny
- * window), and the closest lines to each edit that matched nothing.
+ * For a small-window Warp model: adds Warp's check to each successful write and edit, and the closest lines to each
+ * edit that matched nothing.
  */
 export function registerFileCheck(pi: Pick<ExtensionAPI, 'on'>, model: (id: string) => WarpModel | undefined): void {
   // Pi applies an edit's parts all or none. A tiny window's model edits lines it last saw before a checkpoint, so one
@@ -117,11 +95,10 @@ export function registerFileCheck(pi: Pick<ExtensionAPI, 'on'>, model: (id: stri
   // Pi might still match loosely leaves the call as it was.
   //
   // Two slips of that memory leave no doubt about what the model means, and are mended rather than refused. It
-  // quotes a stub with the comment worded differently: a line whose code is one line's of the file is that line. And
-  // it ends an oldText with a line it believes it wrote: eleven stub lines and then `requestAnimationFrame(loop);`,
-  // which the file never had, cost a 3,200-token edit of eleven functions. So a part whose first or last lines are
-  // nowhere in the file, in code or in full, is matched without them; its newText goes in whole, since it holds what
-  // the model meant to stand there.
+  // quotes a STUB line with its comment worded differently: a line whose text before the marker is one stub's of the
+  // file is that stub. And it ends an oldText with a line it believes it wrote and the file never had: a part whose
+  // first or last lines are nowhere in the file is matched without them; its newText goes in whole, since it holds
+  // what the model meant to stand there.
   const partial = new Map<string, { edits: { oldText?: unknown }[]; applied: number[]; mended: string[]; text: string }>();
   pi.on('tool_call', (event, ctx) => {
     if (event.toolName !== 'edit' || ctx.model?.provider !== 'warp') return;
@@ -131,20 +108,21 @@ export function registerFileCheck(pi: Pick<ExtensionAPI, 'on'>, model: (id: stri
     let text: string;
     try { text = readFileSync(resolve(ctx.cwd, file), 'utf8').replaceAll('\r\n', '\n'); } catch { return; }
     const edits = input.edits as { oldText?: unknown }[], flat = squashed(text), mended: string[] = [];
-    const whole = text.split('\n'), exact = new Set(whole), byCode = new Map<string, string[]>();
-    for (const line of whole) if (codeOf(line).length >= codeChars) byCode.set(codeOf(line), [...byCode.get(codeOf(line)) ?? [], line]);
+    const whole = text.split('\n'), exact = new Set(whole), byHead = new Map<string, string[]>();
+    for (const line of whole) if (stubMark.test(line) && stubHead(line).length >= headChars) byHead.set(stubHead(line), [...byHead.get(stubHead(line)) ?? [], line]);
+    const stub = (line: string) => stubMark.test(line) ? byHead.get(stubHead(line)) : undefined;
     const fits = edits.map((edit, index) => {
       const old = typeof edit.oldText === 'string' ? edit.oldText.replaceAll('\r\n', '\n') : '';
       const count = old ? text.split(old).length - 1 : 0;
       if (count === 1) return edit;
       if (count > 1 || !old) return 'no';
       if (flat.includes(squashed(old))) return 'maybe';
-      const lines = old.split('\n').map(line => exact.has(line) || byCode.get(codeOf(line))?.length !== 1 ? line : byCode.get(codeOf(line))![0]!);
+      const lines = old.split('\n').map(line => exact.has(line) || stub(line)?.length !== 1 ? line : stub(line)![0]!);
       if (text.split(lines.join('\n')).length === 2) {
-        mended.push(`edits[${index}] was matched by its code: a comment in its oldText is worded differently in the file`);
+        mended.push(`edits[${index}] was matched by its STUB line: the comment in its oldText is worded differently in the file`);
         return { ...edit, oldText: lines.join('\n') };
       }
-      const absent = (line: string) => squashed(line) !== '' && !flat.includes(squashed(line)) && !byCode.has(codeOf(line));
+      const absent = (line: string) => squashed(line) !== '' && !flat.includes(squashed(line)) && !stub(line);
       for (const [head, tail] of edgeCuts) {
         const rest = lines.slice(head, lines.length - tail).join('\n'), cut = [...lines.slice(0, head), ...lines.slice(lines.length - tail)];
         if (!rest.trim() || !cut.every(absent) || text.split(rest).length !== 2) continue;
@@ -172,7 +150,8 @@ export function registerFileCheck(pi: Pick<ExtensionAPI, 'on'>, model: (id: stri
       const edits = left?.edits ?? (Array.isArray(input.edits) ? input.edits as { oldText?: unknown }[] : [{ oldText: input.oldText }]);
       try { note = editMissHint(file, readFileSync(resolve(ctx.cwd, file), 'utf8'), edits); } catch { return; }
     } else note = [...(left?.mended.length ? [`[Warp: ${left.mended.join('\n')}]`] : []), ...(left?.applied.length ? [editMissHint(file, left.text, left.edits, left.applied)] : []),
-      checkPath(ctx.cwd, file, tinyWindow(configured.contextWindow))].filter(Boolean).join('\n') || undefined;
+      // The call being answered is not on the branch yet, so the stubs it wrote are read from it.
+      checkPath(ctx.cwd, file, writtenStubs(ctx.sessionManager.getBranch(), [event.input]))].filter(Boolean).join('\n') || undefined;
     return note ? { content: [...event.content, { type: 'text', text: note }] } : undefined;
   });
 }

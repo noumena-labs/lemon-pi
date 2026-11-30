@@ -107,7 +107,7 @@ it('rewrites rather than extends the previous checkpoint when an update reaches 
 
 it('trims a small window\'s checkpoint to an eighth of the window, oldest completed items and decisions first', () => {
   const items = (name: string, n: number) => Array.from({ length: n }, (_, i) => `- ${name} ${String(i + 1).padStart(2, '0')}: ${'detail '.repeat(13)}`);
-  const checkpoint = ['## Goal', 'Build breakout.html in parts.', '', '## Constraints & Preferences', ...items('constraint', 4), '', '## Progress', '### Done', ...items('done', 12),
+  const checkpoint = ['## Goal', 'Build wordfreq.html in parts.', '', '## Constraints & Preferences', ...items('constraint', 4), '', '## Progress', '### Done', ...items('done', 12),
     '', '### In Progress', '- [ ] Part 3: update loop.', '', '### Blocked', '- None.', '', '## Key Decisions', ...items('decision', 8), '', '## Next Steps', '1. Replace //__PART3__ with Part 3.', '',
     '## Critical Context', ...items('fact', 9), '- fact 10: markers', '  - //__PART3__ ends the file'].join('\n');
   const fitted = fitCheckpoint(checkpoint, checkpointChars(6144), 6144);
@@ -117,7 +117,7 @@ it('trims a small window\'s checkpoint to an eighth of the window, oldest comple
   expect(fitted).toMatch(/## Key Decisions\n- \[… \d items cut to fit the 6,144-token window\]\n/);
   expect(fitted).toContain('- decision 08');
   expect(fitted).not.toContain('- decision 01');
-  for (const kept of ['## Goal\nBuild breakout.html in parts.', '### In Progress\n- [ ] Part 3: update loop.', '### Blocked\n- None.', '## Next Steps\n1. Replace //__PART3__ with Part 3.', '- constraint 04', '- fact 10: markers\n  - //__PART3__ ends the file'])
+  for (const kept of ['## Goal\nBuild wordfreq.html in parts.', '### In Progress\n- [ ] Part 3: update loop.', '### Blocked\n- None.', '## Next Steps\n1. Replace //__PART3__ with Part 3.', '- constraint 04', '- fact 10: markers\n  - //__PART3__ ends the file'])
     expect(fitted).toContain(kept);
   // A checkpoint within its share, or not in Pi's format, is left as it is.
   expect(fitCheckpoint(checkpoint, checkpoint.length, 6144)).toBe(checkpoint);
@@ -153,15 +153,15 @@ it('states what a small window\'s written files hold on disk in the checkpoint, 
   (h.ctx as { cwd: string }).cwd = cwd;
   // The write is in the history Pi keeps, which its file lists leave out.
   h.event.branchEntries = [{ type: 'message', id: 'write', parentId: null, timestamp: new Date().toISOString(),
-    message: { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'write', arguments: { path: 'game.js', content: '…' } }] } } as never];
+    message: { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'write', arguments: { path: 'game.js', content: 'function draw() { burst(); }\nfunction update(dt) { /* STUB: move the balls */ }\n' } }] } } as never];
   const summary = (await h.run())?.compaction?.summary ?? '';
-  expect(summary.slice(summary.indexOf('\n\n## File State'))).toBe('\n\n## File State\n[Warp file view, read from disk now]\ngame.js (3 lines): syntax OK\nfunctions: draw() 1 · update(dt) 2\n'
-    + 'stubs, exactly as on disk (each line is the whole oldText of an edit):\nfunction update(dt) { /* STUB: move the balls */ }\nproblems: calls functions it never declares: burst');
+  expect(summary.slice(summary.indexOf('\n\n## File State'))).toBe('\n\n## File State\n[Warp file view, read from disk now]\ngame.js (2 lines): syntax OK\n1: function draw() { burst(); }\n'
+    + 'STUB lines at 2, exactly as on disk (each is the whole oldText of an edit):\nfunction update(dt) { /* STUB: move the balls */ }');
   // The summary gives up the room the file state takes; Pi's file lists come on top.
   const prose = summary.slice(0, summary.indexOf('\n\n<read-files>'));
   const state = summary.slice(summary.indexOf('\n\n## File State'));
   expect(prose.length + state.length).toBeLessThanOrEqual(checkpointChars(model.contextWindow));
-  expect(h.runtime.requests[0]?.systemPrompt).toContain('Under In Progress, list the functions of each file still to write or fill.');
+  expect(h.runtime.requests[0]?.systemPrompt).toContain('Under In Progress, list the parts of each file still to write or fill.');
   // A large window states nothing.
   const large = harness(new FakeRuntime([{ type: 'text', delta: 'Checkpoint.' }]), true, { ...model, contextWindow: 65536 });
   (large.ctx as { cwd: string }).cwd = cwd;
@@ -170,12 +170,12 @@ it('states what a small window\'s written files hold on disk in the checkpoint, 
 });
 
 it('keeps a small window\'s cut-off checkpoint to its last complete line when the shorter retry is cut off too', async () => {
-  const checkpoint = '## Goal\nBuild breakout.html.\n\n## Next Steps\n1. Write part 7.\n- `slow` is a seconds timer; `freeze';
+  const checkpoint = '## Goal\nBuild wordfreq.html.\n\n## Next Steps\n1. Write part 7.\n- `slow` is a seconds timer; `freeze';
   const runtime = new FakeRuntime([{ type: 'text', delta: checkpoint }], { stopReason: 'length' });
   const h = harness(runtime);
   const summary = (await h.run())?.compaction?.summary;
   expect(runtime.requests).toHaveLength(2);
-  expect(summary).toContain('## Goal\nBuild breakout.html.\n\n## Next Steps\n1. Write part 7.\n\n[… the rest of this checkpoint was cut off at its output limit]');
+  expect(summary).toContain('## Goal\nBuild wordfreq.html.\n\n## Next Steps\n1. Write part 7.\n\n[… the rest of this checkpoint was cut off at its output limit]');
   expect(summary).not.toContain('`freeze');
   expect(h.abort).not.toHaveBeenCalled();
   expect(h.notify).not.toHaveBeenCalled();
@@ -280,9 +280,9 @@ describe('a tiny window', () => {
     (h.ctx as { cwd: string }).cwd = cwd;
     h.event.reason = reason;
     h.event.branchEntries = [
-      entry('ask', { role: 'user', content: 'Build breakout in game.js.', timestamp: 1 }),
-      entry('write', { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'thinking', thinking: 'Plan the paddle and the bricks.' }, { type: 'text', text: 'Writing it.' },
-        { type: 'toolCall', id: 'call-1', name: 'write', arguments: { path: 'game.js', content: 'function draw() {\n  burst();\n}' } }], timestamp: 2 }),
+      entry('ask', { role: 'user', content: 'Build wordfreq in game.js.', timestamp: 1 }),
+      entry('write', { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'thinking', thinking: 'Plan the parser and the tokens.' }, { type: 'text', text: 'Writing it.' },
+        { type: 'toolCall', id: 'call-1', name: 'write', arguments: { path: 'game.js', content: 'function draw() {\n  burst();\n}\nfunction update(dt) { /* STUB: move the balls */ }' } }], timestamp: 2 }),
       entry('wrote', { role: 'toolResult', toolCallId: 'call-1', toolName: 'write', content: [{ type: 'text', text: 'Successfully wrote to game.js' }], isError: false, timestamp: 3 }),
       entry('edit', { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'call-2', name: 'edit', arguments: { path: 'game.js', edits: [{ oldText: 'draw()', newText: 'paint()' }] } }], timestamp: 4 }),
       entry('missed', { role: 'toolResult', toolCallId: 'call-2', toolName: 'edit', content: [{ type: 'text', text: 'Could not find edits[0] in game.js.' }], isError: true, timestamp: 5 })];
@@ -293,13 +293,12 @@ describe('a tiny window', () => {
     const h = await setUp('threshold');
     const result = (await h.run())?.compaction as { summary: string; firstKeptEntryId: string | null; tokensBefore: number; details: Record<string, unknown> };
     expect(h.runtime.requests).toHaveLength(0);
-    expect(result.summary).toBe(['## Requests', '- Build breakout in game.js.', '## Steps so far', '1. write game.js: 3 lines',
+    expect(result.summary).toBe(['## Requests', '- Build wordfreq in game.js.', '## Steps so far', '1. write game.js: 4 lines',
       '2. edit game.js: replaced "draw()" (1 line now) → failed: Could not find edits[0] in game.js.',
-      '[Warp file view, read from disk now]', 'game.js (4 lines): syntax OK', 'functions: draw() 1 · update(dt) 2',
-      'stubs, exactly as on disk (each line is the whole oldText of an edit):', 'function update(dt) { /* STUB: move the balls */ }',
-      'problems: calls functions it never declares: burst',
-      'Next: fill the stubs in game.js with edit, a few per call, starting at update (line 2). A stub line quoted above is its exact oldText; no read is needed.',
-      'Your last step follows as you made it. It is the last step listed, and the file view already includes it.'].join('\n'));
+      '[Warp file view, read from disk now]', 'game.js (3 lines): syntax OK', '1: function draw() { burst(); }',
+      'STUB lines at 2, exactly as on disk (each is the whole oldText of an edit):', 'function update(dt) { /* STUB: move the balls */ }',
+      'Next: fill the STUB lines in game.js with edit, a few per call, starting at line 2. A STUB line quoted above is its exact oldText; no read is needed.',
+      'Below is your last step with its result, as it happened. It is done: it is the last step listed, and the file view already includes it. Continue from its result.'].join('\n'));
     // The last exchange stays as the model made it; nothing of the reasoning or the written code is in the checkpoint.
     expect(result.firstKeptEntryId).toBe('edit');
     expect(result.tokensBefore).toBe(11032);
@@ -320,7 +319,7 @@ describe('a tiny window', () => {
     const h = await setUp(reason);
     const result = (await h.run())?.compaction as { summary: string; firstKeptEntryId: string | null };
     expect(result.firstKeptEntryId).toBeNull();
-    expect(result.summary).toContain('## Steps so far\n1. write game.js: 3 lines');
+    expect(result.summary).toContain('## Steps so far\n1. write game.js: 4 lines');
     expect(h.runtime.requests).toHaveLength(0);
   });
 });

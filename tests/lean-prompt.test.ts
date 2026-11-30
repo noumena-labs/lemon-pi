@@ -23,9 +23,16 @@ it('gives a tiny Warp window a short prompt in place of Pi\'s, unless the user s
     return event.systemPromptOptions.customPrompt;
   };
   expect(run('tiny')).toBe(leanPrompt(6144));
-  expect(leanPrompt(6144).length).toBeLessThanOrEqual(1500);
-  expect(leanPrompt(6144)).toContain('A file over about 61 lines: first write a skeleton');
-  expect(leanPrompt(6144)).toContain('and last the lines that wire and start it (event listeners, the first call)');
+  expect(leanPrompt(6144, 'linux').length).toBeLessThanOrEqual(1500);
+  expect(leanPrompt(6144)).toContain('A new file over about 61 lines does not fit one tool call. Write its outline first');
+  expect(leanPrompt(6144)).toContain('To find something in a file, search for it (grep -n) before you read the file through.');
+  // Only on Windows does the shell differ from what a model assumes of a tool named bash.
+  const shell = 'bash: a Unix shell on Windows. Use rm, cp and ls, not del, copy or dir. Keep scratch files in the working directory with relative paths, not in /tmp.';
+  expect(leanPrompt(6144, 'win32').split('\n')).toContain(shell);
+  expect(leanPrompt(6144, 'win32').length).toBeLessThanOrEqual(1650);
+  expect(leanPrompt(6144, 'linux')).not.toContain('Windows'); expect(leanPrompt(6144, 'darwin')).toBe(leanPrompt(6144, 'linux'));
+  // The prompt is about working in a small window, whatever the task: it names no language and no kind of program.
+  expect(leanPrompt(6144)).not.toMatch(/canvas|game|pixel|px\/s|listener|keys|mouse|frames|HTML|function name/i);
   expect(run('tiny', 'My own prompt.')).toBe('My own prompt.');
   expect(run('small')).toBeUndefined(); expect(run('tiny', undefined, 'openai')).toBeUndefined();
 });
@@ -43,55 +50,44 @@ it('declares Pi\'s built-in tools briefly with their schemas intact', () => {
   expect(deploy).toBe(tools[1]);
 });
 
-it('drops a variable\'s value from a view short of room when it is an expression, before any number', async () => {
-  const cwd = await mkdtemp(join(tmpdir(), 'warp-values-'));
-  await writeFile(join(cwd, 'game.js'), 'const W = 900, LEFT = (W - 12 * 64) / 2 + 100;\nfunction width() { return W + LEFT; }\nwidth();\n');
-  const full = renderFileView(cwd, ['game.js'], 100_000)!;
-  expect(full).toContain('vars: W=900 · LEFT=(W - 12 * 64) / 2 + 100\n');
-  expect(renderFileView(cwd, ['game.js'], full.length - 1)).toContain('vars: W=900 · LEFT\n');
-  expect(renderFileView(cwd, ['game.js'], full.length - 23)).toContain('vars: W · LEFT\n');
-  await rm(cwd, { recursive: true, force: true });
-});
-
-it('says in a view what a state holds, which fields are added later, and what the file listens for', async () => {
-  const cwd = await mkdtemp(join(tmpdir(), 'warp-facts-'));
-  const script = ['const S = { mode: "menu", slow: 0 };', 'function start() { S.mode = "play"; S.slowT = 0; }', 'start();'];
-  const page = (lines: string[]) => ['<!DOCTYPE html>', '<body>', '<script>', ...lines, '</script>', '</body>', ''].join('\n');
-  await writeFile(join(cwd, 'page.html'), page(script));
-  await writeFile(join(cwd, 'wired.html'), page([...script, 'addEventListener("keydown", start);', 'document.body.onclick = start;']));
-  await writeFile(join(cwd, 'tool.js'), script.join('\n'));
-  // From the 20:44 run: a model read a file three times for the values of S.mode, and took S.slowT for a misspelling of slow.
-  expect(renderFileView(cwd, ['page.html'], 100_000)).toContain("S (line 4): mode='menu'|'play' · slow · slowT (added at line 5)\nfunctions: start() 5\nlisteners: none");
-  // From the 22:32 run: seven turns of reads looking for key handlers the file did not have.
-  expect(renderFileView(cwd, ['wired.html'], 100_000)).toContain('functions: start() 5\nlisteners: keydown 7 · click 8');
-  expect(renderFileView(cwd, ['tool.js'], 100_000)).not.toContain('listeners');
-  await rm(cwd, { recursive: true, force: true });
-});
-
-it('views the files a session wrote, most recent first, and keeps stubs and problems when it must cut', async () => {
+it('views the files a session wrote, most recent first, as their outlines with the STUB lines it wrote', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'warp-view-'));
-  const stubs = Array.from({ length: 6 }, (_, i) => `function part${i}(state, dt) { /* STUB: part ${i} */ }`);
-  await writeFile(join(cwd, 'game.js'), [`const SPEED = 300, GRAVITY = 9.8;`, 'const S = { paddle: { x: 0, w: 80 }, balls: [], score: 0 };',
-    ...Array.from({ length: 40 }, (_, i) => `function helper${i}(a, b, c) { return S.score + a + b + c + ${i}; }`), ...stubs,
-    'S.balls.push({ x: 1, y: 2, vx: SPEED, vy: GRAVITY });', 'helper0(S.paddle.speed);', ''].join('\n'));
-  await writeFile(join(cwd, 'style.css'), 'body { margin: 0; }\n');
+  const stubs = ['def load(path):  # STUB: open, parse JSON, return a list', 'def save(path, items):  # STUB: write JSON, indented'];
+  await writeFile(join(cwd, 'store.py'), ['import json', 'LIMIT = 100', 'class Store:', '    def __init__(self, path):', '        self.path = path', stubs[0], '    pass', stubs[1], '    pass', '# STUB: older note, not this session\'s', ''].join('\n'));
+  await writeFile(join(cwd, 'cli.js'), 'const store = require("./store");\nfunction main(argv) {\n  return argv +;\n}\n');
+  await writeFile(join(cwd, 'README.md'), '# Store\n\nText.\n\n## Usage\n');
   const entry = (name: string, path: string) => ({ type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: path, name, arguments: { path } }] } }) as never;
-  const files = touchedFiles([{ type: 'compaction', details: { modifiedFiles: ['old.js'] } } as never,
-    entry('write', 'game.js'), entry('write', 'style.css'), entry('edit', 'game.js'), entry('read', 'notes.md')]);
-  expect(files).toEqual(['game.js', 'style.css', 'old.js']);
-  const full = renderFileView(cwd, files, 100_000)!;
-  expect(full).toContain('game.js (51 lines): syntax OK\nvars: SPEED=300 · GRAVITY=9.8\nS (line 2): paddle{x,w} · balls[] · score\nbuilt: S.balls ← {x,y,vx,vy} (49)\nfunctions: helper0(a, b, c) 3');
-  expect(full).toContain(`stubs, exactly as on disk (each line is the whole oldText of an edit):\n${stubs.join('\n')}\nproblems: reads properties nothing sets: .speed (line 50)`);
-  expect(full.endsWith('style.css (2 lines)\nold.js: not on disk')).toBe(true);
-  // A tight budget drops values, names all but the first stubs by line, drops shapes and parameters, then whole
-  // lists; never a stub or a problem.
-  const tight = renderFileView(cwd, files, 900)!;
-  expect(tight.length).toBeLessThanOrEqual(900);
-  expect(tight).not.toContain('SPEED=300'); expect(tight).not.toContain('built:');
-  for (const line of [...stubs.slice(0, 4), 'more stubs: part4 (line 47), part5 (line 48)', 'problems: reads properties nothing sets: .speed (line 50)']) expect(tight).toContain(line);
-  // Room left at the level that fits goes to quoting more stubs than the first four, in the file's order.
-  const roomier = [1000, 1100, 1200, 1300, 1400, 1500].map(chars => renderFileView(cwd, files, chars)!).find(view => view.includes(stubs[4]!) && !view.includes('SPEED=300'));
+  const files = touchedFiles([{ type: 'compaction', details: { modifiedFiles: ['gone.py'] } } as never,
+    entry('write', 'store.py'), entry('write', 'README.md'), entry('write', 'cli.js'), entry('edit', 'store.py'), entry('read', 'notes.md')]);
+  expect(files).toEqual(['store.py', 'cli.js', 'README.md', 'gone.py']);
+  expect(renderFileView(cwd, files, 100_000, new Set(stubs))).toBe(['[Warp file view, read from disk now]',
+    'store.py (10 lines)', '2: LIMIT = 100', '3: class Store:', '  4: def __init__(self, path):',
+    'STUB lines at 6, 8, exactly as on disk (each is the whole oldText of an edit):', ...stubs,
+    "cli.js (4 lines): syntax error at line 3: Unexpected token ';'", 'line 3, exactly as on disk:', '  return argv +;', '1: const store = require("./store");', '2: function main(argv) {',
+    'README.md (5 lines)', '1: # Store', '5: ## Usage',
+    'gone.py: not on disk now'].join('\n'));
+  expect(renderFileView(cwd, [], 900)).toBeUndefined();
+  await rm(cwd, { recursive: true, force: true });
+});
+
+it('cuts a view to its room by dropping detail, never a STUB line or a syntax error', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'warp-view-'));
+  const stubs = Array.from({ length: 6 }, (_, at) => `function part${at}(state, dt) { /* STUB: part ${at} */ }`);
+  await writeFile(join(cwd, 'app.js'), ['const SPEED = 300, GRAVITY = 9.8;', 'const S = {', '  score: 0, lives: 3,', '  parser: { x: 0, w: 80 },', '};',
+    ...Array.from({ length: 40 }, (_, at) => `function helper${at}(a, b, c) { return S.score + a + b + c + ${at}; }`), 'class Shape {', '  area(scale) {', '    return scale;', '  }', '}', ...stubs, ''].join('\n'));
+  const written = new Set(stubs), full = renderFileView(cwd, ['app.js'], 100_000, written)!;
+  expect(full).toContain('app.js (56 lines): syntax OK\n1: const SPEED = 300, GRAVITY = 9.8;\n2: const S = { score: 0, lives: 3, parser: { x: 0, w: 80 }, };\n6: function helper0(a, b, c) { return S.score + a + b + c + 0; }');
+  expect(full).toContain(`46: class Shape {\n  47: area(scale) {\nSTUB lines at 51, 52, 53, 54, 55, 56, exactly as on disk (each is the whole oldText of an edit):\n${stubs.join('\n')}`);
+  // Short of room: the literal's first line only, shorter lines, the later stubs named by line, then the values and
+  // the indented definitions go, then lines from the end, with a count.
+  const tight = renderFileView(cwd, ['app.js'], 1200, written)!;
+  expect(tight.length).toBeLessThanOrEqual(1200);
+  expect(tight).not.toContain('score: 0'); expect(tight).not.toContain('SPEED'); expect(tight).not.toContain('area(scale)');
+  for (const line of [...stubs.slice(0, 4), 'more STUB lines at 55, 56', '6: function helper0(a, b, c) { return S.score + a + b + c + 0;…']) expect(tight).toContain(line);
+  expect(tight).toMatch(/\(\d+ more definitions not shown\)$/);
+  // Room left at the level that fits goes to quoting more stubs, in the file's order.
+  const roomier = [2400, 2600, 2800, 3000, 3200].map(chars => renderFileView(cwd, ['app.js'], chars, written)!).find(view => view.includes(stubs[4]!) && !view.includes('score: 0'));
   expect(roomier).toBeDefined();
   expect(roomier!.indexOf(stubs[3]!)).toBeLessThan(roomier!.indexOf(stubs[4]!));
-  expect(renderFileView(cwd, [], 900)).toBeUndefined();
+  await rm(cwd, { recursive: true, force: true });
 });

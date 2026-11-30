@@ -8,18 +8,18 @@ import { readCatalog } from '../src/provider/catalog.js';
 import { leanPrompt, leanTools } from '../src/provider/lean-prompt.js';
 import { registerCompletionGate } from '../src/provider/completion-gate.js';
 import { registerWarpCatalog } from '../src/provider/management.js';
-import { toPiModel } from '../src/provider/models.js';
+import { compactionSettings, toPiModel } from '../src/provider/models.js';
 import { FakeRuntime, type Step } from './fake-runtime.js';
 import { writeUmaFixture } from './uma-fixture.js';
 import { model } from './fixtures.js';
 
 /** Replies in order, one per request, so Pi's real tools and Warp's hooks run between them. */
 class QueuedRuntime extends FakeRuntime {
-  replies: { steps: Step[]; stopReason: 'stop' | 'toolUse' }[] = [];
+  replies: { steps: Step[]; stopReason: 'stop' | 'toolUse' | 'length'; lostTokens?: number }[] = [];
   override async generate(request: WarpRequest, options: Parameters<FakeRuntime['generate']>[1]) {
     const next = this.replies.shift() ?? { steps: [{ type: 'text', delta: 'Out of replies.' }], stopReason: 'stop' as const };
     this.steps = next.steps;
-    this.result = { stopReason: next.stopReason, usage: { inputTokens: 1000, outputTokens: 100 } };
+    this.result = { stopReason: next.stopReason, usage: { inputTokens: 1000, outputTokens: next.lostTokens ?? 100 }, ...(next.lostTokens ? { lostTokens: next.lostTokens } : {}) };
     return super.generate(request, options);
   }
 }
@@ -29,7 +29,7 @@ const say = (text: string) => ({ steps: [{ type: 'text' as const, delta: text }]
 const text = (message: WarpRequest['messages'][number] | undefined) => JSON.stringify(message?.content ?? '');
 
 /** A real Pi session on a 6,144-token Warp model in a temporary directory, with read, write and edit. */
-async function tinySession(run: (session: Awaited<ReturnType<typeof createAgentSession>>['session'], runtime: QueuedRuntime, directory: string) => Promise<void>): Promise<void> {
+async function tinySession(run: (session: Awaited<ReturnType<typeof createAgentSession>>['session'], runtime: QueuedRuntime, directory: string) => Promise<void>, compaction: object = { enabled: false }): Promise<void> {
   const directory = await mkdtemp(path.join(tmpdir(), 'warp-tiny-'));
   const runtime = new QueuedRuntime();
   let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | undefined;
@@ -39,7 +39,7 @@ async function tinySession(run: (session: Awaited<ReturnType<typeof createAgentS
     await writeUmaFixture(path.join(directory, 'model.uma'), { tools: true, thinking: true });
     await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'tiny-fixture', artifactPath: '../../model.uma', contextWindow: 6144 }] }));
     const catalog = await readCatalog(filename);
-    const settings = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+    const settings = SettingsManager.inMemory({ compaction, retry: { enabled: false } });
     const loader = new DefaultResourceLoader({ cwd: directory, agentDir: directory, settingsManager: settings,
       noExtensions: true, noSkills: true, noPromptTemplates: true, noThemes: true, noContextFiles: true,
       extensionFactories: [pi => { registerWarpCatalog(pi, filename, catalog, undefined, { runtimeFactory: () => runtime }); }] });
@@ -57,23 +57,23 @@ async function tinySession(run: (session: Awaited<ReturnType<typeof createAgentS
 }
 
 it('works a tiny window from disk: lean prompt, the model\'s own turns, guards, and a gate before it finishes', () => tinySession(async (session, runtime, directory) => {
-  const stub = 'function update(dt) { /* STUB: move each ball by its velocity */ }';
-  const skeleton = ['const S = { balls: [] };', stub, 'function frame() { update(1); requestAnimationFrame(frame); }', 'frame();', ''].join('\n');
+  const stub = 'function update(dt) { /* STUB: move each item by its speed */ }', second = 'function report() { /* STUB: print how many items there are */ }';
+  const skeleton = ['const S = { items: [] };', stub, second, 'update(1); report();', ''].join('\n');
   runtime.replies = [
-    call('write-1', 'write', { path: 'game.js', content: skeleton }, 'Plan: a skeleton first, then fill update.'),
+    call('write-1', 'write', { path: 'app.js', content: skeleton }, 'Plan: an outline first, then fill update.'),
     // A call that copies one of Warp's notes is refused.
-    call('write-2', 'write', { path: 'game.js', content: '[Warp check of game.js: 5 lines]' }),
-    call('read-1', 'read', { path: 'game.js' }),
+    call('write-2', 'write', { path: 'app.js', content: '[Warp check of app.js: 4 lines]' }),
+    call('read-1', 'read', { path: 'app.js' }),
     // Reading the same lines again is refused: they are above.
-    call('read-2', 'read', { path: 'game.js' }),
-    call('edit-1', 'edit', { path: 'game.js', edits: [{ oldText: stub, newText: 'function update(dt) { for (const b of S.balls) b.x += b.vx * dt; }' }] }),
-    say('Done: game.js is complete.'),
-    // The gate found a field nothing sets, and the run went on.
+    call('read-2', 'read', { path: 'app.js' }),
+    call('edit-1', 'edit', { path: 'app.js', edits: [{ oldText: stub, newText: 'function update(dt) { for (const item of S.items) item.x += item.speed * dt; }' }] }),
+    say('Done: app.js is complete.'),
+    // The gate found a STUB line still on disk, and the run went on.
     // One part of this edit is of a line the file never had: Pi applies the part that matches.
-    call('edit-2', 'edit', { path: 'game.js', edits: [{ oldText: 'function draw() { S.balls.forEach(paint); }', newText: 'function draw() {}' }, { oldText: 'const S = { balls: [] };', newText: 'const S = { balls: [{ x: 0, vx: 60 }] };' }] }),
-    say('Done: every ball now has a velocity.'),
+    call('edit-2', 'edit', { path: 'app.js', edits: [{ oldText: 'function total() { return S.items.length; }', newText: 'function total() {}' }, { oldText: second, newText: 'function report() { console.log(S.items.length); }' }] }),
+    say('Done: both functions are written.'),
   ];
-  await session.prompt('Write a tiny game loop in game.js.');
+  await session.prompt('Write a small update loop in app.js.');
   const requests = runtime.requests;
   expect(requests).toHaveLength(8);
 
@@ -85,13 +85,13 @@ it('works a tiny window from disk: lean prompt, the model\'s own turns, guards, 
   expect(JSON.stringify(requests[0]!.tools).length).toBeLessThan(900);
   expect(requests[0]!.messages.map(message => message.role)).toEqual(['user']);
 
-  // After the write the model sees its own reasoning, call and result as it made them, with Warp's short check.
+  // After the write the model sees its own reasoning, call and result as it made them, with Warp's check.
   const afterWrite = requests[1]!.messages;
   expect(afterWrite.map(message => message.role)).toEqual(['user', 'assistant', 'toolResult']);
   expect(text(afterWrite[1])).toContain('"id":"write-1"');
-  expect(text(afterWrite[1])).toContain('requestAnimationFrame');
-  expect(text(afterWrite[2])).toContain('[Warp check of game.js: 5 lines; syntax OK; 1 stub left: update (line 2).]');
-  expect(text(afterWrite[1])).toContain('Plan: a skeleton first, then fill update.');
+  expect(text(afterWrite[1])).toContain('update(1); report();');
+  expect(text(afterWrite[2])).toContain('[Warp check of app.js: 4 lines; syntax OK; 2 STUB lines left, at 2, 3.]');
+  expect(text(afterWrite[1])).toContain('Plan: an outline first, then fill update.');
 
   // Each request begins with the one before it: nothing already sent is rewritten.
   for (let at = 1; at < requests.length; at++)
@@ -100,20 +100,21 @@ it('works a tiny window from disk: lean prompt, the model\'s own turns, guards, 
 
   // Warp's note is never written as code, and lines already above are not read again.
   expect(text(requests[2]!.messages.at(-1))).toContain('[Warp: text starting [Warp is a note from Warp, not code.');
-  expect(await readFile(path.join(directory, 'game.js'), 'utf8')).not.toContain('[Warp');
-  expect(text(requests[3]!.messages.at(-1))).toContain('const S = { balls: [] };');
+  expect(await readFile(path.join(directory, 'app.js'), 'utf8')).not.toContain('[Warp');
+  expect(text(requests[3]!.messages.at(-1))).toContain('const S = { items: [] };');
   expect(requests[4]!.messages.at(-1)).toMatchObject({ role: 'toolResult', isError: true });
-  expect(text(requests[4]!.messages.at(-1))).toContain('[Warp: lines 1–4 of game.js are already above, from your earlier read, and the file has not changed.');
+  expect(text(requests[4]!.messages.at(-1))).toContain('[Warp: lines 1–4 of app.js are already above, from your earlier read, and the file has not changed.');
 
-  // The model said it was done with a field nothing sets; the gate sent it back once, and it fixed it.
+  // The model said it was done with a STUB line it wrote still on disk; the gate sent it back once, and it filled it.
   const gates = session.sessionManager.getBranch().filter(entry => entry.type === 'custom_message' && entry.customType === 'warp-gate');
   expect(gates).toHaveLength(1);
-  expect(JSON.stringify(gates[0])).toContain('reads properties nothing sets: .vx (line 2)');
+  expect(JSON.stringify(gates[0])).toContain('app.js: 1 STUB line left, at 3');
   expect(text(requests[6]!.messages.at(-1))).toContain('not finished');
-  expect(await readFile(path.join(directory, 'game.js'), 'utf8')).toContain('const S = { balls: [{ x: 0, vx: 60 }] };');
-  expect(text(requests[7]!.messages.at(-1))).toContain('Successfully replaced 1 block(s) in game.js.');
-  expect(text(requests[7]!.messages.at(-1))).toContain('[Warp: applied only edits[1]. In game.js, edits[0] matched nothing exactly; the closest lines are');
-  expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done: every ball now has a velocity.' }] });
+  expect(await readFile(path.join(directory, 'app.js'), 'utf8')).toContain('function report() { console.log(S.items.length); }');
+  expect(text(requests[7]!.messages.at(-1))).toContain('Successfully replaced 1 block(s) in app.js.');
+  expect(text(requests[7]!.messages.at(-1))).toContain('[Warp: applied only edits[1]. In app.js, edits[0] matched nothing exactly; the closest lines are');
+  expect(text(requests[7]!.messages.at(-1))).toContain('[Warp check of app.js: 4 lines; syntax OK; no STUB left.]');
+  expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done: both functions are written.' }] });
 }), 30_000);
 
 it('writes a tiny window\'s checkpoint itself when the reply would lack room, and keeps the last exchange as it was', () => tinySession(async (session, runtime, directory) => {
@@ -142,7 +143,7 @@ it('writes a tiny window\'s checkpoint itself when the reply would lack room, an
   expect(checkpoint).toContain('## Requests\\n- Write the ball functions in game.js.');
   expect(checkpoint).toContain('## Steps so far\\n1. write game.js: 12 lines\\n2. edit game.js: replaced spawn (32 lines now)');
   expect(checkpoint).toContain('[Warp file view, read from disk now]\\ngame.js (');
-  expect(checkpoint).toMatch(/Next: fill the stubs in game\.js with edit, a few per call, starting at (\w+) \(line \d+\)\. A stub line quoted above is its exact oldText; no read is needed\.\\nYour last step follows as you made it\./);
+  expect(checkpoint).toMatch(/Next: fill the STUB lines in game\.js with edit, a few per call, starting at line \d+\. A STUB line quoted above is its exact oldText; no read is needed\.\\nBelow is your last step with its result, as it happened\. It is done:/);
   // What it kept is the latest edit, whole.
   expect(text(after[1])).toContain(`"id":"edit-${at - 1}"`);
   expect(text(after[1])).toContain('step 30 of thirty');
@@ -155,22 +156,99 @@ it('writes a tiny window\'s checkpoint itself when the reply would lack room, an
   expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop' });
 }), 30_000);
 
-it('sends a tiny window back at most twice per request, and never for an aborted run or a file with nothing to fix', async () => {
+it('sends a tiny window back at most twice per request, only for what it is certain of, and never for an aborted run', async () => {
   const cwd = await mkdtemp(path.join(tmpdir(), 'warp-gate-'));
-  await writeFile(path.join(cwd, 'game.js'), 'function update(dt) { /* STUB: move */ }\nupdate(1);\n');
+  const stubbed = 'def load(path):  # STUB: open the file, parse JSON, return a list\n    pass\n';
+  await writeFile(path.join(cwd, 'store.py'), stubbed);
   type Handler = (event: unknown, ctx: unknown) => { entries?: unknown[]; continue?: boolean } | undefined;
   let handler: Handler | undefined;
   registerCompletionGate({ on: ((name: string, registered: Handler) => { if (name === 'agent_before_settle') handler = registered; }) } as never, () => ({ ...model, contextWindow: 6144 }));
-  const wrote = { type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: 'w', name: 'write', arguments: { path: 'game.js' } }] } };
-  const gate = { type: 'custom_message', customType: 'warp-gate' };
-  const settle = (entries: unknown[], outcome = 'completed') => handler!({ outcome, entries: [], context: { contextMessages: [{ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done.' }] }] } },
-    { cwd, model: { provider: 'warp', id: 'tiny' }, sessionManager: { getBranch: () => [{ type: 'message', message: { role: 'user', content: 'Go.' } }, ...entries] } });
+  const write = (file: string, content: string) => ({ type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: file, name: 'write', arguments: { path: file, content } }] } });
+  const wrote = write('store.py', stubbed), gate = { type: 'custom_message', customType: 'warp-gate' };
+  const done = { type: 'message', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done.' }] } };
+  const settle = (entries: unknown[], outcome = 'completed', last: unknown = done) => handler!({ outcome, entries: [] },
+    { cwd, model: { provider: 'warp', id: 'tiny' }, sessionManager: { getBranch: () => [{ type: 'message', message: { role: 'user', content: 'Go.' } }, ...entries, last] } });
   expect(settle([wrote])).toMatchObject({ continue: true, entries: [{ type: 'custom_message', customType: 'warp-gate', display: true,
-    content: '[Warp: the work is not finished. Warp\'s check of the files on disk found:\ngame.js: 1 stub left: update (line 1)\nFix these, then finish.]' }] });
+    content: '[Warp: the work is not finished. On disk:\nstore.py: 1 STUB line left, at 1\nFinish these, then say you are done.]' }] });
   expect(settle([wrote, gate])?.continue).toBe(true);
   expect(settle([wrote, gate, gate])).toBeUndefined();
   expect(settle([wrote], 'aborted')).toBeUndefined();
-  await writeFile(path.join(cwd, 'game.js'), 'function update(dt) { return dt; }\nupdate(1);\n');
-  expect(settle([wrote])).toBeUndefined();
+  // A STUB comment the session did not write is not its to fill: the same file, edited without writing that line.
+  expect(settle([write('store.py', 'def load(path):\n    return []\n')])).toBeUndefined();
+  // A file that does not parse is sent back; code that parses and is wrong is the model's to find with its tools.
+  await writeFile(path.join(cwd, 'cli.js'), 'function main(argv) {\n  return argv +;\n}\n');
+  expect(settle([write('cli.js', 'x')])).toMatchObject({ continue: true, entries: [{ content: "[Warp: the work is not finished. On disk:\ncli.js: syntax error at line 2: Unexpected token ';'\nFinish these, then say you are done.]" }] });
+  await writeFile(path.join(cwd, 'cli.js'), 'function main(argv) {\n  return missing(argv).nothing;\n}\n');
+  expect(settle([write('cli.js', 'x')])).toBeUndefined();
+  // A reply the limit cut off ends a run too. With work unfinished on disk it is sent back from a checkpoint that
+  // keeps nothing before it, so the next reply has the most room the window gives. Pi's own retry may have left the
+  // reply out of the context, so the branch is what is read.
+  const cut = (lost?: number) => ({ type: 'message', message: { role: 'assistant', stopReason: 'length', content: [{ type: 'thinking', thinking: 'All of it in one edit.' }],
+    ...(lost ? { diagnostics: [{ type: 'warp_tool_call_lost', timestamp: 0, details: { outputTokens: lost } }] } : {}) } });
+  const sent = settle([wrote], 'completed', cut())!;
+  expect(sent).toMatchObject({ continue: true, entries: [{ type: 'compaction', firstKeptEntryId: null, details: { modifiedFiles: ['store.py'] } },
+    { type: 'custom_message', customType: 'warp-gate', content: '[Warp: the work is not finished. On disk:\nstore.py: 1 STUB line left, at 1\nFinish these, then say you are done.]' }] });
+  expect((sent.entries![0] as { summary: string }).summary).toContain('Your last reply was cut off at the window\'s limit before it finished.');
+  // One that lost a tool call took no step, whatever is on disk: a first write that did not fit leaves nothing there.
+  const retried = settle([], 'completed', cut(1796))!;
+  expect(retried).toMatchObject({ continue: true, entries: [{ type: 'compaction', firstKeptEntryId: null },
+    { type: 'custom_message', customType: 'warp-gate', content: '[Warp: the step your last reply was writing did not happen. Take it again, in smaller parts.]' }] });
+  expect((retried.entries![0] as { summary: string }).summary).toBe('## Requests\n- Go.\nYour last reply was cut off at the window\'s limit while writing a tool call of about 1,796 tokens, and the call was lost: nothing of it was written, and it is not among the steps above. Write less in one call: one part now, and the rest left as STUB lines that say what is planned.');
+  // An answer that ran out of room with nothing unfinished on disk is the answer, and the limit of two holds for all.
+  expect(settle([], 'completed', cut())).toBeUndefined();
+  expect(settle([gate, gate], 'completed', cut(1796))).toBeUndefined();
+  expect(settle([], 'aborted', cut(1796))).toBeUndefined();
   await rm(cwd, { recursive: true, force: true });
 });
+
+it('continues a tiny window\'s run from a fresh checkpoint when the limit cut its reply off', () => tinySession(async (session, runtime, directory) => {
+  const stub = 'function update(dt) { /* STUB: move each item by its speed */ }';
+  runtime.replies = [
+    call('write-1', 'write', { path: 'app.js', content: ['const S = { items: [] };', stub, 'update(1);', ''].join('\n') }),
+    // The whole function in one call did not fit: the runtime's passes ran out and the reply ended at the limit.
+    { steps: [{ type: 'thinking', delta: 'All of update() in one edit.' }], stopReason: 'length', lostTokens: 1796 },
+    call('edit-1', 'edit', { path: 'app.js', edits: [{ oldText: stub, newText: 'function update(dt) { for (const item of S.items) item.x += item.speed * dt; }' }] }),
+    say('Done: update is written.'),
+  ];
+  await session.prompt('Write a small update loop in app.js.');
+  const requests = runtime.requests;
+  expect(requests).toHaveLength(4);
+  // The request after the cut-off reply: Warp's checkpoint, which says what happened, then what is left on disk.
+  const after = requests[2]!.messages;
+  expect(after.map(message => message.role)).toEqual(['user', 'user']);
+  expect(text(after[0])).toContain('## Requests\\n- Write a small update loop in app.js.\\n## Steps so far\\n1. write app.js: 4 lines\\n[Warp file view, read from disk now]');
+  expect(text(after[0])).toContain('Your last reply was cut off at the window\'s limit while writing a tool call of about 1,796 tokens, and the call was lost');
+  expect(JSON.stringify(after)).not.toContain('All of update() in one edit.');
+  expect(text(after[1])).toContain('[Warp: the work is not finished. On disk:\\napp.js: 1 STUB line left, at 2');
+  const branch = session.sessionManager.getBranch();
+  expect(branch.filter(entry => entry.type === 'compaction')).toHaveLength(1);
+  expect(branch.filter(entry => entry.type === 'custom_message' && entry.customType === 'warp-gate')).toHaveLength(1);
+  expect(await readFile(path.join(directory, 'app.js'), 'utf8')).not.toContain('STUB');
+  expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done: update is written.' }] });
+}), 30_000);
+
+// With Pi's compaction on, Pi leaves a cut-off reply out of the context and retries once from a checkpoint it asks
+// Warp for. With little history it has nothing to compact and does not retry: the gate then continues the run.
+it.each([[0, 'the gate'], [3, 'Pi']] as const)('continues a cut-off run after %i earlier files, through %s', (earlier, by) => tinySession(async (session, runtime, directory) => {
+  const stub = 'function update(dt) { /* STUB: move each item by its speed */ }';
+  const filler = (name: string) => Array.from({ length: 30 }, (_, at) => `export const ${name}${at} = ${at}; // one of thirty constants of ${name}`).join('\n');
+  runtime.replies = [
+    ...Array.from({ length: earlier }, (_, at) => call(`data-${at}`, 'write', { path: `data${at}.js`, content: filler(`d${at}`) })),
+    call('write-1', 'write', { path: 'app.js', content: ['const S = { items: [] };', stub, 'update(1);', ''].join('\n') }),
+    { steps: [{ type: 'thinking', delta: 'All of update() in one edit.' }], stopReason: 'length', lostTokens: 1796 },
+    call('edit-1', 'edit', { path: 'app.js', edits: [{ oldText: stub, newText: 'function update(dt) { for (const item of S.items) item.x += item.speed * dt; }' }] }),
+    say('Done: update is written.'),
+  ];
+  await session.prompt('Write a small update loop in app.js.');
+  const requests = runtime.requests, branch = session.sessionManager.getBranch();
+  expect(requests).toHaveLength(earlier + 4);
+  expect(branch.filter(entry => entry.type === 'context_edit')).toHaveLength(1);
+  expect(branch.filter(entry => entry.type === 'compaction')).toHaveLength(1);
+  expect(branch.filter(entry => entry.type === 'custom_message' && entry.customType === 'warp-gate')).toHaveLength(by === 'the gate' ? 1 : 0);
+  // Either way the next request is a checkpoint that keeps nothing before it and says what happened.
+  const after = requests[earlier + 2]!.messages;
+  expect(after.map(message => message.role)).toEqual(by === 'the gate' ? ['user', 'user'] : ['user']);
+  expect(text(after[0])).toContain('A STUB line quoted above is its exact oldText; no read is needed.\\nYour last reply was cut off at the window\'s limit while writing a tool call of about 1,796 tokens, and the call was lost');
+  expect(await readFile(path.join(directory, 'app.js'), 'utf8')).not.toContain('STUB');
+  expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop' });
+}, { enabled: true, ...compactionSettings(6144) }), 30_000);

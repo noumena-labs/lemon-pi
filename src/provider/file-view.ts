@@ -1,27 +1,25 @@
-import { readFileSync } from 'node:fs';
-import { isAbsolute, relative, resolve } from 'node:path';
+import { isAbsolute, relative } from 'node:path';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
-import { checkable, fileFacts, problems, sound, type FileFacts } from './file-facts.js';
+import { onDisk, pathOutline, stubsLeft, syntaxPhrase, type Outline } from './outline.js';
 
 /**
- * A small window cannot hold the code a task has written, and each part written from a summary of the others gets
- * their names, fields and arguments wrong. So each checkpoint holds a view of every file the session wrote, read from
- * disk at that moment: its variables, the fields of its objects and of the objects it builds, its functions with
- * their lines, the events it listens for, the stubs still to fill (exact, for an edit's oldText) and its problems (docs/CONTEXT_RECOVERY.md).
+ * A small window cannot hold the files a task has written, and a part written from a summary of the others gets
+ * their names wrong. So each checkpoint holds a view of every file the session wrote or edited, read from disk at that
+ * moment: its outline (outline.ts), the STUB lines still to fill, exact, for an edit's oldText, and a syntax error
+ * where Warp can check for one (docs/CONTEXT_RECOVERY.md).
  */
 
-/** Characters of one line of the view. */
-const lineChars = 160;
+/** Characters of an outline line, of one cut short, of a literal shown whole, and of a quoted line. */
+const entryChars = 100, shortChars = 60, wholeChars = 300, quotedChars = 160;
 /**
- * Stubs a view over its budget still quotes exactly; it names the rest with their lines, then quotes as many more as
- * its room allows. A model fills six or so per edit: shown four, it spent five of a run's first seven turns reading
- * the file for the others' lines.
+ * Stubs a view over its budget still quotes exactly; it names the rest by line, then quotes as many more as its room
+ * allows. A model fills several per edit: shown too few, it read the file for the others' lines.
  */
 const quotedStubs = 4;
-/** Characters of a variable's value a view short of room still shows: a number, not an expression. */
-const shortValue = 8;
 /** Marks a line the view may drop to fit its budget; removed before the view is sent. */
 const droppable = '\u0000';
+
+const capped = (text: string, chars: number) => text.length > chars ? `${text.slice(0, chars - 1)}…` : text;
 
 /** The files the session wrote or edited, most recent first: from its write and edit calls, and earlier checkpoints. */
 export function touchedFiles(entries: readonly SessionEntry[]): string[] {
@@ -36,80 +34,58 @@ export function touchedFiles(entries: readonly SessionEntry[]): string[] {
   return files.reverse();
 }
 
-/** Items joined with ` · ` and wrapped into droppable lines of at most `lineChars` after a label. */
-function wrapped(label: string, items: readonly string[]): string[] {
-  const lines: string[] = [];
-  let line = `${label}:`;
-  for (const item of items) {
-    const piece = item.length > lineChars - 4 ? `${item.slice(0, lineChars - 5)}…` : item;
-    if (line.length + piece.length + 3 > lineChars) { lines.push(line); line = '  '; }
-    line += line.endsWith(':') ? ` ${piece}` : line.trim() ? ` · ${piece}` : piece;
-  }
-  return items.length ? [...lines, line].map(text => droppable + text) : [];
-}
+/** How much of an outline a view shows: each level drops the least needed part. */
+type Detail = 0 | 1 | 2 | 3 | 4;
 
-/** How much of a file's facts a view shows: each level drops the least needed part. */
-type Detail = 0 | 1 | 2 | 3 | 4 | 5;
-
-function fileBlock(name: string, facts: FileFacts, detail: Detail, stubs: number): string[] {
-  const issues = problems(facts);
-  const quoted = detail < 3 ? facts.stubs : facts.stubs.slice(0, stubs), named = facts.stubs.slice(quoted.length);
+function fileBlock(name: string, found: Outline, stubs: Outline['stubs'], detail: Detail, quote: number): string[] {
+  const quoted = detail < 2 ? stubs : stubs.slice(0, quote), named = stubs.slice(quoted.length);
+  const shown = found.entries.filter(entry => (detail < 3 || !entry.value) && (detail < 4 || !entry.nested));
   return [
-    `${name} (${facts.lines} lines): ${facts.syntax ?? sound(facts)}`,
-    ...wrapped('vars', facts.variables.map(entry => entry.value && (detail < 1 || (detail < 2 && entry.value.length <= shortValue)) ? `${entry.name}=${entry.value}` : entry.name)),
-    ...facts.objects.flatMap(entry => wrapped(`${entry.name} (line ${entry.line})`, entry.keys)),
-    ...(detail < 4 ? wrapped('built', facts.shapes.map(entry => `${entry.target} ← {${entry.keys.join(',')}} (${entry.line})`)) : []),
-    ...wrapped('functions', facts.functions.map(entry => detail < 5 ? `${entry.name}(${entry.params}) ${entry.line}` : entry.name)),
-    // A model looked through a file it could not see whole for the key handlers it believed it had written, for seven
-    // turns; the file had none. What is not there is said outright.
-    ...(facts.listens.length ? wrapped('listeners', facts.listens.map(entry => `${entry.type} ${entry.line}`)) : /[.]html?$/i.test(name) ? ['listeners: none'] : []),
-    ...(quoted.length ? ['stubs, exactly as on disk (each line is the whole oldText of an edit):', ...quoted.map(stub => stub.text)] : []),
-    ...(named.length ? [`more stubs: ${named.map(stub => `${stub.name} (line ${stub.line})`).join(', ')}`] : []),
-    ...(issues.length ? [`problems: ${issues.join('; ')}`] : []),
-    // Names the stubs will use are not yet used; listing them sent a model hunting for callers that did not exist yet.
-    ...(facts.unused.length && !facts.stubs.length ? wrapped('never used', facts.unused) : []),
+    `${name} (${found.lines} line${found.lines === 1 ? '' : 's'})${found.syntax ? `: ${syntaxPhrase(found.syntax)}` : found.checked ? ': syntax OK' : ''}`,
+    ...(found.syntax?.text ? [`line ${found.syntax.line}, exactly as on disk:`, capped(found.syntax.text, quotedChars)] : []),
+    ...shown.map(entry => `${droppable}${entry.nested ? '  ' : ''}${entry.line}: ${detail < 1 && entry.whole ? capped(entry.whole, wholeChars) : capped(entry.text, detail < 2 ? entryChars : shortChars)}`),
+    ...(quoted.length ? [`STUB lines at ${quoted.map(stub => stub.line).join(', ')}, exactly as on disk (each is the whole oldText of an edit):`, ...quoted.map(stub => stub.text)] : []),
+    ...(named.length ? [`more STUB lines at ${named.map(stub => stub.line).join(', ')}`] : []),
   ];
 }
 
 /**
- * The view of `files` in at most about `chars` characters, or nothing when there are none. Over budget it drops
- * variables' values that are expressions, then the numbers too, then names all but the first stubs by line instead of
- * quoting them, then drops the objects built, then the functions' parameters, then cuts the list of functions; it
- * never drops a stub or a problem. The objects built outlast the quoted stubs: a field named differently in two parts
- * is what broke a file, and a stub's line can be read. Room left at the level that fits goes to quoting more stubs, in
- * the file's order.
+ * The view of `files` in at most about `chars` characters, or nothing when there are none. `written` holds the STUB
+ * lines the session wrote (outline.ts): only those are listed. Over budget the view shows a literal's first line in
+ * place of the whole, cuts its lines shorter and names all but the first stubs by line, then drops the top-level
+ * values, then the indented definitions, then lines from the end, saying how many; it never drops a stub or a syntax
+ * error. Room left at the level that fits goes to quoting more stubs, in the file's order.
  */
-export function renderFileView(cwd: string, files: readonly string[], chars: number): string | undefined {
+export function renderFileView(cwd: string, files: readonly string[], chars: number, written: ReadonlySet<string> = new Set()): string | undefined {
   if (!files.length) return undefined;
   const read = files.map(file => {
-    const name = isAbsolute(file) ? relative(cwd, file) || file : file;
-    try {
-      const text = readFileSync(resolve(cwd, file), 'utf8');
-      return { name, facts: checkable(file) ? fileFacts(file, text) : undefined, lines: text.split('\n').length };
-    } catch { return { name, missing: true as const }; }
+    const name = isAbsolute(file) ? relative(cwd, file) || file : file, found = pathOutline(cwd, file);
+    // A file the session wrote that is gone is said to be gone: told it was "not readable", a model that had just
+    // written it looked for 27 turns for where its write had put it.
+    return { name, found, stubs: found ? stubsLeft(found, written) : [], gone: !found && !onDisk(cwd, file) };
   });
-  const render = (detail: Detail, stubs = quotedStubs) => ['[Warp file view, read from disk now]', ...read.flatMap(file =>
-    'missing' in file ? [`${file.name}: not on disk`] : file.facts ? fileBlock(file.name, file.facts, detail, stubs) : [`${file.name} (${file.lines} lines)`])].join('\n');
+  const render = (detail: Detail, quote = quotedStubs) => ['[Warp file view, read from disk now]', ...read.flatMap(file =>
+    file.found ? fileBlock(file.name, file.found, file.stubs, detail, quote) : [`${file.name}: ${file.gone ? 'not on disk now' : 'not shown (too large, or not text)'}`])].join('\n');
   let view = render(0), level: Detail = 0;
-  for (const detail of [1, 2, 3, 4, 5] as const) if (view.length > chars) view = render(level = detail);
+  for (const detail of [1, 2, 3, 4] as const) if (view.length > chars) view = render(level = detail);
   if (view.length <= chars) {
-    const most = Math.max(0, ...read.map(file => 'missing' in file ? 0 : file.facts?.stubs.length ?? 0));
-    for (let stubs = quotedStubs + 1; level >= 3 && stubs <= most; stubs++) {
-      const more = render(level, stubs);
+    const most = Math.max(0, ...read.map(file => file.stubs.length));
+    for (let quote = quotedStubs + 1; level >= 2 && quote <= most; quote++) {
+      const more = render(level, quote);
       if (more.length > chars) break;
       view = more;
     }
     return view.replaceAll(droppable, '');
   }
-  // Still over: drop listed lines from the end, keeping every stub and problem.
-  const lines = view.split('\n');
-  let length = view.length;
+  // Still over: drop outline lines from the end, and say so.
+  const lines = view.split('\n'), note = '(… more definitions not shown)';
+  let length = view.length + note.length + 1, dropped = 0;
   while (length > chars) {
     let at = lines.length - 1;
     while (at >= 0 && !lines[at]!.startsWith(droppable)) at--;
     if (at < 0) break;
     length -= lines.splice(at, 1)[0]!.length + 1;
+    dropped++;
   }
-  return lines.join('\n').replaceAll(droppable, '');
+  return [...lines, ...(dropped ? [note.replace('…', `${dropped}`)] : [])].join('\n').replaceAll(droppable, '');
 }
-

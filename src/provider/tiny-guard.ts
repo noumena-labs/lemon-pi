@@ -1,13 +1,13 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
+import type { ExtensionAPI, SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { WarpModel } from '../runtime/types.js';
 import { tinyCharsPerToken, tinyWindow } from './small-window.js';
 
 /**
  * Everything a tiny window's history holds stays in it as it was made until the next checkpoint (checkpoint.ts), so
  * what enters it is bounded when it is made. The results of one turn share a sixth of the window: a read returns the
- * lines that fit, whole, and Pi says where to read on; other output keeps its first whole lines. A read whose exact
+ * lines that fit, whole, and Pi says where to read on; other output keeps its first and last whole lines. A read whose exact
  * lines are already in the request is refused once, since the model then has them and reading them again was how a
  * run spent 23 turns in a row changing nothing (docs/CONTEXT_RECOVERY.md, "Tiny windows").
  */
@@ -19,6 +19,14 @@ const warpNote = /^\s*\[Warp(?::| check of | file view)/;
 const turnShare = 6;
 /** Characters below which what is left of a turn's share is not worth a read. */
 const leastRead = 200;
+/** Lines from which a read of lines already in the request is refused. */
+const repeatLines = 3;
+/** Runs of one call with the very same output after which it is not run again. */
+const sameOutputs = 2;
+/** Characters of that output a refusal quotes. */
+const quotedOutput = 600;
+/** Pi's tools that change nothing: one called between two runs of another call leaves the second as the first. */
+const readOnly = new Set(['read', 'grep', 'find', 'ls']);
 
 export const turnChars = (contextWindow: number) => Math.floor(contextWindow / turnShare * tinyCharsPerToken);
 
@@ -33,14 +41,65 @@ export function linesThatFit(lines: readonly string[], from: number, count: numb
   return fit;
 }
 
-/** `text` cut to its first whole lines within `chars`, with how many of its lines are shown; unchanged when it fits. */
+/**
+ * `text` cut to its first and last whole lines within `chars`, with how many lines were left out between them;
+ * unchanged when it fits. Both ends stay: a command says what it ran at the start, and a test run or a compiler puts
+ * what failed at the end.
+ */
 export function fitOutput(text: string, chars: number): string {
   if (text.length <= chars) return text;
-  const lines = text.split('\n'), shown = linesThatFit(lines, 1, lines.length, chars);
-  return `${lines.slice(0, shown).join('\n').slice(0, Math.max(chars, leastRead))}\n${warpMark} the first ${shown.toLocaleString('en-US')} of ${lines.length.toLocaleString('en-US')} lines; this window holds no more of one step's output.]`;
+  const lines = text.split('\n'), half = Math.max(leastRead, Math.floor(chars / 2));
+  const head = linesThatFit(lines, 1, lines.length, half);
+  let tail = 0, used = 0;
+  for (let at = lines.length - 1; at >= head; at--) {
+    used += lines[at]!.length + 1;
+    if (tail && used > half) break;
+    tail++;
+  }
+  const left = lines.length - head - tail, count = (value: number) => value.toLocaleString('en-US');
+  return [lines.slice(0, head).join('\n').slice(0, half),
+    `${warpMark} ${left > 0 ? `${count(left)} of ${count(lines.length)} lines left out here` : 'part of this output left out here'}; this window holds no more of one step's output.]`,
+    ...(tail ? [lines.slice(lines.length - tail).join('\n').slice(-half)] : [])].join('\n');
 }
 
-/** For tiny-window Warp models: bounds each turn's results, refuses a read of lines already in the request, and refuses code that copies a Warp note. */
+/**
+ * The latest runs of the call `name(input)` that returned the very same output, with nothing between them or since
+ * that could have changed it: no request of the user's, no write or edit that worked, and no other call but one that
+ * only reads. `refused` says the call was last answered by a refusal of Warp's and not run.
+ *
+ * Decoding is greedy, so a model that reaches the same call from the same output reaches it again: one run made the
+ * same shell command 27 times in a row, each with the same output and the same reasoning, while every checkpoint in
+ * between changed its context by one more step line (docs/CONTEXT_RECOVERY.md, "Tiny windows").
+ */
+export function sameRuns(entries: readonly SessionEntry[], name: string, input: unknown): { times: number; output: string; refused: boolean } {
+  const results = new Map<string, { text: string; isError: boolean }>();
+  for (const entry of entries) if (entry.type === 'message' && entry.message.role === 'toolResult')
+    results.set(entry.message.toolCallId, { text: entry.message.content.map(part => part.type === 'text' ? part.text : '').join(''), isError: entry.message.isError });
+  const key = JSON.stringify(input), outputs: { text: string; isError: boolean }[] = [];
+  let refused: boolean | undefined;
+  walk: for (let at = entries.length - 1; at >= 0; at--) {
+    const entry = entries[at]!;
+    if (entry.type !== 'message' || entry.message.role === 'toolResult') continue;
+    if (entry.message.role !== 'assistant') break;
+    for (const part of [...entry.message.content].reverse()) {
+      const result = part.type === 'toolCall' ? results.get(part.id) : undefined;
+      if (part.type !== 'toolCall' || !result) continue;
+      const notRun = result.isError && result.text.startsWith(warpMark);
+      if (part.name === name && JSON.stringify(part.arguments) === key) {
+        refused ??= notRun;
+        if (notRun) continue;
+        if (outputs.length && (outputs[0]!.text !== result.text || outputs[0]!.isError !== result.isError)) break walk;
+        outputs.push(result);
+      } else if (!notRun && !readOnly.has(part.name) && !((part.name === 'write' || part.name === 'edit') && result.isError)) break walk;
+    }
+  }
+  return { times: outputs.length, output: outputs[0]?.text ?? '', refused: refused ?? false };
+}
+
+/**
+ * For tiny-window Warp models: bounds each turn's results, refuses a read of lines already in the request, refuses once
+ * a call that has just returned the same output twice with nothing changed, and refuses code that copies a Warp note.
+ */
 export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: string) => WarpModel | undefined): void {
   const tiny = (ctx: { model?: { provider: string; id: string } }) => {
     if (ctx.model?.provider !== 'warp') return undefined;
@@ -61,6 +120,10 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
         return { block: true, reason: `${warpMark} text starting [Warp is a note from Warp, not code. Write the real code.]` };
       return;
     }
+    // The same call with the same output twice and nothing changed: it is not run a third time, and the refusal holds
+    // that output. Asked again right after, it runs, since something outside the session may have changed.
+    const runs = sameRuns(ctx.sessionManager.getBranch(), event.toolName, event.input);
+    if (runs.times >= sameOutputs && !runs.refused) return { block: true, reason: `${warpMark} not run. This same call ran ${runs.times} times and returned the same output each time, and no step of yours has changed anything in between or since. ${runs.output.trim() ? `The output:\n${fitOutput(runs.output, quotedOutput)}\nAct on it, or take a different step.]` : 'It printed nothing. Take a different step.]'}` };
     if (event.toolName !== 'read') return;
     const input = event.input as { path?: unknown; offset?: unknown; limit?: unknown };
     if (typeof input.path !== 'string') return;
@@ -75,8 +138,13 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
     if (!fit) return;
     const slice = lines.slice(from - 1, from - 1 + fit).join('\n');
     const key = `${input.path}:${from}:${fit}`;
-    if (slice.trim() && !refused.has(key) && ctx.sessionManager.buildSessionProjection().messages.some(message =>
-      message.role === 'toolResult' && !message.isError && message.content.some(part => part.type === 'text' && part.text.replaceAll('\r', '').includes(slice)))) {
+    // Only an earlier read of this file counts, and only for a few lines or more: one short line, such as a closing
+    // brace, is in many results that are no read of these lines.
+    const messages = fit >= repeatLines && !refused.has(key) ? ctx.sessionManager.buildSessionProjection().messages : [];
+    const reads = new Set(messages.flatMap(message => message.role !== 'assistant' ? [] : message.content.flatMap(part =>
+      part.type === 'toolCall' && part.name === 'read' && part.arguments.path === input.path ? [part.id] : [])));
+    if (slice.trim() && messages.some(message => message.role === 'toolResult' && reads.has(message.toolCallId) && !message.isError
+      && message.content.some(part => part.type === 'text' && part.text.replaceAll('\r', '').includes(slice)))) {
       refused.add(key);
       return { block: true, reason: `${warpMark} lines ${from}–${from + fit - 1} of ${input.path} are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]` };
     }

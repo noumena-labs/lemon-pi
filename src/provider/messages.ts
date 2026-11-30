@@ -2,7 +2,7 @@ import { getCurrentSystemPrompt, getCurrentTools, type Message, type SimpleStrea
 import type { WarpCapabilities, WarpContent, WarpMessage, WarpRequest } from '../runtime/types.js';
 import { convertTools } from './tools.js';
 import { leanTools } from './lean-prompt.js';
-import { replayedReasoningChars } from './small-window.js';
+import { replayedReasoning } from './small-window.js';
 
 // Pi's own wording, so a Warp model reads an omitted image the way Pi's other text-only models do.
 const userImagePlaceholder = '(image omitted: model does not support images)';
@@ -27,11 +27,11 @@ function textOnly(content: readonly { type: string; text?: string }[], placehold
  * resumes from the last finished one. Another model's reasoning is kept as text, and opaque signatures and
  * provider metadata, which no Warp model can use, are dropped. System messages carry the prompt and tools,
  * which Sipp takes separately: convertContext replays them. A tiny window (`leanWindow`, its size) replays a reply's
- * reasoning only when it is short (small-window.ts): the reply needs the room, but a prompt without the reasoning the
- * last one led into does not extend it, and Warp then prefills it from the start.
+ * reasoning whole only when it is short, and else its end or nothing (`replayedReasoning` in small-window.ts): the
+ * reply needs the room, but a prompt without the reasoning the last one led into does not extend it, and Warp then
+ * prefills it from the start.
  */
 export function convertMessages(context: TranscriptContext, capabilities: WarpCapabilities, model?: string, leanWindow?: number): WarpMessage[] {
-  const reasoningChars = leanWindow === undefined ? Infinity : replayedReasoningChars(leanWindow);
   const conversation = context.messages.filter((message): message is Exclude<Message, SystemMessage> =>
     message.role !== 'system' && (message.role !== 'assistant' || (message.stopReason !== 'error' && message.stopReason !== 'aborted')));
   return conversation.map((message): WarpMessage => {
@@ -43,11 +43,14 @@ export function convertMessages(context: TranscriptContext, capabilities: WarpCa
       return { role: 'toolResult', toolCallId: message.toolCallId, toolName: message.toolName, content: textOnly(message.content, toolImagePlaceholder), isError: message.isError };
     }
     const reasons = capabilities.thinking && message.provider === 'warp' && message.model === model;
+    const changed = message.content.some(block => block.type === 'toolCall' && (block.name === 'write' || block.name === 'edit'));
     return { role: 'assistant', content: message.content.flatMap((block): WarpContent[] => {
       if (block.type === 'text') return [{ type: 'text', text: block.text }];
       if (block.type === 'thinking') {
-        if (block.redacted || !block.thinking?.trim() || block.thinking.length > reasoningChars) return [];
-        return [reasons ? { type: 'thinking', thinking: block.thinking } : { type: 'text', text: block.thinking }];
+        if (block.redacted || !block.thinking?.trim()) return [];
+        const thinking = leanWindow === undefined ? block.thinking : replayedReasoning(block.thinking, changed, leanWindow);
+        if (thinking === undefined) return [];
+        return [reasons ? { type: 'thinking', thinking } : { type: 'text', text: thinking }];
       }
       if (!capabilities.tools) throw new Error('Unsupported input capability: tool calls');
       return [{ type: 'toolCall', id: block.id, name: block.name, arguments: structuredClone(block.arguments) as Record<string, unknown> }];

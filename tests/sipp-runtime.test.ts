@@ -154,7 +154,7 @@ it('states the output room on the final message of a small-window request that o
   const small = harness({ ...declaring, model: { ...declaring.model, contextWindow: 24576 } });
   small.prepareChat.mockResolvedValue({ inputTokens: 2864, outputTokens: 1, contextWindow: 24576, fits: true });
   await small.runtime.generate({ ...request, tools: [read] }, options);
-  expect((small.chat.mock.calls[0]![0] as { messages: { content: string }[] }).messages.at(-1)!.content).toBe('again\n\n[Output limit: this response has room for about 21,712 tokens (about 65,136 characters), counting reasoning and tool-call arguments. A tool call cut off at the limit is lost entirely, so keep each call under about 10,856 tokens (about 814 lines of code). For a larger file, first write a skeleton: every constant, the state with all its fields, and every function as a one-line stub with its parameters and a STUB comment saying what it does; then replace one stub per edit with the whole function.]');
+  expect((small.chat.mock.calls[0]![0] as { messages: { content: string }[] }).messages.at(-1)!.content).toBe('again\n\n[Output limit: this response has room for about 21,712 tokens (about 65,136 characters), counting reasoning and tool-call arguments. A tool call cut off at the limit is lost entirely, so keep each call under about 10,856 tokens (about 814 lines of code). For a larger file, first write its outline: every declaration, and each function or section as one line marked STUB that says what it must do; then replace the STUB lines with the real content, one or two per edit.]');
   await small.runtime.dispose();
   // A large window is left as it was.
   const large = harness({ ...declaring, model: { ...declaring.model, contextWindow: 65536 } });
@@ -193,7 +193,7 @@ it('stops reasoning at a third of a small window\'s room and acts on it in a pas
   const h = harness(declaring), onEvent = vi.fn(), options = { signal: new AbortController().signal, onEvent };
   h.prepareChat.mockResolvedValue({ inputTokens: 2864, outputTokens: 1, contextWindow: 8192, fits: true });
   // The room is 5,328 tokens, so reasoning stops at 1,776 tokens (5,328 characters).
-  const chunk = 'Plan the paddle, the bricks and the particles.\n'.repeat(20);
+  const chunk = 'Plan the parser, the tokens and the particles.\n'.repeat(20);
   h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () { for (let i = 0; i < 20; i++) yield { kind: 'thinking', text: chunk }; })(),
     response: Promise.resolve({ text: '', thinking: chunk.repeat(20), finishReason: 'cancelled', usage: { outputTokens: 4000 } }) }));
   const write = { id: 'call-1', name: 'read', arguments: { path: 'index.html' } };
@@ -229,7 +229,7 @@ it('runs a small-window pass again when the window cut off its tool call, up to 
   expect(result.stopReason).toBe('stop');
   expect(h.chat).toHaveBeenCalledTimes(2);
   expect((h.chat.mock.calls[1]![0] as { messages: { content: string }[] }).messages.at(-1)!.content)
-    .toContain('again\n\n[Your previous attempt at this response was cut off after 3,047 output tokens while writing a tool call that did not fit, and the call was lost. Write less in one call this time: a skeleton with stubs, or fill a stub in two steps by moving part of it into a new helper stub.]\n\n[Room for this reply:');
+    .toContain('again\n\n[Your previous attempt at this response was cut off after 3,047 output tokens while writing a tool call that did not fit, and the call was lost. Write less in one call this time: an outline with STUB lines, or one part now and the rest left as STUB lines. Put what you planned for each part you leave into its STUB line: what stays only in your reasoning is lost.]\n\n[Room for this reply:');
   // The part asked for halves with each lost call: a quarter of the room, then an eighth.
   expect((h.chat.mock.calls[1]![0] as { messages: { content: string }[] }).messages.at(-1)!.content).toContain('keep each tool call under about 1,273 tokens (about 95 lines)');
   expect(onEvent).toHaveBeenCalledWith({ type: 'thinking', delta: '\n\n[Warp: a tool call of about 3,047 tokens did not fit this 8,192-token window and was lost; writing it again in a smaller part.]\n' });
@@ -244,7 +244,7 @@ it('runs a small-window pass again when the window cut off its tool call, up to 
   h.chat.mockClear();
   h.chat.mockImplementationOnce(lost).mockImplementationOnce(lost).mockImplementationOnce(lost);
   const exhausted = await h.runtime.generate({ ...request, tools: [read] }, options);
-  expect(exhausted).toMatchObject({ stopReason: 'length', usage: { inputTokens: 3097, outputTokens: 3047 } });
+  expect(exhausted).toMatchObject({ stopReason: 'length', usage: { inputTokens: 3097, outputTokens: 3047 }, lostTokens: 3047 });
   expect(h.chat).toHaveBeenCalledTimes(3);
   expect((h.chat.mock.calls[2]![0] as { messages: { content: string }[] }).messages.at(-1)!.content)
     .toContain('[Your previous 2 attempts at this response were each cut off while writing a tool call that did not fit (the last after 3,047 output tokens), and the calls were lost.');
@@ -252,7 +252,8 @@ it('runs a small-window pass again when the window cut off its tool call, up to 
   h.chat.mockClear();
   h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () { yield { kind: 'thinking', text: 'x'.repeat(9000) }; })(),
     response: Promise.resolve({ text: '', thinking: 'x'.repeat(9000), toolCalls: [], finishReason: 'length', usage: { outputTokens: 3047 } }) }));
-  expect((await h.runtime.generate({ ...request, tools: [read] }, options)).stopReason).toBe('length');
+  const reasoned = await h.runtime.generate({ ...request, tools: [read] }, options);
+  expect(reasoned.stopReason).toBe('length'); expect(reasoned.lostTokens).toBeUndefined();
   expect(h.chat).toHaveBeenCalledTimes(1);
   await h.runtime.dispose();
 });
@@ -297,7 +298,7 @@ it('cuts the largest tool result of a small-window request until a response has 
   h.prepareChat.mockImplementation(async input => measure(input));
   const page = (count: number) => Array.from({ length: count }, (_, line) => `line ${line + 1}: ${'const juice = shake(particles);'.padEnd(48, ' ')}`).join('\n'), file = page(540);
   const reading = (file: string): WarpRequest => ({ ...request, tools: [read], messages: [{ role: 'user', content: [{ type: 'text', text: 'Build it.' }] },
-    { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'breakout.html' } }] },
+    { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'wordfreq.html' } }] },
     { role: 'toolResult', toolCallId: 'call-1', toolName: 'read', content: [{ type: 'text', text: file }], isError: false }] });
   await h.runtime.generate(reading(file), options);
   const sent = h.chat.mock.calls[0]![0] as Chat;
@@ -492,10 +493,10 @@ it('cuts the file parts earlier calls replay when they leave a small-window resp
   h.prepareChat.mockImplementation(async input => ({ inputTokens: 12000 + Math.ceil(size(input) / 3), outputTokens: 1, contextWindow: 24576, fits: true }));
   const part = (name: string) => Array.from({ length: 360 }, (_, line) => `// ${name} ${line + 1}: ${'draw(particles, shake);'.padEnd(36, ' ')}`).join('\n');
   const writing: WarpRequest = { ...request, tools: [read], messages: [{ role: 'user', content: [{ type: 'text', text: 'Build it.' }] },
-    { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'write', arguments: { path: 'breakout.html', content: `${part('head')}\n// __PART2__` } }] },
-    { role: 'toolResult', toolCallId: 'call-1', toolName: 'write', content: [{ type: 'text', text: 'Successfully wrote to breakout.html' }], isError: false },
-    { role: 'assistant', content: [{ type: 'text', text: 'Part 1 done.' }, { type: 'toolCall', id: 'call-2', name: 'edit', arguments: { path: 'breakout.html', edits: [{ oldText: '// __PART2__', newText: `${part('logic')}\n// __PART3__` }] } }] },
-    { role: 'toolResult', toolCallId: 'call-2', toolName: 'edit', content: [{ type: 'text', text: 'Successfully replaced 1 block(s) in breakout.html.' }], isError: false }] };
+    { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'write', arguments: { path: 'wordfreq.html', content: `${part('head')}\n// __PART2__` } }] },
+    { role: 'toolResult', toolCallId: 'call-1', toolName: 'write', content: [{ type: 'text', text: 'Successfully wrote to wordfreq.html' }], isError: false },
+    { role: 'assistant', content: [{ type: 'text', text: 'Part 1 done.' }, { type: 'toolCall', id: 'call-2', name: 'edit', arguments: { path: 'wordfreq.html', edits: [{ oldText: '// __PART2__', newText: `${part('logic')}\n// __PART3__` }] } }] },
+    { role: 'toolResult', toolCallId: 'call-2', toolName: 'edit', content: [{ type: 'text', text: 'Successfully replaced 1 block(s) in wordfreq.html.' }], isError: false }] };
   await h.runtime.generate(writing, options);
   const sent = h.chat.mock.calls[0]![0] as Chat;
   // Calls that already ran are cut until a response has room for a whole part: three eighths of the window.
@@ -507,7 +508,7 @@ it('cuts the file parts earlier calls replay when they leave a small-window resp
     expect(text).toMatch(/\n\[Warp: lines \d+–\d+ of this earlier call are not repeated here to leave room in the 24,576-token window; the call ran and the file on disk is complete\]\n/);
     expect(text).toMatch(/^\/\/ (head|logic) 1: /); expect(text).toMatch(/\/\/ __PART\d__$/);
   }
-  expect(write.path).toBe('breakout.html'); expect(newText.oldText).toBe('// __PART2__');
+  expect(write.path).toBe('wordfreq.html'); expect(newText.oldText).toBe('// __PART2__');
   // Pi's own messages are untouched.
   expect(((writing.messages[1]!.content as unknown as { arguments: { content: string } }[])[0]!).arguments.content).not.toContain('[Warp:');
   await h.runtime.dispose();

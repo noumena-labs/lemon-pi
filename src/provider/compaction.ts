@@ -8,6 +8,7 @@ import type { createWarpProvider } from './provider.js';
 import { compactionSettings, keepRecentTokens, reserveCeiling, responseReserve } from './models.js';
 import { buildCheckpoint, requestChars } from './checkpoint.js';
 import { renderFileView, touchedFiles } from './file-view.js';
+import { writtenStubs } from './outline.js';
 import { charsPerToken, smallWindow, tinyWindow } from './small-window.js';
 
 class SummaryTokenLimit extends Error {}
@@ -125,7 +126,7 @@ export function checkpointChars(contextWindow: number): number {
   return keepRecentTokens(contextWindow) * charsPerToken;
 }
 
-const smallInstructions = ' Keep each item to one short line, and list only the latest 3 items under Done. Under In Progress, list the functions of each file still to write or fill.';
+const smallInstructions = ' Keep each item to one short line, and list only the latest 3 items under Done. Under In Progress, list the parts of each file still to write or fill.';
 
 /**
  * A small window's checkpoint section stating what each written or edited file holds on disk, so the next part is
@@ -133,7 +134,7 @@ const smallInstructions = ' Keep each item to one short line, and list only the 
  * Pi's file lists cover only the history it summarizes, so the calls it keeps are read too. Empty when no file was written.
  */
 function fileState(cwd: string, entries: readonly SessionEntry[], fileOps: SessionBeforeCompactEvent['preparation']['fileOps'], chars: number): string {
-  const view = renderFileView(cwd, [...new Set([...touchedFiles(entries), ...fileOps.written, ...fileOps.edited])], chars);
+  const view = renderFileView(cwd, [...new Set([...touchedFiles(entries), ...fileOps.written, ...fileOps.edited])], chars, writtenStubs(entries));
   return view ? `
 
 ## File State

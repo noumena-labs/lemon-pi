@@ -64,6 +64,13 @@ describe('Pi stream contract', () => {
     expect(events.at(-1)?.type).toBe('error');
     expect(result.errorMessage).toBe(message);
   });
+  it('records a tool call the limit cut off on the reply, where the checkpoint and the completion gate read it', async () => {
+    const lost = new FakeRuntime([{ type: 'thinking', delta: 'All of it in one edit.' }], { stopReason: 'length', usage: { inputTokens: 4345, outputTokens: 1796 }, lostTokens: 1796 });
+    const { result } = await collect(setup(lost).run());
+    expect(result.stopReason).toBe('length');
+    expect(result.diagnostics).toEqual([{ type: 'warp_tool_call_lost', timestamp: expect.any(Number), details: { outputTokens: 1796 } }]);
+    expect((await collect(setup(new FakeRuntime([{ type: 'text', delta: 'A long answ' }], { stopReason: 'length' })).run())).result.diagnostics).toBeUndefined();
+  });
   it('reports a native context overflow in the form Pi compacts and retries', async () => {
     const runtime = new FakeRuntime();
     runtime.generate = async () => { throw Object.assign(new Error('context_length_exceeded: 9000 input + 2048 output tokens exceeds 8192 context tokens'), { code: 'context_length_exceeded', inputTokens: 9000, outputTokens: 2048, contextWindow: 8192 }); };

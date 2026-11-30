@@ -36,7 +36,7 @@ it('runs Pi read and edit tools through the production registration, aborts and 
     await writeUmaFixture(path.join(directory, 'model.uma'), { tools: true });
     await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'session-fixture', artifactPath: '../../model.uma', contextWindow: 8192 }] }));
     await writeFile(path.join(directory, 'message.txt'), 'The marker is violet-comet-42.\n');
-    await writeFile(path.join(directory, 'greeting.js'), 'export const greeting = "Hello";\n');
+    await writeFile(path.join(directory, 'greeting.js'), 'const greeting = "Hello";\n');
     const catalog = await readCatalog(filename);
     const settings = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
     const loader = new DefaultResourceLoader({ cwd: directory, agentDir: directory, settingsManager: settings,
@@ -59,11 +59,11 @@ it('runs Pi read and edit tools through the production registration, aborts and 
       ? { steps: [{ type: 'text', delta: 'Edited.' }], stopReason: 'stop' }
       : { steps: [{ type: 'tool-call', id: 'edit-1', name: 'edit', arguments: { path: 'greeting.js', edits: [{ oldText: 'Hello', newText: 'Hi' }] } }], stopReason: 'toolUse' };
     await session.prompt('Change Hello to Hi in greeting.js.');
-    expect(await readFile(path.join(directory, 'greeting.js'), 'utf8')).toBe('export const greeting = "Hi";\n');
+    expect(await readFile(path.join(directory, 'greeting.js'), 'utf8')).toBe('const greeting = "Hi";\n');
     // The 8,192-token window is tiny: the model sees its own call and the result as they were made.
     expect(runtime.requests.at(-1)!.messages.slice(-2).map(message => message.role)).toEqual(['assistant', 'toolResult']);
     expect(JSON.stringify(runtime.requests.at(-1)!.messages.at(-1))).toContain('Successfully replaced');
-    expect(JSON.stringify(runtime.requests.at(-1)!.messages.at(-1))).toContain('[Warp check of greeting.js: 2 lines; syntax OK; no stubs left.]');
+    expect(JSON.stringify(runtime.requests.at(-1)!.messages.at(-1))).toContain('[Warp check of greeting.js: 1 line; syntax OK.]');
 
     runtime.script = () => ({ steps: [{ type: 'text', delta: 'One, ' }, { type: 'delay', ms: 10_000 }, { type: 'text', delta: 'two.' }], stopReason: 'stop' });
     const running = session.prompt('Count slowly.');

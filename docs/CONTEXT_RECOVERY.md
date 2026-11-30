@@ -154,9 +154,9 @@ Larger windows keep everything above unchanged.
 In the runtime (`src/runtime/sipp-warp.ts`), for requests that offer tools:
 
 - **Output room.** The final user or tool message states the room the window leaves and a
-  size for each tool call. Above 16K tokens it also asks for a large file as a skeleton first:
-  every constant, the state with all its fields, and every function as a one-line stub with a
-  `STUB` comment, then one edit per stub (a tiny window's prompt says this instead). The note
+  size for each tool call. Above 16K tokens it also asks for a large file as an outline first:
+  every declaration, and each function or section as one line marked `STUB` that says what it
+  must do, then one or two per edit (a tiny window's prompt says this instead). The note
   goes on the last message, not the system prompt. Pi never stores it, so Warp sends it again
   with the requests that extend this one, which keeps their prompts extending this one's (see
   Limits).
@@ -182,99 +182,48 @@ In the runtime (`src/runtime/sipp-warp.ts`), for requests that offer tools:
   remembers the calls made from each context (call ids and replayed reasoning ignored). When a
   context comes back, the model is told which calls it already made from there.
 
-File facts (`src/provider/file-facts.ts`, `src/provider/file-check.ts`):
+What Warp says about a file (`src/provider/outline.ts`, `src/provider/file-check.ts`):
 
-- **What Warp reads from a file.** A file written in parts is written from checkpoints, not from
-  the code already written, so one part calls a helper no part defines, reads a field another part
-  stores under a different name, or adds the same handlers again. Warp reads each written file
-  from disk lexically: its syntax, top-level variables and their values, the keys of its objects
-  and of the objects it builds (`S.bricks.push({…})`), its functions with their parameters and
-  lines, and the stubs still to fill. A stub is any block whose body is only a comment naming
-  `STUB`, a listener's as much as a function's, or such a comment on a line of its own: a page
-  whose four input listeners were stubs was once reported finished. A syntax error has its line,
-  and a name declared twice has the line of its first declaration too
-  (`Identifier 'AC' has already been declared (first declared at line 20)`): Node names only the
-  second, and a model with ten lines in view took two turns to find the first. The problems it
-  reports are:
-  - calls to functions nothing declares, and functions defined twice;
-  - properties read that nothing sets (built-in JavaScript and browser properties aside, and
-    those of an object written by computed key, like `S.keys[e.key] = true`);
-  - properties read on the objects of a collection that those objects lack:
-    `S.bricks objects have no .w (line 155)` when every `S.bricks.push({…})` leaves `w` out, or
-    `S.balls objects built at line 173 have no .trail (line 150)` when one of two does. The name
-    `w` is set elsewhere in such a file (the paddle's), so the check above says nothing. An object
-    is followed from its collection through `for…of`, the array callbacks, `C[i]` and `C.find()`,
-    and into a function every call of which passes one. Only a collection every part can reach (a
-    dotted path or a top-level variable) that is filled with object literals alone is checked, and
-    a property assigned after the object is built counts as there;
-  - string values a state is compared with but never set to:
-    `compares S.mode with 'menu' (line 194), but it is only set to 'title', 'play', 'over'`. Only a
-    top-level variable, or a field of a top-level object literal, that is only ever set to string
-    literals is checked;
-  - event types given a listener twice.
+- **Outline** (`src/provider/outline.ts`). A file written in parts is written from checkpoints,
+  not from the code already there, and a file being edited is larger than the window. So Warp
+  shows the model an outline of each file the session wrote or edited: the lines that define
+  something, each with its line number, quoted as they are on disk. Nothing is inferred from
+  them, so nothing Warp says about a file can be false; a rule that misses costs one line too
+  many or too few. A line is in the outline when it
+  - starts, after its indentation and modifiers, with a definition keyword (`function`, `def`,
+    `class`, `interface`, `struct`, `enum`, `trait`, `impl`, `fn`, `func`, `type`, `module`,
+    `namespace`);
+  - is a block header with a signature and no keyword (`load(path) {`), which is a method in a
+    C-like language, and not a control statement;
+  - is at column 0 and gives a name a value (`const W = 800`, `LIMIT = 10`). A literal that
+    closes within twelve lines is shown on one line, so the fields of a shared object, which
+    parts written apart must agree on, are visible in any language;
+  - is a heading, in a Markdown file.
 
-  JavaScript only (`.js`, `.mjs`, `.cjs`, and the scripts of `.html`). The scan is lexical: a name
-  declared in another file reads as undeclared, and a field whose name is also a browser property
-  (`keys.left`) is not reported.
-- **What Warp runs** (`src/provider/page-run.ts`, `scripts/page-run.mjs`). A page that parses can
-  still fail the moment it runs, and no reading of it shows that: a 388-line game finished with no
-  stub left drew nothing, because no part declared the canvas the others drew on, and its first
-  level indexed a font that had no such letter. Reading the file again took eight turns and found
-  neither. So once an HTML page compiles and has no stub left, Warp runs its inline scripts and
-  reports the first error they throw as a problem of the file, with the line and function:
-  `fails when run (in frame 1): ReferenceError: ctx is not defined at line 276 in render`. A page
-  can also throw nothing and still not work. The next run's game showed no bricks, drawn with a
-  width no part had set, and an earlier one kept its keys by their code and moved its paddle by
-  `keys.left`. So more is reported when nothing throws:
-  - the first drawing call or style a canvas would skip without a word, because it was given
-    `undefined`, `NaN` or an infinity:
-    `when run at line 181 in drawBricks: fillRect was given undefined, so it draws nothing`;
-  - controls that do nothing. The page is run again with only the input that starts a game
-    (space, enter, a click or tap in the middle), and with none. Time is virtual and
-    `Math.random` is seeded, so the runs differ only by their input, and everything the page puts
-    on screen (canvas calls, and what it sets on elements and their styles) is hashed. The same
-    screen with and without any input is reported as
-    `when run, nothing on screen changes for keys (space, enter, arrows, WASD), the mouse or a touch`;
-    the same screen with and without the directions, as
-    `… for the arrow keys, WASD, or moving the mouse or a touch`. A page that listens for none of
-    this, or only for some other key, is not judged;
-  - a page in which nothing runs. One defined its loop and never started it, so no frame ran and
-    nothing could throw. A page whose code asks for a frame that is never asked for when it runs
-    is reported as `when run, nothing calls requestAnimationFrame: the loop that asks for it is
-    never started`, and one that takes a canvas and makes no call on it as
-    `when run, nothing is drawn on the canvas`.
+  **STUB lines.** A long file is written as an outline first, with one line marked `STUB` for
+  each part still to write, saying what it must do. Any line containing the word is one, in any
+  language. Only the STUB lines the session itself wrote are counted (read from its `write` and
+  `edit` calls): a `STUB` comment that was in a repository before is not the model's to fill.
 
-  A page with none of these is reported as `runs without errors`.
-  - The scripts run in a Node process of their own, so a page that loops, crashes or rejects a
-    promise cannot touch Pi. It is given five seconds; a handler gets one. The process runs under
-    Node's permission model (`--permission`) with leave to read the runner only, and without Pi's
-    environment, so the page gets no files, processes or keys.
-  - The browser is a stand-in that draws nothing: every object accepts any call and remembers what
-    is set on it. Elements come from the page's markup, with a canvas's size, and an id the page
-    does not have is `null`, as in a browser. What a browser throws for is thrown too: a canvas
-    call with too few arguments, a negative radius, a gradient given `NaN`, a colour stop that is
-    no colour.
-  - Time is virtual: about twelve seconds of frames and timers. In each of six rounds the keys
-    that start a game are held with one direction (left, right, then up and down), the pointer
-    moves to that side, and a click and a touch follow, so the code behind "press space to start"
-    runs and left does not cancel right.
-  - A page with a script from elsewhere or a module is not run, nor is anything when Pi does not
-    run on Node. An error with no line of the page is the stand-in's and is not reported.
-  - It is not a browser: layout, what is actually drawn and real timing are not checked, and a
-    page that runs without errors can still play wrongly. The run that showed no bricks also let
-    its ball pass through them, and nothing here sees that.
-- **After each write and edit.** Warp appends a one-line check of the file to the tool result:
-  syntax, problems, stubs left and the functions it defines. A tiny window gets a shorter form.
+  **Syntax.** Warp compiles JavaScript it can be certain about: `.js` and `.cjs` files that are
+  not modules, and the inline scripts of an HTML page that are JavaScript. An error that only a
+  module or a function body explains (a top-level `await` or `return`, an `import`) is not
+  reported. Other languages are not checked.
+
+  Whether the code is right is not Warp's to say. The model checks its work with its tools.
+- **After each write and edit** (`src/provider/file-check.ts`). The tool result gets one line:
+  the file's length, `syntax OK` or the syntax error with its line quoted, and the STUB lines
+  left by line number, or `no STUB left`. A file Warp did not compile, in a session that wrote
+  no stub, gets no line at all.
 - **After an edit that matched nothing.** In any small window, Warp quotes the file lines closest
   to its `oldText`, or the lines where a repeated `oldText` begins, so the next edit can copy them.
 - **In each checkpoint** (16K–32K tokens). The file view (below) of every written file is appended
   as a `## File State` section, rebuilt from disk at each compaction.
-
 In compaction (`src/provider/compaction.ts`), above 16K tokens:
 
 - **Checkpoint cap.** Pi's checkpoint grows with every update until it fills the window it is
   meant to free. Summary instructions ask for one-line items, the latest three completed ones,
-  and, under In Progress, the functions of each file still to write or fill. The summary and the
+  and, under In Progress, the parts of each file still to write or fill. The summary and the
   File State section share an eighth of the window (`checkpointChars()`); a summary over its part is trimmed: the oldest
   completed items, then the oldest decisions, then the last critical-context and constraint
   items, each section noting how many it lost. The goal, work in progress, blockers and next
@@ -288,162 +237,172 @@ Pi still has nothing to compact and ends the run with "Response was truncated be
 
 ## Tiny windows
 
-At 16,384 tokens or less (`tinyWindow()`) the code a task writes does not fit in the window. Two
-designs failed at 6,144 tokens before this one, and each shaped it.
+At 16,384 tokens or less (`tinyWindow()`) the files a task works on do not fit in the window.
+What Warp does there rests on three rules.
 
-- **Working from memory.** With Pi's own history and summaries written by the model, each part of
-  a file was written without the parts it called, and the result compiled but did not run. The
-  summaries recalled names, not definitions, invented some, and cost more tokens than the work.
-  About 30% of turns changed a file.
-- **Rebuilding every request.** With the model's turns replaced by a list of its steps and a file
-  view added to each request, every request looked like the first turn of the task. The model
-  opened with "let me check the current state of the file" on 40 of 49 turns, read the two halves
-  of a 137-line file by turns, and changed a file on 8% of turns. Nothing the request reused was
-  kept from one turn to the next, so every turn prefilled from zero.
+- **The model keeps its own turns.** Its recent replies and their results stay exactly as it
+  made them. When the next reply would lack room, Warp writes a checkpoint in their place,
+  itself and at once, from the session and from disk.
+- **Warp quotes; it does not interpret.** What it shows of a file is lines of that file with
+  their numbers. It asks the model to fix only what it is certain of: a STUB line the session
+  wrote that is still there, and JavaScript that does not parse.
+- **Correctness is the model's to check.** It has a shell: it can run the code, its tests or a
+  compiler. Warp does not stand in for those.
 
-So in a tiny window the model keeps its own recent turns exactly as it made them, and Warp
-rebuilds the start of the conversation from disk only when the reply runs out of room. Nothing
-already sent is rewritten in between. Everything in the Small windows section applies too, except
-where noted there.
+### Tried and removed
 
-The first run on this design finished: 28 turns and 12 minutes for a 388-line game, 9 of them
-writing. It also showed three things the points below now cover. The game threw on its first
-frame, which only running it shows (What Warp runs, above). No request reused the one before it,
-because the reasoning that ended each prompt was left out of the next. And Pi, still on the
-limits it had read at startup, asked for a checkpoint after 22 of the 28 turns.
+The layer was developed on one task, a game in a single HTML file at 6,144 tokens, and each
+failed run got a mechanism for its failure. Several of those were specific to that task and
+were removed. They are listed so they are not built again.
 
-The run after that reused the request before it on 32 of 49 requests (every one that did not
-follow a checkpoint or over-long reasoning), and its game ran: particles, power-ups, combos,
-sound. It still could not be played. No brick showed, the title screen was blank, an extra ball
-froze the game, and four input listeners were still stubs when Warp said none were left. Each was
-two parts disagreeing about something they shared, and none of them threw. The model fixed
-whatever Warp named in the turn it was named, and reading the file found none of these in 22
-turns of reads. So Warp's checks now name them (What Warp reads from a file, What Warp runs).
+- **Pi's own history with model-written summaries.** Each part was written without seeing the
+  others, and 21 summaries cost more tokens than the work.
+- **The request rebuilt every turn.** With the model's turns replaced by a list of its steps,
+  every request read as the first one. A run spent 49 turns on one write, three edits and 50
+  reads of the same file.
+- **Notes the model was asked to write for itself.** It wrote none in two runs, through ten
+  checkpoints that said how.
+- **Heuristic checks of JavaScript**: calls to functions nothing declares, properties nothing
+  sets, fields an object lacks, a state compared with a string it is never set to, state written
+  and never read, listeners added twice. They assumed one self-contained browser file. Run on
+  17 ordinary scripts of this repository and its dependencies, they reported problems in all
+  17, every one false: `import.meta` and `.on` as properties nothing sets, imported names and
+  `async` as functions never declared, a top-level `await` as a syntax error. In a tiny window
+  those became the "next work" of every checkpoint.
+- **A stand-in browser that ran a finished page** and reported what threw, canvas calls given
+  `NaN`, controls that changed nothing and functions never called. Every check in it was about
+  canvas games. With all of it in place the game it was built for still could not be played,
+  and the model, sent back to review, reported it verified.
+- **JavaScript facts in the file view**: variables with values, object keys, the string values
+  of a state, listeners, names never used. Replaced by the outline, which is the same for every
+  language. One of them did harm: `never used: MAXB` got a constant "used" as a speed cap of 15
+  pixels a second in a function the model saw twelve lines of.
+- **"No file has changed in your last N steps"** in the checkpoint. It appeared up to N = 78 in
+  one run and changed nothing.
 
-The next run filled 25 of its 31 stubs in 14 turns, then read for 19 turns without a change. The
-six stubs left were the ones tied to everything else (the loop, the input handlers, the HUD, the
-menu), and the model read to learn what they had to agree with: the values of `S.mode`, whether
-`paddle.x` is the paddle's centre, how a ball is launched. That is the right thing to do; the
-run before wrote such code without looking and got those very things wrong. But each read is
-2,500 characters, a checkpoint follows every two turns, and a checkpoint listed the read and not
-what it had shown. Twice the model began again with nothing and made the same three reads. The
-file view now answers two of the questions it read the file for. Warp also kept any line the
-model started with `NOTE:` and showed those lines in every checkpoint. The model wrote none in
-the two runs that followed, through ten checkpoints that said how, so that was removed.
+What those runs did establish, and what stays: the model acts on what Warp states as fact and
+ignores what it is only advised to do; a plan kept in its reasoning is lost at the next
+checkpoint, so plans go into STUB lines on disk; a read must survive the checkpoint after it;
+and a line Warp names must be shown, or the model reads the file to find it.
 
-Those two runs showed where the reading came from. In both, the skeleton held every function as
-a stub and nothing else: no listener, and no call that starts the loop. The model believed it
-had written them. In one run it ended an edit's `oldText` with `requestAnimationFrame(loop);`,
-which the file never had; nothing matched, and eleven functions (3,200 tokens) were lost. It
-then read the file's three parts in turn, twice, for key handlers that were not there. In the
-other run every stub was filled in five turns, and Warp reported `runs without errors` for a
-page whose loop was defined and never started: nothing ran, so nothing threw. The model found
-it only because the next checkpoint's view said `never used: startGame · launch`. So a
-skeleton now ends with the lines that wire and start it, the view says what a file listens
-for, an edit is matched without an end line the file never had, and a page that never starts
-is a problem (below). With the GPU no longer oversubscribed (Limits), that second run took 12
-requests and 3 minutes 45 seconds, and its game plays.
+### Mechanisms
 
-A run on that code took 58 requests and 15 minutes. Its skeleton ended with `init();`, the
-listeners inside `init`, and no edit quoted wiring that was not there. `never used: spawnDrop`
-beside the first run error got the missing call added in the same edit. After the page ran
-clean the model read on for 32 turns and fixed four real bugs no check had named. The game it
-left still cannot be played: the skeleton had no constant for the paddle's height on the page,
-the second turn wrote `TOP-40` (the top of the bricks) for it, and every later part agreed
-with that. Warp reports what throws, what draws nothing and what does not respond; a page that
-does all of that in the wrong place passes.
-
-- **Lean prompt** (`src/provider/lean-prompt.ts`). Warp sets Pi's custom prompt to about 1,500
-  characters: the files on disk are the truth, use the file view's names exactly, write a file of
-  more than about `window / 100` lines as a skeleton of stubs that declares every shared variable
-  and ends with the lines that wire and start it (event listeners, the first call), then fill
-  the stubs a few per edit, copy `oldText` from the view, work on the part of a file that is in
-  view, fix a bug in the step that notices it, fix what Warp finds when it runs a
-  finished page, and fix every problem before finishing. Pi then leaves out its own tools, rules and documentation sections. A
-  user's own `SYSTEM.md` or `--system-prompt` is kept, and the mode does without it. The prompt
-  also drops other extensions' tool guidelines. Pi's built-in tools are declared with one-line
-  descriptions and no parameter descriptions, for that request only, so the prompt and tools take
-  about 1,000 tokens instead of 1,840.
-- **Reasoning** (`replayedReasoningChars` in `src/provider/small-window.ts`). A reply's reasoning
-  is sent again with it when it is at most an eighth of the window, and left out when longer.
+- **Lean prompt** (`src/provider/lean-prompt.ts`). Warp sets Pi's custom prompt to about 1,400
+  characters. It names no language and no kind of program: the files on disk are the truth; the
+  file view shows the lines that define something, with their numbers; a new file of more than
+  about `window / 100` lines is written as an outline with one-line STUB items that say what
+  each must do, then filled a few per edit; what is planned and not written goes into a STUB
+  line; `oldText` is copied exactly; a read returns what fits, and a search comes before reading a
+  file through; a bug is fixed in the step that notices it; Warp checks only that JavaScript parses and that no STUB is left, and the rest is
+  the model's to check with its tools. On Windows one more line says that `bash` is a Unix shell
+  (`rm`, not `del`) and that scratch files belong in the working directory, not in `/tmp`: one
+  run spent six turns on those two. Pi then leaves out its own tools, rules and documentation
+  sections. A user's own `SYSTEM.md` or `--system-prompt` is kept, and the mode does without
+  it. Pi's built-in tools are declared with one-line descriptions and no parameter
+  descriptions, for that request only, so the prompt and tools take about 1,000 tokens instead
+  of 1,840.
+- **Reasoning** (`replayedReasoning` in `src/provider/small-window.ts`). A reply's reasoning is
+  sent again with it, whole, when it is at most an eighth of the window. Longer reasoning of a
+  reply that wrote or edited is left out: what it planned is on disk and in the file view.
+  Longer reasoning of a reply that only read or ran something is sent as its end, an eighth of
+  the window from a line or sentence start, since what it found is nowhere else and its
+  conclusion comes last. Left out whole, one reply's 1,852 characters (9 over the limit) held
+  the complete fix for a bug; the next reply began "The file looks complete" and took eight
+  turns to find the bug again.
   Warp reuses its live state only for a request that begins with the whole prompt before it, and
   that prompt ends where the reply's reasoning starts. Sent without their reasoning, none of 28
-  requests reused anything and each prefilled 2,100 to 4,200 tokens; the nine requests of earlier
-  runs that sent it reused the whole prompt before them. A finding the model only reasoned about
-  also reaches its next turn this way.
+  requests reused anything and each prefilled 2,100 to 4,200 tokens. A finding the model only
+  reasoned about also reaches its next turn this way.
 - **Checkpoint** (`src/provider/checkpoint.ts`). At the end of a turn that called tools, Warp
   sizes the next request at 2.4 characters a token (8,549 characters measured 3,567 tokens). If
   it would leave the reply less than a quarter of the window, Warp writes a checkpoint as a Pi
   compaction, itself and at once. No request goes to the model, so it costs no prefill and states
   nothing that is not in the session or on disk. It holds, within a fifth of the window:
   - the user's requests, verbatim;
-  - the steps taken, one line per call (`edit game.html: replaced moveBall, update (76 lines
-    now)`), a call repeated with no file changed in between marked `(repeated)`;
+  - the steps taken, one line per call (`edit store.py: replaced save (12 lines now)`), a call
+    repeated with no file changed in between marked `(repeated)`;
   - the file view (below), read from disk at that moment;
-  - the next piece of work: the stubs left, starting at the first, or the first problem. After
-    three steps in a row that changed no file, it says so.
+  - the next piece of work, where Warp is certain of one: a file that does not parse, or the
+    first STUB line left. It says the line is quoted in the view, so it needs no read.
 
-  Older steps give way first when it is over its share; the latest three always stay. The last exchange (the model's reply and
-  its results) stays as it was when it takes at most a fifth of the window and still leaves the
-  reply its quarter, so the model sees what it just did. The checkpoint then says that this step
-  is the last one listed and that the view already includes it: a model that saw its own edit
-  below a view already holding the edit's functions took the view for stale and read the file. A turn that called no tool is the run's
-  answer and is never checkpointed. Pi's own threshold is set to an eighth of the window and acts
-  as a backstop: it counts a reply's reasoning as history, which is not sent again. When Pi asks
-  (threshold, overflow or `/compact`), Warp writes the same checkpoint; after an overflow or
-  `/compact` nothing before it is kept. Pi holds the limits it read when it started, so after
-  Warp changes them it asks too early until `/reload`; when Pi asks well below Warp's limit, Warp
-  says so once a session.
+  Older steps give way first when it is over its share; the latest three always stay. The last
+  exchange (the model's reply and its results) stays as it was when it still leaves the reply
+  its quarter, so the model sees what it just did. An exchange that only changed files stays
+  only within a fifth of the window: the view holds what it did, and the next edit needs the
+  room. One that read, or whose edit failed or was answered by Warp, stays whatever its size,
+  since what it found and the model's reasoning about it are nowhere else: held to the fifth, a
+  run dropped the 15 reads its model had reasoned about most and read the same file for 71
+  turns. The checkpoint says that the kept step is done, that it is the last one listed and
+  that the view already includes it ("Your last step follows as you made it" was once read as a
+  request to make it again). A turn that called no tool is the run's answer and is never
+  checkpointed. Pi's own threshold is set to an eighth of the window and acts as a backstop.
+  When Pi asks (threshold, overflow or `/compact`), Warp writes the same checkpoint; after an
+  overflow or `/compact` nothing before it is kept. Pi holds the limits it read when it started,
+  so after Warp changes them it asks too early until `/reload`; when Pi asks well below Warp's
+  limit, Warp says so once a session.
 - **File view** (`src/provider/file-view.ts`). For every file the session wrote or edited, most
-  recent first: variables, object fields, objects built, functions with parameters and lines, the
-  events it listens for with their lines (`listeners: keydown 236 · mousemove 240`, or
-  `listeners: none` for a page with none), stubs exactly as on disk, and problems. A field only
-  ever set to strings shows them
-  (`mode='menu'|'play'|'over'`), and a field first set outside the object's literal is listed with
-  its line (`slowT (added at line 94)`): a model that saw `slow` in the keys and `S.slowT` in a
-  function took the second for a misspelling and renamed it, which broke the timer. Names never used are listed only once no stub is left: until
-  then the stubs' callers do not exist yet, and listing them sent the model looking for those
-  callers for ten turns. A page Warp ran is marked `runs without errors`, or what it threw is
-  among its problems. Over its room it drops the values that are expressions, then the
-  numbers, then names all but the first four stubs by line, then drops the objects built, then parameters, then lines of its lists, but never a stub
-  or a problem. Room left at the level that fits goes to quoting more stubs, in the file's order:
-  a model fills six or so per edit, and shown four it spent five of a run's first seven turns
-  reading the file for the others' lines.
+  recent first: its length, `syntax OK` or the syntax error with its line quoted, its outline as
+  `line: text`, and the STUB lines the session wrote, exactly as on disk, each the whole
+  `oldText` of an edit. Over its room it shows a literal's first line in place of the whole,
+  cuts lines to 60 characters and names all but the first four stubs by line, then drops the
+  top-level values, then the indented definitions, then lines from the end, saying how many. It
+  never drops a stub or a syntax error. Room left at the level that fits goes to quoting more
+  stubs: a model fills several per edit, and shown four it read the file for the others.
 - **Bounded results** (`src/provider/tiny-guard.ts`). What enters the history stays in it until the
   next checkpoint, so it is bounded when it is made. The results of one turn share a sixth of the
   window. A `read` is given the `limit` of whole lines that fit, and Pi's own note says where to
-  read on; other output keeps its first whole lines and says how many it had. Shown a result cut
-  with "the rest is not shown", the model read the rest and lost the first half, for 23 turns.
-- **Redundant reads** (`src/provider/tiny-guard.ts`). A `read` whose exact lines are already in a
-  result of the request is refused once, with a note that the lines are above and unchanged. Other
-  lines, a file that changed, and the same read asked a second time all pass.
-- **After each write and edit** (`src/provider/file-check.ts`). The result carries a short check:
-  the file's lines, the stubs left by name and line, how a finished page ran, its problems, and
-  for an HTML page with no stub left the names nothing uses (`never used: startGame, launch`).
-  Pi applies the parts of an `edit` all or none. A tiny window's model edits lines it last saw
-  before a checkpoint, so one part of three often cannot match, and sending all three again once
-  took seven turns. Here the parts that match exactly are applied, and the result says which were
-  left out, with the lines each was closest to; the step is listed as `applied only edits[0],
-  edits[2]`. Two slips are mended instead, and the result says so. A line quoted with its
-  comment worded differently (a stub, usually) is taken for the one line of the file with that
-  code. And a part whose `oldText` starts or ends with a line found nowhere in the file (two at
-  most) is matched without it: the model had meant its `newText` to stand there, so that goes
-  in whole. A call with a part Pi might still match
-  loosely is left as it was. A
-  `write` or `edit` whose code starts with one of Warp's notes (`[Warp:`, `[Warp check of`, `[Warp file view`) is refused.
+  read on. Other output keeps its first and its last whole lines, with a count of what was left
+  out between them: a command says what it ran at the start, and a test run or a compiler puts
+  what failed at the end.
+- **Redundant reads** (`src/provider/tiny-guard.ts`). A `read` of three lines or more whose exact
+  lines are already in an earlier read of the same file is refused once, with a note that the
+  lines are above and unchanged. Other lines, a file that changed, the same text in some other
+  tool's output, and the same read asked a second time all pass.
+- **Repeated calls** (`sameRuns` in `src/provider/tiny-guard.ts`). Decoding is greedy, so a model
+  that reaches a call from some output reaches it again from the same output: one run made the
+  same shell command 27 times in a row, each with the same output and the same reasoning, while
+  every checkpoint changed its context by one step line. A call other than `write` or `edit`
+  that has just returned the very same output twice is not run a third time; the refusal says
+  how often it ran and holds that output. Only runs with nothing between them or since that
+  could have changed the result count: a request of the user's, a `write` or `edit` that worked,
+  or any other call but `read`, `grep`, `find` and `ls` ends the count, and so does a different
+  output. Asked again right after the refusal the call runs, since something outside the session
+  may have changed.
+- **Edits** (`src/provider/file-check.ts`). Pi applies the parts of an `edit` all or none. A tiny
+  window's model edits lines it last saw before a checkpoint, so one part of three often cannot
+  match, and sending all three again once took seven turns. Here the parts that match exactly
+  are applied, and the result says which were left out, with the lines each was closest to; the
+  step is listed as `applied only edits[0], edits[2]`. Two slips are mended instead, and the
+  result says so. A STUB line quoted with its comment worded differently is taken for the one
+  stub of the file with the same text before the marker. And a part whose `oldText` starts or
+  ends with a line found nowhere in the file (two at most) is matched without it: the model had
+  meant its `newText` to stand there, so that goes in whole. A call with a part Pi might still
+  match loosely is left as it was. A `write` or `edit` whose text starts with one of Warp's notes
+  (`[Warp:`, `[Warp check of`, `[Warp file view`) is refused.
 - **No cuts.** The runtime does not shorten earlier messages in a tiny window. A cut told the
   model to read the lines again, and changed the prompt the next request continues.
 - **Completion gate** (`src/provider/completion-gate.ts`). When a run is about to settle with the
-  model's answer, and a file written since the user's last message has stubs left or problems,
-  Warp adds a message listing them and continues the run. It does this at most twice per request,
-  and never after an abort.
+  model's answer, and a file written since the user's last message has a STUB line the session
+  wrote or does not parse, Warp adds a message saying so and continues the run. It does this at
+  most twice per request, and never after an abort.
+- **Cut-off replies** (`cutOffReply` in `src/provider/checkpoint.ts`, and the gate). A reply the
+  limit cuts off after the runtime's three passes reaches Pi with the stop reason `length`, and
+  a tool call it was writing is lost whole; the runtime reports the lost call and the reply
+  carries it as a diagnostic. Pi then leaves the reply out of the context and retries once from
+  a checkpoint it asks Warp for. That retry does not always happen: Pi has nothing to compact
+  right after a checkpoint, makes one attempt only, and skips a reply stamped with the same
+  millisecond as Warp's last checkpoint, taking it for an older one. Of 36 stored sessions 7
+  ended that way, with nothing said. So the gate also continues a run that ends on a cut-off
+  reply, within the same limit of two, when the reply lost a tool call (the step did not
+  happen, whatever is on disk) or left a STUB line or a syntax error. It continues from a
+  checkpoint that keeps nothing before it, which gives the reply the most room the window can.
+  Whichever of the two writes the checkpoint, it ends by saying the last reply was cut off, how
+  large the lost call was, that nothing of it was written, and to write less in one call. A
+  reply cut off in plain text with nothing unfinished on disk is left as the answer.
 
-At 6,144 tokens the prompt and tools take about 1,000 tokens, a checkpoint up to 1,228, a kept
-exchange up to 1,228 and one turn's results up to 1,024, so a checkpoint is followed by about two
-turns. The second of them begins with the first's whole prompt, so only what follows is prefilled.
-
-A reply cut off at the limit right after a checkpoint that kept nothing ends the run: Pi has
-nothing left to compact for its one retry.
+At 6,144 tokens the prompt and tools take about 1,000 tokens, a checkpoint up to 1,228 and one
+turn's results up to 1,024, so a checkpoint is followed by about two turns. The second of them
+begins with the first's whole prompt, so only what follows is prefilled.
 
 ## Limits
 
@@ -473,7 +432,9 @@ nothing left to compact for its one retry.
   (browsers, remote-desktop hosts), or raise `gpu-reserve` and use the `context` preset
   (`kv_format 1`) so the same window takes less. With a 768 MiB reserve and that preset, the
   same task on the same card prefilled at about 300 tokens a second throughout and took under
-  four minutes.
+  four minutes. It is not a cure: with those settings a later run waited 20 minutes for its
+  first token, because the model takes about 15.3 GiB whatever the reserve and the desktop
+  needs the rest. Shared memory above zero on the model's process is the sign.
 - While the model writes a tool call, nothing is shown. Sipp streams a reply's text and reasoning
   token by token, and its tool calls only when the reply ends. A 1,500-token edit at one token a
   second is 25 minutes of silence, which cannot be told from a hang.
@@ -482,6 +443,24 @@ nothing left to compact for its one retry.
 
 ```sh
 npm test   # compaction policy, window-full recovery and a stock-Pi session with a growing read loop
+node scripts/tiny-tasks.mjs   # opt-in, on the GPU: five different tasks at the configured tiny window
 ```
+
+The tiny-window layer was once tuned on a single task and grew checks that only fitted it (see
+"Tried and removed"). `scripts/tiny-tasks.mjs` runs five tasks of different kinds through stock
+Pi (a Python tool with tests, a bug in a module larger than the window, a Node CLI in three
+files, a long Markdown guide, a game in one HTML file) and prints the same measures for each:
+whether it finished, turns, checkpoints, the longest stretch of turns that changed no file,
+edits that failed, and whether the result passes the task's own check. A change is judged on
+all five. A failure seen in one task alone is not a reason for a new mechanism.
+
+Each task works in the same folder every run (`.pi-warp/tiny-tasks/work/<task>`), and its files
+are copied to the run's own folder afterwards. Pi puts the working directory in the prompt, and
+decoding is greedy, so a folder named for the time of the run sent every run down a different
+path; with the folder fixed, the same code gives the same run token for token.
+
+A check passes on what is certain, which for the game is that its script parses and no STUB
+line is left. It does not say the game runs: one that passed had a loop that was never started
+and called a function that was never written. Finding that is the model's work, with its tools.
 
 `/warp info` in a Pi session reports the context in use and the last request's usage.

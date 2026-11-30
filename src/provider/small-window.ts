@@ -33,10 +33,31 @@ export const tinyCharsPerToken = 2.4;
  * reuses its live state only for a request whose prompt begins with the whole prompt before it, and that prompt ends
  * where the reply's reasoning starts. Sent without their reasoning, none of a run's 28 requests reused anything, and
  * each prefilled 2,100 to 4,200 tokens; the 9 requests of earlier runs that sent it reused the whole prompt before.
- * Longer reasoning is left out, since the reply needs the room, and the request after it prefills in full: with
+ * Longer reasoning is not sent whole, since the reply needs the room, and the request after it prefills in full: with
  * a twelfth, one reply of the next run reasoned for 1,449 characters and the request after it prefilled 4,883 tokens.
  */
 export const replayedReasoningChars = (contextWindow: number) => Math.floor(contextWindow / 8 * tinyCharsPerToken);
+
+/** Characters at the start of a reasoning's kept end within which it begins at a new line, else at a new sentence. */
+const cleanStart = 240;
+
+/**
+ * A reply's reasoning as a tiny window sends it again: whole within `replayedReasoningChars`. Longer reasoning of a
+ * reply that wrote or edited (`changed`) is left out, since what it planned is on disk and in the file view. Longer
+ * reasoning of a reply that only read or ran something is sent as its end, from a line or sentence start: what such a
+ * reply found is nowhere else, and its conclusion comes last. Left out whole, one reply's 1,852 characters, 9 over the
+ * limit, held the complete fix for a bug; the next reply began "The file looks complete" and took eight turns to find
+ * the bug again.
+ */
+export function replayedReasoning(thinking: string, changed: boolean, contextWindow: number): string | undefined {
+  const chars = replayedReasoningChars(contextWindow);
+  if (thinking.length <= chars) return thinking;
+  if (changed) return undefined;
+  const end = thinking.slice(thinking.length - chars + 2), head = end.slice(0, cleanStart);
+  const line = head.indexOf('\n'), sentence = head.search(/[.!?:]\s/), word = head.indexOf(' ');
+  const from = line >= 0 ? line + 1 : sentence >= 0 ? sentence + 2 : word + 1;
+  return `… ${end.slice(from).trimStart()}`;
+}
 
 /** Characters a token of a small window's model covers: about 2.8 measured on code and prose, rounded up. */
 export const charsPerToken = 3;
@@ -48,6 +69,9 @@ export const charsPerToken = 3;
 export function lostCall(outputTokens: number, streamedChars: number): boolean {
   return outputTokens > 0 && (outputTokens - Math.ceil(streamedChars / charsPerToken)) * 2 >= outputTokens;
 }
+
+/** The diagnostic a reply carries when its last pass lost its call; its details hold the reply's `outputTokens`. */
+export const lostCallDiagnostic = 'warp_tool_call_lost';
 
 const levels = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 

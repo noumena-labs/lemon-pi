@@ -77,6 +77,8 @@ export interface WarpResult {
   stopReason: 'stop' | 'length' | 'toolUse';
   usage?: WarpUsage;
   nativeStats?: WarpNativeStats;
+  /** Output tokens of a reply the limit cut off while it wrote a tool call: the call is lost whole. */
+  lostTokens?: number;
 }
 
 export interface WarpRuntime {

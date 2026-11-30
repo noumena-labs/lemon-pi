@@ -4,7 +4,7 @@ import type { WarpRuntime } from '../runtime/types.js';
 import type { GenerationMetrics } from '../telemetry/metrics.js';
 import { MetricsState } from '../telemetry/state.js';
 import { convertContext } from './messages.js';
-import { tinyWindow } from './small-window.js';
+import { lostCallDiagnostic, tinyWindow } from './small-window.js';
 import { ContentStream } from './content-stream.js';
 import { randomUUID } from 'node:crypto';
 import { diagnosticTrace } from '../telemetry/trace.js';
@@ -117,6 +117,8 @@ export function createWarpStreams(runtime: WarpRuntime, state = new MetricsState
         output.usage.output = result.usage?.outputTokens ?? 0;
         output.usage.totalTokens = result.usage?.totalTokens ?? output.usage.input + output.usage.cacheRead + output.usage.output;
         output.stopReason = result.stopReason;
+        // The lost call is in no content block; the checkpoint and the completion gate read it here (checkpoint.ts).
+        if (result.lostTokens) output.diagnostics = [{ type: lostCallDiagnostic, timestamp: Date.now(), details: { outputTokens: result.lostTokens } }];
         metrics.usage = result.usage;
         metrics.nativeStats = result.nativeStats;
         metrics.status = result.stopReason;

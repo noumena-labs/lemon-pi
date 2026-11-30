@@ -23,79 +23,110 @@ it('names a step in one line: the tool and what it acted on', () => {
   expect(stepLabel('grep', { pattern: 'burst', path: 'src' })).toBe('grep burst in src');
 });
 
-it('is due when the next reply would have less than a quarter of the window, counting what is sent: reasoning only when short', () => {
+it('is due when the next reply would have less than a quarter of the window, counting what is sent: of long reasoning its end, or nothing after a change', () => {
   const said = (chars: number) => [{ role: 'user', content: 'x'.repeat(chars), timestamp: 0 }] as never;
   // 2,400 characters of prompt and tools at 2.4 a token, and 60 tokens beside the text.
   expect(requestTokens(said(2400), 2400, 6144)).toBe(2060);
   expect(checkpointDue(said(8400), 2400, 6144)).toBe(false);
   expect(checkpointDue(said(8700), 2400, 6144)).toBe(true);
-  // Reasoning over an eighth of the window is not sent again, so it takes no room; shorter reasoning is sent and counts.
-  const reasoned = (chars: number) => [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'x'.repeat(chars) }, { type: 'toolCall', id: 'a', name: 'read', arguments: { path: 'game.js' } }], timestamp: 0 }] as never;
-  expect(checkpointDue(reasoned(9000), 2400, 6144)).toBe(false);
-  expect(requestTokens(reasoned(9000), 0, 6144)).toBe(70);
+  // Reasoning within an eighth of the window is sent again and counts. Longer reasoning of a reply that changed a
+  // file is not sent, so it takes no room; of a reply that only read, the end is sent, an eighth of the window.
+  const reasoned = (chars: number, name = 'read') => [{ role: 'assistant', content: [{ type: 'thinking', thinking: 'x'.repeat(chars) }, { type: 'toolCall', id: 'a', name, arguments: { path: 'game.js' } }], timestamp: 0 }] as never;
   expect(requestTokens(reasoned(1200), 0, 6144)).toBe(570);
-  expect(requestTokens(reasoned(1844), 0, 6144)).toBe(70);
+  expect(requestTokens(reasoned(1200, 'edit'), 0, 6144)).toBe(570);
+  expect(requestTokens(reasoned(9000, 'edit'), 0, 6144)).toBe(70);
+  expect(requestTokens(reasoned(1844, 'write'), 0, 6144)).toBe(70);
+  expect(requestTokens(reasoned(1844), 0, 6144)).toBe(838);
+  expect(requestTokens(reasoned(9000), 0, 6144)).toBe(838);
+  expect(checkpointDue(reasoned(9000), 2400, 6144)).toBe(false);
 });
 
-it('writes the checkpoint of a loop of reads: each repeat marked, the stall stated, the next stub named', async () => {
+it('writes the checkpoint of a loop of reads: each repeat marked, the next STUB line named, the last read kept', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'warp-checkpoint-'));
-  const stub = 'function update(dt) { /* STUB: move the balls */ }';
-  await writeFile(join(cwd, 'game.js'), `const S = { balls: [] };\n${stub}\nupdate(1);\n`);
-  const top = { path: 'game.js', offset: 1, limit: 54 }, rest = { path: 'game.js', offset: 55, limit: 50 };
-  const entries = [user('ask', 'Build breakout in game.js.'), ...exchange('write', 'write', { path: 'game.js', content: 'x\ny' }),
-    ...exchange('a', 'read', top), ...exchange('b', 'read', rest), ...exchange('c', 'read', top), ...exchange('d', 'read', rest, 'const S = { balls: [] };')];
+  const stub = 'def save(path, items):  # STUB: write the items as JSON, indented';
+  const source = `ITEMS = []\n${stub}\n    pass\n`;
+  await writeFile(join(cwd, 'store.py'), source);
+  const top = { path: 'store.py', offset: 1, limit: 54 }, rest = { path: 'store.py', offset: 55, limit: 50 };
+  const entries = [user('ask', 'Write store.py: load and save a list of items.'), ...exchange('write', 'write', { path: 'store.py', content: source }),
+    ...exchange('a', 'read', top), ...exchange('b', 'read', rest), ...exchange('c', 'read', top), ...exchange('d', 'read', rest, 'ITEMS = []')];
   const checkpoint = buildCheckpoint(cwd, entries, 6144, 2400);
-  expect(checkpoint.summary).toBe(['## Requests', '- Build breakout in game.js.', '## Steps so far', '1. write game.js: 2 lines', '2. read game.js lines 1–54',
-    '3. read game.js lines 55–104', '4. read game.js lines 1–54 (repeated)', '5. read game.js lines 55–104 (repeated)',
-    '[Warp file view, read from disk now]', 'game.js (4 lines): syntax OK', 'S (line 1): balls[]', 'functions: update(dt) 2',
-    'stubs, exactly as on disk (each line is the whole oldText of an edit):', stub,
-    'No file has changed in your last 4 steps. Next: fill the stubs in game.js with edit, a few per call, starting at update (line 2). A stub line quoted above is its exact oldText; no read is needed.',
-    'Your last step follows as you made it. It is the last step listed, and the file view already includes it.'].join('\n'));
+  expect(checkpoint.summary).toBe(['## Requests', '- Write store.py: load and save a list of items.', '## Steps so far', '1. write store.py: 4 lines', '2. read store.py lines 1–54',
+    '3. read store.py lines 55–104', '4. read store.py lines 1–54 (repeated)', '5. read store.py lines 55–104 (repeated)',
+    '[Warp file view, read from disk now]', 'store.py (3 lines)', '1: ITEMS = []',
+    'STUB lines at 2, exactly as on disk (each is the whole oldText of an edit):', stub,
+    'Next: fill the STUB lines in store.py with edit, a few per call, starting at line 2. A STUB line quoted above is its exact oldText; no read is needed.',
+    'Below is your last step with its result, as it happened. It is done: it is the last step listed, and the file view already includes it. Continue from its result.'].join('\n'));
   // The last exchange stays as the model made it, so it sees what it just read; the checkpoint says so.
   expect(checkpoint.firstKeptEntryId).toBe('d');
-  expect(checkpoint.details).toEqual({ readFiles: ['game.js'], modifiedFiles: ['game.js'] });
+  expect(checkpoint.details).toEqual({ readFiles: ['store.py'], modifiedFiles: ['store.py'] });
 
-  // One too large for a fifth of the window does not stay, nor does any when the room is needed.
-  const large = [...entries.slice(0, -1), result('d', 'read', 'x'.repeat(4000))];
-  expect(buildCheckpoint(cwd, large, 6144, 2400).firstKeptEntryId).toBeNull();
-  expect(buildCheckpoint(cwd, large, 6144, 2400).summary).not.toContain('Your last step follows');
+  // A read of a sixth of the window that the model reasoned about for 1,000 characters was once dropped at the
+  // checkpoint after it, with 14 like it, over 71 turns of reads. A read stays whatever its size while the reply
+  // keeps its quarter of the window.
+  const large = (chars: number) => [...entries.slice(0, -1), result('d', 'read', 'x'.repeat(chars))];
+  expect(buildCheckpoint(cwd, large(2460), 6144, 2400).firstKeptEntryId).toBe('d');
+  expect(buildCheckpoint(cwd, large(4000), 6144, 2400).firstKeptEntryId).toBe('d');
+  expect(buildCheckpoint(cwd, large(7000), 6144, 2400).firstKeptEntryId).toBeNull();
+  expect(buildCheckpoint(cwd, large(7000), 6144, 2400).summary).not.toContain('Below is your last step');
   expect(buildCheckpoint(cwd, entries, 6144, 2400, false).firstKeptEntryId).toBeNull();
+  // An exchange that only changed files stays within a fifth of the window: the view holds what it did, and the next
+  // edit needs the room. One Warp answered, or that failed, stays like a read.
+  const edit = (chars: number, said = 'Successfully replaced 1 block(s) in store.py.\n[Warp check of store.py: 3 lines; 1 STUB line left, at 2.]', isError = false) =>
+    buildCheckpoint(cwd, [...entries, ...exchange('e', 'edit', { path: 'store.py', edits: [{ oldText: 'x', newText: 'y'.repeat(chars) }] }, said, isError)], 6144, 2400).firstKeptEntryId;
+  expect(edit(600)).toBe('e');
+  expect(edit(3000)).toBeNull();
+  expect(edit(3000, 'Successfully replaced 1 block(s) in store.py.\n[Warp: applied only edits[0]. In store.py, edits[1] matched nothing exactly; the closest lines are 1–1:\nITEMS = []]')).toBe('e');
+  expect(edit(3000, 'Could not find the exact text in store.py.', true)).toBe('e');
   // A final answer is not an exchange to keep.
   expect(buildCheckpoint(cwd, [...entries, entry('done', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done.' }], timestamp: 0 })], 6144, 2400).firstKeptEntryId).toBeNull();
 
-  // A change to a file ends the repeats and the stall; with no stub left the next work is the first problem.
-  await writeFile(join(cwd, 'game.js'), 'function update(dt) { burst(dt); }\nupdate(1);\n');
-  const edited = buildCheckpoint(cwd, [...entries, ...exchange('e', 'edit', { path: 'game.js', edits: [{ oldText: stub, newText: 'function update(dt) { burst(dt); }' }] }), ...exchange('f', 'read', top)], 6144, 2400);
-  expect(edited.summary).toContain('6. edit game.js: replaced update (1 line now)\n7. read game.js lines 1–54\n');
-  expect(edited.summary.endsWith('Next: fix in game.js: calls functions it never declares: burst.\nYour last step follows as you made it. It is the last step listed, and the file view already includes it.')).toBe(true);
+  // A reply the limit cut off is the last thing on the branch, and the model does not see it again: the checkpoint
+  // says what happened, with the size of the call it lost when it was writing one, and keeps nothing before it.
+  const cut = (diagnostics?: unknown) => entry('cut', { role: 'assistant', stopReason: 'length', content: [{ type: 'thinking', thinking: 'All of save() in one edit.' }], ...(diagnostics ? { diagnostics } : {}), timestamp: 0 });
+  const lost = buildCheckpoint(cwd, [...entries, cut([{ type: 'warp_tool_call_lost', timestamp: 0, details: { outputTokens: 1796 } }])], 6144, 2400);
+  expect(lost.summary.endsWith('no read is needed.\nYour last reply was cut off at the window\'s limit while writing a tool call of about 1,796 tokens, and the call was lost: nothing of it was written, and it is not among the steps above. Write less in one call: one part now, and the rest left as STUB lines that say what is planned.')).toBe(true);
+  expect(lost.firstKeptEntryId).toBeNull();
+  expect(buildCheckpoint(cwd, [...entries, cut()], 6144, 2400).summary.endsWith('no read is needed.\nYour last reply was cut off at the window\'s limit before it finished. Keep this one shorter.')).toBe(true);
+  // Once a step follows it, it is not said again.
+  expect(buildCheckpoint(cwd, [...entries, cut(), ...exchange('e', 'read', top)], 6144, 2400).summary).not.toContain('cut off');
+
+  // A change to a file ends the repeats. With the stub filled there is no next work to name: whether the code is
+  // right is not Warp's to say.
+  await writeFile(join(cwd, 'store.py'), 'ITEMS = []\ndef save(path, items):\n    dump(items)\n');
+  const edited = buildCheckpoint(cwd, [...entries, ...exchange('e', 'edit', { path: 'store.py', edits: [{ oldText: stub, newText: 'def save(path, items):\n    dump(items)' }] }), ...exchange('f', 'read', top)], 6144, 2400);
+  expect(edited.summary).toContain('6. edit store.py: replaced "def save(path, items):  # STUB: write the items…" (2 lines now)\n7. read store.py lines 1–54\n');
+  expect(edited.summary.endsWith('2: def save(path, items):\nBelow is your last step with its result, as it happened. It is done: it is the last step listed, and the file view already includes it. Continue from its result.')).toBe(true);
   // A failed edit changed nothing.
-  const failed = buildCheckpoint(cwd, [...entries, ...exchange('e', 'edit', { path: 'game.js', edits: [{ oldText: 'nope', newText: 'x' }] }, 'Could not find the exact text in game.js.', true)], 6144, 2400);
-  expect(failed.summary).toContain('6. edit game.js: replaced "nope" (1 line now) → failed: Could not find the exact text in game.js.');
-  expect(failed.summary).toContain('No file has changed in your last 5 steps.');
+  const failed = buildCheckpoint(cwd, [...entries, ...exchange('e', 'edit', { path: 'store.py', edits: [{ oldText: 'nope', newText: 'x' }] }, 'Could not find the exact text in store.py.', true)], 6144, 2400);
+  expect(failed.summary).toContain('6. edit store.py: replaced "nope" (1 line now) → failed: Could not find the exact text in store.py.');
+  // A file that does not parse comes first, with its line quoted so the fix needs no read.
+  await writeFile(join(cwd, 'cli.js'), 'const store = require("./store");\nfunction main(argv) {\n  return argv +;\n}\n');
+  const broken = buildCheckpoint(cwd, [...entries, ...exchange('e', 'write', { path: 'cli.js', content: 'x' })], 6144, 2400).summary;
+  expect(broken).toContain("cli.js (4 lines): syntax error at line 3: Unexpected token ';'\nline 3, exactly as on disk:\n  return argv +;\n");
+  expect(broken).toContain("Next: fix in cli.js: syntax error at line 3: Unexpected token ';'. Its line is quoted above, exact; no read is needed.\nBelow is your last step");
   // An edit Warp applied in part is listed with the parts that were applied.
-  const partly = buildCheckpoint(cwd, [...entries, ...exchange('e', 'edit', { path: 'game.js', edits: [{ oldText: 'a', newText: 'b' }, { oldText: 'nope', newText: 'x' }] },
-    'Successfully replaced 1 block(s) in game.js.\n[Warp: applied only edits[0]. In game.js, edits[1] matched nothing exactly; the closest lines are 1–1:\nconst S = {};\nSend what was left out again, with oldText copied exactly from the file.]')], 6144, 2400);
-  expect(partly.summary).toContain('6. edit game.js: replaced "a", "nope" (2 lines now) → applied only edits[0]');
+  const partly = buildCheckpoint(cwd, [...entries, ...exchange('e', 'edit', { path: 'store.py', edits: [{ oldText: 'a', newText: 'b' }, { oldText: 'nope', newText: 'x' }] },
+    'Successfully replaced 1 block(s) in store.py.\n[Warp: applied only edits[0]. In store.py, edits[1] matched nothing exactly; the closest lines are 1–1:\nITEMS = []\nSend what was left out again, with oldText copied exactly from the file.]')], 6144, 2400);
+  expect(partly.summary).toContain('6. edit store.py: replaced "a", "nope" (2 lines now) → applied only edits[0]');
   // Finished files, and a session that wrote none, have no next work to name.
-  await writeFile(join(cwd, 'game.js'), 'function update(dt) { return dt; }\nupdate(1);\n');
   expect(buildCheckpoint(cwd, entries.slice(0, 3), 6144, 2400).summary).not.toContain('Next:');
   expect(buildCheckpoint(cwd, [user('ask', 'What is in notes.md?'), ...exchange('a', 'read', { path: 'notes.md' })], 6144, 2400).summary)
-    .toBe('## Requests\n- What is in notes.md?\n## Steps so far\n1. read notes.md\nYour last step follows as you made it. It is the last step listed.');
+    .toBe('## Requests\n- What is in notes.md?\n## Steps so far\n1. read notes.md\nBelow is your last step with its result, as it happened. It is done: it is the last step listed. Continue from its result.');
   await rm(cwd, { recursive: true, force: true });
 });
 
 it('keeps a checkpoint to its share: older steps and later requests give way, the view and the next work stay', () => {
-  const parts = { requests: ['Build breakout.', ...Array.from({ length: 6 }, (_, at) => `Change ${at}: ${'make it brighter '.repeat(30)}`)],
-    steps: Array.from({ length: 40 }, (_, at) => `edit game.js: replaced part${at} ${'x'.repeat(60)}`), view: '[Warp file view, read from disk now]\ngame.js (300 lines): syntax OK', next: 'Next: fix in game.js: nothing.' };
+  const parts = { requests: ['Write the tool.', ...Array.from({ length: 6 }, (_, at) => `Change ${at}: ${'make it brighter '.repeat(30)}`)],
+    steps: Array.from({ length: 40 }, (_, at) => `edit app.js: replaced part${at} ${'x'.repeat(60)}`), view: '[Warp file view, read from disk now]\napp.js (300 lines): syntax OK', next: 'Next: fill the STUB lines in app.js.' };
   const checkpoint = renderCheckpoint(parts, 2950);
   expect(checkpoint.length).toBeLessThanOrEqual(2950);
-  expect(checkpoint).toMatch(/^## Requests\n- Build breakout\.\n- \(3 more requests\)\n- Change 3: /);
+  expect(checkpoint).toMatch(/^## Requests\n- Write the tool\.\n- \(3 more requests\)\n- Change 3: /);
   expect(checkpoint).toContain('- Change 5: ');
-  expect(checkpoint).toMatch(/## Steps so far\n\((\d+) earlier steps not listed\)\n(\d+)\. edit game\.js: replaced part/);
+  expect(checkpoint).toMatch(/## Steps so far\n\((\d+) earlier steps not listed\)\n(\d+)\. edit app\.js: replaced part/);
   const [, earlier, first] = /\((\d+) earlier steps not listed\)\n(\d+)\./.exec(checkpoint)!;
   expect(Number(first)).toBe(Number(earlier) + 1);
-  expect(checkpoint).toContain('\n40. edit game.js: replaced part39 ');
-  expect(checkpoint.endsWith('[Warp file view, read from disk now]\ngame.js (300 lines): syntax OK\nNext: fix in game.js: nothing.')).toBe(true);
+  expect(checkpoint).toContain('\n40. edit app.js: replaced part39 ');
+  expect(checkpoint.endsWith('[Warp file view, read from disk now]\napp.js (300 lines): syntax OK\nNext: fill the STUB lines in app.js.')).toBe(true);
   // With no room at all the latest three steps are still listed.
   expect(renderCheckpoint(parts, 100)).toMatch(/\(37 earlier steps not listed\)\n38\. [^\n]+\n39\. [^\n]+\n40\. /);
 });

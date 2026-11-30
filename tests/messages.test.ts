@@ -46,10 +46,22 @@ describe('context conversion', () => {
       { type: 'toolCall' as const, id: 'call-1', name: 'read', arguments: { path: 'a' }, thoughtSignature: 'opaque', namespace: 'tools' }] };
     expect(convertContext(transcript({ messages: [foreign] }), model.id, model.capabilities).messages[0]).toEqual({ role: 'assistant', content: [
       { type: 'text', text: 'signed plan' }, { type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'a' } }] });
-    // A tiny window replays a reply's reasoning only up to an eighth of the window, so the prompt extends the last one.
-    const long = { ...assistant(), content: [{ type: 'thinking' as const, thinking: 'x'.repeat(1844) }, { type: 'text' as const, text: 'Done.' }] };
-    expect(convertContext(transcript({ messages: [message, long] }), model.id, model.capabilities, {}, 6144).messages).toEqual([
-      { role: 'assistant', content: [{ type: 'thinking', thinking: 'plan' }] }, { role: 'assistant', content: [{ type: 'text', text: 'Done.' }] }]);
+    // A tiny window replays a reply's reasoning whole only up to an eighth of the window, so the prompt extends the
+    // last one. Longer reasoning of a reply that wrote or edited is left out: what it planned is on disk.
+    const found = `${'I read the next lines and they look right. '.repeat(60)}So update() uses ball but the state holds balls: rename it there.`;
+    const wrote = { ...assistant(), content: [{ type: 'thinking' as const, thinking: found }, { type: 'toolCall' as const, id: 'w', name: 'write', arguments: { path: 'a', content: 'x' } }] };
+    const tiny = (...messages: ReturnType<typeof assistant>[]) => convertContext(transcript({ messages }), model.id, model.capabilities, {}, 6144).messages;
+    expect(tiny(message, wrote)).toEqual([{ role: 'assistant', content: [{ type: 'thinking', thinking: 'plan' }] },
+      { role: 'assistant', content: [{ type: 'toolCall', id: 'w', name: 'write', arguments: { path: 'a', content: 'x' } }] }]);
+    // Of a reply that only read, its end is sent, from a sentence start: what it found is nowhere else.
+    const read = { ...assistant(), content: [{ type: 'thinking' as const, thinking: found }, { type: 'toolCall' as const, id: 'r', name: 'read', arguments: { path: 'a' } }] };
+    const kept = tiny(read)[0]!.content[0] as { type: string; thinking: string };
+    expect(kept.type).toBe('thinking');
+    expect(kept.thinking.startsWith('… I read the next lines and they look right. ')).toBe(true);
+    expect(kept.thinking.endsWith('So update() uses ball but the state holds balls: rename it there.')).toBe(true);
+    expect(kept.thinking.length).toBeLessThanOrEqual(1843); expect(kept.thinking.length).toBeGreaterThan(1780);
+    // A larger window sends it all.
+    expect(convertContext(transcript({ messages: [read] }), model.id, model.capabilities).messages[0]).toMatchObject({ content: [{ type: 'thinking', thinking: found }, { type: 'toolCall' }] });
   });
   it('leaves aborted and failed turns out of the history', () => {
     const partial = { ...assistant(), stopReason: 'aborted' as const, content: [{ type: 'text' as const, text: 'Half an ans' }] };

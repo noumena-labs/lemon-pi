@@ -50,14 +50,14 @@ const count = (value: number) => value.toLocaleString('en-US');
 function lostNote(lost: number, tokens: number): string {
   const attempts = lost > 1 ? `Your previous ${count(lost)} attempts at this response were each cut off while writing a tool call that did not fit (the last after ${count(tokens)} output tokens), and the calls were lost.`
     : `Your previous attempt at this response was cut off after ${count(tokens)} output tokens while writing a tool call that did not fit, and the call was lost.`;
-  return `[${attempts} Write less in one call this time: a skeleton with stubs, or fill a stub in two steps by moving part of it into a new helper stub.]`;
+  return `[${attempts} Write less in one call this time: an outline with STUB lines, or one part now and the rest left as STUB lines. Put what you planned for each part you leave into its STUB line: what stays only in your reasoning is lost.]`;
 }
 /** Characters in a typical line of code, to state a part's size in lines. */
 const lineChars = 40;
 /**
  * The chat with its output room stated on the final user or tool message. Sipp returns a tool call only once it
  * finishes, so a call the window cuts off is lost whole; a model that knows its room, and a part size, can write
- * a skeleton and fill it a stub at a time. A tiny window's prompt already describes that (lean-prompt.ts), so it is
+ * an outline and fill it a STUB line at a time. A tiny window's prompt already describes that (lean-prompt.ts), so it is
  * told only its room. An earlier pass's reasoning and lost call are stated first. The notes stay off the system
  * prompt; Pi never stores them, so the requests that extend this one send them again (`continuing`).
  */
@@ -71,7 +71,7 @@ function withOutputLimit<T extends { messages: ChatMessage[] }>(input: T, room: 
     ...(carried.lostTokens ? [lostNote(carried.lost ?? 1, carried.lostTokens)] : []),
     tinyWindow(window)
       ? `[Room for this reply: about ${count(room)} tokens; keep each tool call under about ${count(part)} tokens (about ${count(lines)} lines). A call cut off at the limit is lost whole.]`
-      : `[Output limit: this response has room for about ${count(room)} tokens (about ${count(room * charsPerToken)} characters), counting reasoning and tool-call arguments. A tool call cut off at the limit is lost entirely, so keep each call under about ${count(part)} tokens (about ${count(lines)} lines of code). For a larger file, first write a skeleton: every constant, the state with all its fields, and every function as a one-line stub with its parameters and a STUB comment saying what it does; then replace one stub per edit with the whole function.]`,
+      : `[Output limit: this response has room for about ${count(room)} tokens (about ${count(room * charsPerToken)} characters), counting reasoning and tool-call arguments. A tool call cut off at the limit is lost entirely, so keep each call under about ${count(part)} tokens (about ${count(lines)} lines of code). For a larger file, first write its outline: every declaration, and each function or section as one line marked STUB that says what it must do; then replace the STUB lines with the real content, one or two per edit.]`,
   ];
   return { ...input, messages: [...input.messages.slice(0, -1), { ...last, content: `${last.content}\n\n${notes.join('\n\n')}` }] };
 }
@@ -415,7 +415,7 @@ export class SippWarpRuntime implements WarpRuntime {
     // Output that mostly never streamed is a tool call the limit cut off, even after a line of text: Sipp drops it whole.
     const output = final.usage?.outputTokens ?? 0;
     const lostTokens = final.finishReason === 'length' && lostCall(output, final.text.length + reasoning.length) ? output : 0;
-    return { result: { stopReason: final.finishReason, usage, nativeStats }, calls: [], thinking: reasoning, reasoningStopped, lostTokens };
+    return { result: { stopReason: final.finishReason, usage, nativeStats, ...(lostTokens ? { lostTokens } : {}) }, calls: [], thinking: reasoning, reasoningStopped, lostTokens };
   }
   async dispose(): Promise<void> {
     this.disposed = true; this.run?.cancel('server_shutdown');
