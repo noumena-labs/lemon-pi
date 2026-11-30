@@ -234,6 +234,8 @@ In compaction (`src/provider/compaction.ts`), above 16K tokens:
 A call cut off at the limit cannot be recovered: Sipp does not return its text. When every pass
 of a response loses its call and the history since the last checkpoint is that one response,
 Pi still has nothing to compact and ends the run with "Response was truncated before completion."
+That holds above 16K tokens. In a tiny window Warp continues the run itself (see "Cut-off
+replies" under Tiny windows).
 
 ## Tiny windows
 
