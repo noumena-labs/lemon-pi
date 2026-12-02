@@ -1,7 +1,7 @@
 import type { CompactionEntryDraft, ExtensionAPI, SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { WarpModel } from '../runtime/types.js';
 import { buildCheckpoint, cutOffReply } from './checkpoint.js';
-import { pathOutline, stubsLeft, syntaxPhrase, writtenStubs } from './outline.js';
+import { pathOutline, stubsLeft, stubsPhrase, syntaxPhrase, writtenStubs } from './outline.js';
 import { tinyWindow } from './small-window.js';
 
 /**
@@ -20,7 +20,7 @@ import { tinyWindow } from './small-window.js';
 
 const gateType = 'warp-gate';
 /** Times one user request may be sent back to finish its files. */
-export const gateLimit = 2;
+const gateLimit = 2;
 
 /** The files written or edited since the last user message, and the gate messages sent since. */
 function sinceLastRequest(entries: readonly SessionEntry[]): { files: string[]; gates: number } {
@@ -46,7 +46,7 @@ export function unfinished(cwd: string, files: readonly string[], written: Reado
     const found = pathOutline(cwd, file);
     if (!found) return [];
     const stubs = stubsLeft(found, written);
-    const left = [...(found.syntax ? [syntaxPhrase(found.syntax)] : []), ...(stubs.length ? [`${stubs.length} STUB line${stubs.length === 1 ? '' : 's'} left, at ${stubs.map(stub => stub.line).join(', ')}`] : [])];
+    const left = [...(found.syntax ? [syntaxPhrase(found.syntax)] : []), ...(stubs.length ? [stubsPhrase(stubs)] : [])];
     return left.length ? [`${file}: ${left.join('; ')}`] : [];
   });
   return lines.length ? lines.join('\n') : undefined;
@@ -66,7 +66,7 @@ export function registerCompletionGate(pi: Pick<ExtensionAPI, 'on'>, model: (id:
     if (gates >= gateLimit) return;
     const left = unfinished(ctx.cwd, files, writtenStubs(branch));
     if (!left && cut?.lost === undefined) return;
-    const checkpoint: CompactionEntryDraft[] = cut ? [{ type: 'compaction', ...buildCheckpoint(ctx.cwd, branch, configured.contextWindow, 0, false) }] : [];
+    const checkpoint: CompactionEntryDraft[] = cut ? [{ type: 'compaction', ...buildCheckpoint(ctx.cwd, branch, configured.contextWindow) }] : [];
     return {
       entries: [...event.entries, ...checkpoint, { type: 'custom_message', customType: gateType, display: true,
         content: left ? `[Warp: the work is not finished. On disk:\n${left}\nFinish these, then say you are done.]`

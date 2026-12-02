@@ -141,7 +141,7 @@ it('writes a tiny window\'s checkpoint itself when the reply would lack room, an
   expect(after.map(message => message.role)).toEqual(['user', 'assistant', 'toolResult']);
   const checkpoint = text(after[0]);
   expect(checkpoint).toContain('## Requests\\n- Write the ball functions in game.js.');
-  expect(checkpoint).toContain('## Steps so far\\n1. write game.js: 12 lines\\n2. edit game.js: replaced spawn (32 lines now)');
+  expect(checkpoint).toContain('## Steps so far\\n1. write game.js: 12 lines\\n2. edit game.js: replaced \\"function spawn(dt) { /* STUB: spawn every ball …\\" (32 lines now)');
   expect(checkpoint).toContain('[Warp file view, read from disk now]\\ngame.js (');
   expect(checkpoint).toMatch(/Next: fill the STUB lines in game\.js with edit, a few per call, starting at line \d+\. A STUB line quoted above is its exact oldText; no read is needed\.\\nBelow is your last step with its result, as it happened\. It is done:/);
   // What it kept is the latest edit, whole.

@@ -15,7 +15,7 @@ const exchange = (id: string, name: string, args: Record<string, unknown>, text 
 it('names a step in one line: the tool and what it acted on', () => {
   expect(stepLabel('write', { path: 'game.js', content: 'a\nb\nc' })).toBe('write game.js: 3 lines');
   expect(stepLabel('edit', { path: 'game.js', edits: [{ oldText: 'function draw(){ /* STUB */ }', newText: 'function draw(){\n  paint();\n}' }, { oldText: '  score = 0;', newText: '  score = 1;' }] }))
-    .toBe('edit game.js: replaced draw, "score = 0;" (4 lines now)');
+    .toBe('edit game.js: replaced "function draw(){ /* STUB */ }", "score = 0;" (4 lines now)');
   expect(stepLabel('read', { path: 'game.js', offset: 55, limit: 50 })).toBe('read game.js lines 55–104');
   expect(stepLabel('read', { path: 'game.js', offset: 55 })).toBe('read game.js from line 55');
   expect(stepLabel('read', { path: 'game.js' })).toBe('read game.js');
@@ -68,7 +68,7 @@ it('writes the checkpoint of a loop of reads: each repeat marked, the next STUB 
   expect(buildCheckpoint(cwd, large(4000), 6144, 2400).firstKeptEntryId).toBe('d');
   expect(buildCheckpoint(cwd, large(7000), 6144, 2400).firstKeptEntryId).toBeNull();
   expect(buildCheckpoint(cwd, large(7000), 6144, 2400).summary).not.toContain('Below is your last step');
-  expect(buildCheckpoint(cwd, entries, 6144, 2400, false).firstKeptEntryId).toBeNull();
+  expect(buildCheckpoint(cwd, entries, 6144).firstKeptEntryId).toBeNull();
   // An exchange that only changed files stays within a fifth of the window: the view holds what it did, and the next
   // edit needs the room. One Warp answered, or that failed, stays like a read.
   const edit = (chars: number, said = 'Successfully replaced 1 block(s) in store.py.\n[Warp check of store.py: 3 lines; 1 STUB line left, at 2.]', isError = false) =>

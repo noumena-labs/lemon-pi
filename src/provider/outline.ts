@@ -31,6 +31,8 @@ export const stubMark = /\bSTUB\b/;
 const outlineBytes = 400_000;
 /** Lines within which a top-level value's literal must close to be shown on one line. */
 const literalLines = 12;
+/** STUB lines a phrase names by their line, and characters of a quoted line. */
+const stubsNamed = 12, quotedChars = 160;
 
 const modifiers = String.raw`(?:(?:export|default|declare|abstract|async|public|private|protected|internal|static|final|override|virtual|inline|extern|unsafe|const|pub(?:\([^)]*\))?)\s+)*`;
 /** A line that starts a named definition: `def`, `class`, `fn`, `func`, `function` and their kin in most languages. */
@@ -134,5 +136,14 @@ export function writtenStubs(entries: readonly SessionEntry[], also: readonly un
 /** The stubs of an outline that the session wrote. */
 export const stubsLeft = (found: Outline, written: ReadonlySet<string>) => found.stubs.filter(stub => written.has(stub.text.trim()));
 
+/** `text` within `chars`, ending in an ellipsis when it was cut. */
+export const capped = (text: string, chars: number) => text.length > chars ? `${text.slice(0, chars - 1)}…` : text;
+
+/** How many stubs are left and where, naming the first `stubsNamed` by line. */
+export const stubsPhrase = (stubs: Outline['stubs']) => `${stubs.length} STUB line${stubs.length === 1 ? '' : 's'} left, at ${stubs.slice(0, stubsNamed).map(stub => stub.line).join(', ')}${stubs.length > stubsNamed ? ', …' : ''}`;
+
 /** A syntax error in one phrase. */
 export const syntaxPhrase = (syntax: NonNullable<Outline['syntax']>) => `syntax error${syntax.line ? ` at line ${syntax.line}` : ''}: ${syntax.message}`;
+
+/** The line a syntax error is on, quoted as it is on disk, where Warp knows it. */
+export const syntaxQuote = (syntax: Outline['syntax']) => syntax?.text ? [`line ${syntax.line}, exactly as on disk:`, capped(syntax.text, quotedChars)] : [];

@@ -19,7 +19,7 @@ function guards(cwd: string) {
     call: (toolName: string, input: Record<string, unknown>, id?: string, provider?: string) => handlers.get('tool_call')!({ toolName, input }, ctx(id, provider)),
     result: (toolName: string, text: string, id?: string) => handlers.get('tool_result')!({ toolName, input: {}, content: [{ type: 'text', text }], isError: false }, ctx(id)) };
 }
-const numbered = (count: number, from = 1) => Array.from({ length: count }, (_, at) => `line ${String(from + at).padStart(3, '0')}: ${'const juice = shake(particles);'.padEnd(50, ' ')}`);
+const numbered = (count: number, from = 1) => Array.from({ length: count }, (_, at) => `line ${String(from + at).padStart(3, '0')}: ${'const total = count(inventory);'.padEnd(50, ' ')}`);
 const read = (text: string, id = 'r') => ({ role: 'toolResult', toolCallId: id, toolName: 'read', content: [{ type: 'text', text }], isError: false });
 const asked = (path: string, id = 'r', name = 'read') => ({ role: 'assistant', content: [{ type: 'toolCall', id, name, arguments: { path } }] });
 

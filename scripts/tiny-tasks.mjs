@@ -2,11 +2,12 @@
 // Opt-in, on the GPU: runs a few different tasks through stock Pi at the configured tiny context window and prints
 // the same measures for each, so a change to the small-window layer is judged on more than one kind of work.
 //   node scripts/tiny-tasks.mjs [--task python-tool,bugfix,node-cli,guide,game] [--model <id>] [--timeout 30m]
-// Each task runs in its own directory under .pi-warp/tiny-tasks/<time>/, in Pi's print mode under the watchdog, with
-// the dev catalog. What is measured comes from the session Pi wrote and from the task's own check of the result.
+// Each task runs in .pi-warp/tiny-tasks/work/<task>, the same directory every run, in Pi's print mode under the
+// watchdog, with the dev catalog. Its session, output and files are kept under .pi-warp/tiny-tasks/<time>/. What is
+// measured comes from the session Pi wrote and from the task's own check of the result.
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -133,13 +134,16 @@ const model = options.model ?? JSON.parse(readFileSync(path.join(agent, 'extensi
 const stamp = new Date().toISOString().replace(/[:.]/g, '-'), base = path.join(root, '.pi-warp', 'tiny-tasks', stamp);
 // Pi puts the working directory in the prompt, and decoding is greedy: a path that changed with each run sent every
 // run down a different path. Each task works in the same directory every time and its files are kept afterwards.
-const work = path.join(root, '.pi-warp', 'tiny-tasks', 'work');
+const work = path.join(root, '.pi-warp', 'tiny-tasks', 'work'), pinned = new Date('2026-01-01T12:00:00Z');
 const report = [];
 for (const name of options.tasks) {
   const task = tasks[name], dir = path.join(work, name), sessions = path.join(base, `${name}-sessions`);
   rmSync(dir, { recursive: true, force: true });
   mkdirSync(dir, { recursive: true }); mkdirSync(sessions, { recursive: true });
   for (const file of task.seed ?? []) copyFileSync(path.join(seeds, file), path.join(dir, file));
+  // A listing shows when each folder and file last changed: the time in a first `ls -la` sent two runs of the same
+  // code apart. What the task starts from is given one fixed time; what it writes itself still carries the clock.
+  for (const made of [...(task.seed ?? []).map(file => path.join(dir, file)), dir, work]) utimesSync(made, pinned, pinned);
   console.log(`\n== ${name}: ${task.prompt.slice(0, 90)}…`);
   const started = Date.now();
   const child = spawnSync(process.execPath, [path.join(root, 'scripts', 'watchdog.mjs'), '--timeout', options.timeout, '--',

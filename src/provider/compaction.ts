@@ -63,18 +63,18 @@ export function consolidating(preparation: SessionBeforeCompactEvent['preparatio
     ...preparation.messagesToSummarize] };
 }
 
-const cutOffNote = '[… the rest of this checkpoint was cut off at its output limit]';
+const cutOffMarker = '[… the rest of this checkpoint was cut off at its output limit]';
 
 /**
  * A checkpoint the output limit cut off, ended at its last complete line: a small window's model writes past
  * any length it is asked for, and failing the compaction would stop the task. Undefined when no line is complete.
  */
-export function cutOffCheckpoint(message: AssistantMessage): AssistantMessage | undefined {
+function cutOffCheckpoint(message: AssistantMessage): AssistantMessage | undefined {
   const prose = message.content.filter(block => block.type === 'text').map(block => block.text).join('');
   const end = prose.trimEnd().lastIndexOf('\n');
   const kept = (end > 0 ? prose.slice(0, end) : '').trimEnd();
   if (!kept) return undefined;
-  return { ...message, stopReason: 'stop', content: [{ type: 'text', text: `${kept}\n\n${cutOffNote}` }] };
+  return { ...message, stopReason: 'stop', content: [{ type: 'text', text: `${kept}\n\n${cutOffMarker}` }] };
 }
 
 /** Sections of Pi's checkpoint whose items go when it outgrows a small window, in order, and how many stay. */
@@ -170,7 +170,7 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on' | 'getActiveT
           staleLimits = true;
           ctx.ui.notify(`Pi is compacting ${model.name ?? model.id} on limits older than the ones Warp set for its context window, so checkpoints come more often than they need to. Run /reload to apply the new limits.`, 'warning');
         }
-        const { summary, firstKeptEntryId, details } = buildCheckpoint(ctx.cwd, event.branchEntries, model.contextWindow, requestChars(pi, ctx), event.reason === 'threshold');
+        const { summary, firstKeptEntryId, details } = buildCheckpoint(ctx.cwd, event.branchEntries, model.contextWindow, event.reason === 'threshold' ? requestChars(pi, ctx) : undefined);
         // Pi keeps nothing before a checkpoint whose kept entry it does not find; its type has no word for that.
         return { compaction: { summary, firstKeptEntryId: firstKeptEntryId as string, tokensBefore: event.preparation.tokensBefore, details } };
       }

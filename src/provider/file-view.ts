@@ -1,6 +1,6 @@
 import { isAbsolute, relative } from 'node:path';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
-import { onDisk, pathOutline, stubsLeft, syntaxPhrase, type Outline } from './outline.js';
+import { capped, onDisk, pathOutline, stubsLeft, syntaxPhrase, syntaxQuote, type Outline } from './outline.js';
 
 /**
  * A small window cannot hold the files a task has written, and a part written from a summary of the others gets
@@ -9,8 +9,8 @@ import { onDisk, pathOutline, stubsLeft, syntaxPhrase, type Outline } from './ou
  * where Warp can check for one (docs/CONTEXT_RECOVERY.md).
  */
 
-/** Characters of an outline line, of one cut short, of a literal shown whole, and of a quoted line. */
-const entryChars = 100, shortChars = 60, wholeChars = 300, quotedChars = 160;
+/** Characters of an outline line, of one cut short, and of a literal shown whole. */
+const entryChars = 100, shortChars = 60, wholeChars = 300;
 /**
  * Stubs a view over its budget still quotes exactly; it names the rest by line, then quotes as many more as its room
  * allows. A model fills several per edit: shown too few, it read the file for the others' lines.
@@ -18,8 +18,6 @@ const entryChars = 100, shortChars = 60, wholeChars = 300, quotedChars = 160;
 const quotedStubs = 4;
 /** Marks a line the view may drop to fit its budget; removed before the view is sent. */
 const droppable = '\u0000';
-
-const capped = (text: string, chars: number) => text.length > chars ? `${text.slice(0, chars - 1)}…` : text;
 
 /** The files the session wrote or edited, most recent first: from its write and edit calls, and earlier checkpoints. */
 export function touchedFiles(entries: readonly SessionEntry[]): string[] {
@@ -42,7 +40,7 @@ function fileBlock(name: string, found: Outline, stubs: Outline['stubs'], detail
   const shown = found.entries.filter(entry => (detail < 3 || !entry.value) && (detail < 4 || !entry.nested));
   return [
     `${name} (${found.lines} line${found.lines === 1 ? '' : 's'})${found.syntax ? `: ${syntaxPhrase(found.syntax)}` : found.checked ? ': syntax OK' : ''}`,
-    ...(found.syntax?.text ? [`line ${found.syntax.line}, exactly as on disk:`, capped(found.syntax.text, quotedChars)] : []),
+    ...syntaxQuote(found.syntax),
     ...shown.map(entry => `${droppable}${entry.nested ? '  ' : ''}${entry.line}: ${detail < 1 && entry.whole ? capped(entry.whole, wholeChars) : capped(entry.text, detail < 2 ? entryChars : shortChars)}`),
     ...(quoted.length ? [`STUB lines at ${quoted.map(stub => stub.line).join(', ')}, exactly as on disk (each is the whole oldText of an edit):`, ...quoted.map(stub => stub.text)] : []),
     ...(named.length ? [`more STUB lines at ${named.map(stub => stub.line).join(', ')}`] : []),

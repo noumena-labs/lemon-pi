@@ -1,7 +1,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { checkFile } from '../src/provider/file-check.js';
+import { checkPath } from '../src/provider/file-check.js';
 import { outline, stubsLeft, writtenStubs } from '../src/provider/outline.js';
 
 const shown = (file: string, text: string) => outline(file, text).entries.map(entry => `${entry.line}${entry.nested ? '+' : ''} ${entry.whole ?? entry.text}`);
@@ -77,6 +77,6 @@ it('says nothing false about the ordinary scripts of this repository', () => {
     expect(found.syntax, name).toBeUndefined();
     expect(found.entries.length, name).toBeGreaterThan(0);
     // Nothing to say about a file Warp did not compile and the session put no stub in.
-    expect(checkFile(name, text), name).toBeUndefined();
+    expect(checkPath(directory, name), name).toBeUndefined();
   }
 });

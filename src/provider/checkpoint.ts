@@ -3,7 +3,7 @@ import type { CompactionEntryDraft, ExtensionAPI, SessionEntry } from '@earendil
 import type { WarpModel } from '../runtime/types.js';
 import { renderFileView, touchedFiles } from './file-view.js';
 import { leanTools } from './lean-prompt.js';
-import { pathOutline, stubsLeft, syntaxPhrase, writtenStubs } from './outline.js';
+import { capped, pathOutline, stubsLeft, syntaxPhrase, writtenStubs } from './outline.js';
 import { lostCallDiagnostic, replayedReasoning, tinyCharsPerToken, tinyWindow } from './small-window.js';
 import { warpMark } from './tiny-guard.js';
 
@@ -30,6 +30,8 @@ const firstRequestChars = 900, laterRequestChars = 300, laterRequests = 3;
 const leastStepsChars = 300, leastViewChars = 400;
 /** Tokens a request takes beside its text: Warp's note of the room, and the template around each message. */
 const requestSlack = 60;
+/** Characters Pi puts around a checkpoint's summary when it sends it. */
+const summaryFrameChars = 110;
 /**
  * What a checkpoint says when the last step stays after it. The view is read after that step, so without this a model
  * that saw its own edit below a view already holding the edit's functions took the view for stale and read the file.
@@ -38,18 +40,13 @@ const requestSlack = 60;
 const keptNote = (view: boolean) => `Below is your last step with its result, as it happened. It is done: it is the last step listed${view ? ', and the file view already includes it' : ''}. Continue from its result.`;
 
 const oneLine = (value: string) => value.replace(/\s+/g, ' ').trim();
-const capped = (value: string, chars: number) => value.length > chars ? `${value.slice(0, chars - 1)}…` : value;
 const plural = (count: number, word: string) => `${count.toLocaleString('en-US')} ${word}${count === 1 ? '' : 's'}`;
 const text = (message: AgentMessage) => !('content' in message) ? '' : typeof message.content === 'string' ? message.content
   : (message.content as readonly { type: string; text?: string }[]).map(part => part.type === 'text' ? part.text ?? '' : '').join('');
 const changes = (name: string) => name === 'write' || name === 'edit';
 
-/** What an edit replaced: the function its old text starts, or that text's first line. */
-function replaced(oldText: unknown): string {
-  const first = typeof oldText === 'string' ? oldText.trim().split('\n')[0]!.trim() : '';
-  const named = /^(?:async\s+)?function\s*\*?\s*([\w$]+)|^(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:function|\()/.exec(first);
-  return named ? named[1] ?? named[2]! : `"${capped(first, 48)}"`;
-}
+/** What an edit replaced: the first line of its old text, quoted, in any language. */
+const replaced = (oldText: unknown) => `"${capped(typeof oldText === 'string' ? oldText.trim().split('\n')[0]!.trim() : '', 48)}"`;
 
 const codeLines = (code: unknown) => typeof code === 'string' ? code.split('\n').length : 0;
 
@@ -79,8 +76,8 @@ export function requestChars(pi: Pick<ExtensionAPI, 'getActiveTools' | 'getAllTo
 }
 
 /** Characters of a message as a tiny window's request sends it: its text, its calls, and as much of its reasoning as is sent again. */
-export function sentChars(message: AgentMessage, contextWindow: number): number {
-  if (message.role === 'compactionSummary') return message.summary.length + 110;
+function sentChars(message: AgentMessage, contextWindow: number): number {
+  if (message.role === 'compactionSummary') return message.summary.length + summaryFrameChars;
   if (message.role !== 'assistant') return text(message).length;
   const changed = message.content.some(part => part.type === 'toolCall' && changes(part.name));
   return message.content.reduce((sum, part) => sum + (part.type === 'text' ? part.text.length : part.type === 'toolCall' ? part.name.length + JSON.stringify(part.arguments).length
@@ -202,14 +199,15 @@ const cutOffNote = (lost?: number) => lost === undefined ? 'Your last reply was 
   : `Your last reply was cut off at the window's limit while writing a tool call of about ${lost.toLocaleString('en-US')} tokens, and the call was lost: nothing of it was written, and it is not among the steps above. Write less in one call: one part now, and the rest left as STUB lines that say what is planned.`;
 
 /**
- * The checkpoint of a branch for a tiny window, read from the session and from disk. With `keep`, the last exchange
- * stays as the model made it when it leaves the reply its quarter; otherwise nothing before the checkpoint stays. An
+ * The checkpoint of a branch for a tiny window, read from the session and from disk. Given `fixedChars`, the size of
+ * the request's prompt and tools, the last exchange stays as the model made it when it leaves the reply its quarter;
+ * without it nothing before the checkpoint stays, which gives the reply the most room. An
  * exchange that only changed files stays only within a fifth of the window, since the view holds what it did and the
  * next edit needs the room. One that read, or whose edit Warp answered, stays whatever its size: what it found and the
  * model's reasoning about it are nowhere else. Held to the fifth, a run dropped 15 of its 41 reads at the checkpoint
  * after them, the ones the model had reasoned about for more than 300 characters, and read the same file for 71 turns.
  */
-export function buildCheckpoint(cwd: string, entries: readonly SessionEntry[], contextWindow: number, fixedChars: number, keep = true): { summary: string; firstKeptEntryId: string | null; details: CheckpointDetails } {
+export function buildCheckpoint(cwd: string, entries: readonly SessionEntry[], contextWindow: number, fixedChars?: number): { summary: string; firstKeptEntryId: string | null; details: CheckpointDetails } {
   const chars = Math.floor(contextWindow / checkpointShare * tinyCharsPerToken);
   const files = touchedFiles(entries), requests = requestsOf(entries), steps = stepsOf(entries), written = writtenStubs(entries);
   const cut = cutOffReply(entries);
@@ -217,8 +215,8 @@ export function buildCheckpoint(cwd: string, entries: readonly SessionEntry[], c
   const taken = renderCheckpoint({ requests, steps: [], ...(next ? { next } : {}) }, chars).length;
   const view = renderFileView(cwd, files, Math.max(leastViewChars, chars - taken - leastStepsChars), written);
   const render = (after?: string) => renderCheckpoint({ requests, steps, ...(view ? { view } : {}), ...(next || after ? { next: [next, after].filter(Boolean).join('\n') } : {}) }, chars);
-  const exchange = keep ? lastExchange(entries) : undefined, kept = exchange ? render(keptNote(view !== undefined)) : undefined;
-  const fits = exchange && kept !== undefined && (!onlyChanged(exchange.messages) || requestTokens(exchange.messages, 0, contextWindow) <= Math.floor(contextWindow / keptShare))
+  const exchange = fixedChars === undefined ? undefined : lastExchange(entries), kept = exchange ? render(keptNote(view !== undefined)) : undefined;
+  const fits = exchange && kept !== undefined && fixedChars !== undefined && (!onlyChanged(exchange.messages) || requestTokens(exchange.messages, 0, contextWindow) <= Math.floor(contextWindow / keptShare))
     && !checkpointDue([{ role: 'compactionSummary', summary: kept, tokensBefore: 0, timestamp: 0 }, ...exchange.messages], fixedChars, contextWindow);
   const summary = fits ? kept : render();
   const read = new Set<string>();

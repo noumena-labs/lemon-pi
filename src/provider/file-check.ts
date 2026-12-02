@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { basename, resolve } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { WarpModel } from '../runtime/types.js';
-import { outline, pathOutline, stubMark, stubsLeft, syntaxPhrase, writtenStubs, type Outline } from './outline.js';
+import { capped, pathOutline, stubMark, stubsLeft, stubsPhrase, syntaxPhrase, syntaxQuote, writtenStubs } from './outline.js';
 import { smallWindow, tinyWindow } from './small-window.js';
 
 /**
@@ -11,28 +11,21 @@ import { smallWindow, tinyWindow } from './small-window.js';
  * still there (outline.ts). After an edit that matched nothing, Warp quotes the lines it was closest to.
  */
 
-/** STUB lines a check names by their line. */
-const stubsNamed = 12;
 /** Lines of the file an edit-miss hint quotes, and characters per line. */
 const hintLines = 6, hintLineChars = 160;
 
-/** Warp's check of an outline in one line, or nothing when it has nothing certain to say. */
-function checkOf(file: string, found: Outline, written: ReadonlySet<string>): string | undefined {
+/**
+ * Warp's check of a file on disk in one line; `written` holds the STUB lines the session wrote. Nothing for a file it
+ * cannot read as text, or when it has nothing certain to say.
+ */
+export function checkPath(cwd: string, file: string, written: ReadonlySet<string> = new Set()): string | undefined {
+  const found = pathOutline(cwd, file);
+  if (!found) return undefined;
   const stubs = stubsLeft(found, written);
   if (!found.checked && !stubs.length && !written.size) return undefined;
   const notes = [`${found.lines} line${found.lines === 1 ? '' : 's'}`, ...(found.syntax ? [syntaxPhrase(found.syntax)] : found.checked ? ['syntax OK'] : []),
-    ...(stubs.length ? [`${stubs.length} STUB line${stubs.length === 1 ? '' : 's'} left, at ${stubs.slice(0, stubsNamed).map(stub => stub.line).join(', ')}${stubs.length > stubsNamed ? ', …' : ''}`] : written.size ? ['no STUB left'] : [])];
-  return [`[Warp check of ${basename(file)}: ${notes.join('; ')}.]`,
-    ...(found.syntax?.text ? [`line ${found.syntax.line}, exactly as on disk:`, found.syntax.text.length > hintLineChars ? `${found.syntax.text.slice(0, hintLineChars - 1)}…` : found.syntax.text] : [])].join('\n');
-}
-
-/** Warp's check of a file's text; `written` holds the STUB lines the session wrote. */
-export const checkFile = (file: string, text: string, written: ReadonlySet<string> = new Set()) => checkOf(file, outline(file, text), written);
-
-/** Warp's check of a file on disk, or nothing for one it cannot read as text. */
-export function checkPath(cwd: string, file: string, written: ReadonlySet<string> = new Set()): string | undefined {
-  const found = pathOutline(cwd, file);
-  return found ? checkOf(file, found, written) : undefined;
+    ...(stubs.length ? [stubsPhrase(stubs)] : written.size ? ['no STUB left'] : [])];
+  return [`[Warp check of ${basename(file)}: ${notes.join('; ')}.]`, ...syntaxQuote(found.syntax)].join('\n');
 }
 
 const words = (line: string) => new Set(line.match(/[A-Za-z_$][\w$]*|\d+/g) ?? []);
@@ -65,7 +58,7 @@ export function editMissHint(file: string, text: string, edits: readonly { oldTe
       if (applied) hints.push(`edits[${index}] matched nothing in the file`);
       continue;
     }
-    const quoted = lines.slice(start, start + Math.min(hintLines, Math.max(1, wanted.length))).map(line => line.length > hintLineChars ? `${line.slice(0, hintLineChars - 1)}…` : line);
+    const quoted = lines.slice(start, start + Math.min(hintLines, Math.max(1, wanted.length))).map(line => capped(line, hintLineChars));
     const repeated = text.split(edit.oldText).length > 2;
     const where = exact.length > 1 ? `its first line is at lines ${exact.map(at => at + 1).join(', ')}${repeated ? '; add a neighbouring line to make it unique' : ''}. Lines ${start + 1}–${start + quoted.length}` : `the closest lines are ${start + 1}–${start + quoted.length}`;
     hints.push(`edits[${index}] ${repeated ? 'matched more than once' : 'matched nothing exactly'}; ${where}:\n${quoted.join('\n')}`);

@@ -1,8 +1,9 @@
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import { mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { checkFile, checkPath, editMissHint, registerFileCheck } from '../src/provider/file-check.js';
+import { checkPath, editMissHint, registerFileCheck } from '../src/provider/file-check.js';
 import { model } from './fixtures.js';
 
 /** A session branch holding one write of `content`: what the session's own STUB lines are read from. */
@@ -11,6 +12,8 @@ const session = (entries: unknown[] = []) => ({ getBranch: () => entries });
 
 it('checks a file for what it can be certain of: its length, whether its JavaScript parses, and the STUB lines the session wrote', () => {
   const stubs = new Set(['function draw() { /* STUB: paint */ }', '# STUB: parse the arguments']);
+  const cwd = mkdtempSync(join(tmpdir(), 'warp-check-'));
+  const checkFile = (file: string, text: string, written?: Set<string>) => { writeFileSync(join(cwd, file), text); return checkPath(cwd, file, written); };
   expect(checkFile('app.js', 'const a = 1;\nfunction draw() { /* STUB: paint */ }\n', stubs)).toBe('[Warp check of app.js: 2 lines; syntax OK; 1 STUB line left, at 2.]');
   expect(checkFile('app.js', 'const a = 1;\nfunction draw() {}\n', stubs)).toBe('[Warp check of app.js: 2 lines; syntax OK; no STUB left.]');
   expect(checkFile('app.js', 'const a = 1;\nfunction draw() {\n  return a +;\n}\n')).toBe("[Warp check of app.js: 4 lines; syntax error at line 3: Unexpected token ';'.]\nline 3, exactly as on disk:\n  return a +;");
@@ -21,20 +24,20 @@ it('checks a file for what it can be certain of: its length, whether its JavaScr
   expect(checkFile('notes.md', '# Notes\n')).toBeUndefined();
   // A STUB comment the session did not write is not its to fill.
   expect(checkFile('app.js', 'function legacy() { /* STUB: kept on purpose */ }\n')).toBe('[Warp check of app.js: 1 line; syntax OK.]');
-  expect(checkPath(tmpdir(), 'missing-file.js')).toBeUndefined();
+  expect(checkPath(cwd, 'missing-file.js')).toBeUndefined();
 });
 
 it('quotes the closest lines of the file for an edit that matched nothing, or more than once', () => {
   // An edit that guessed the line after an object literal.
-  const file = 'const S = {\r\n  balls: [],\r\n  parts: [],\r\n};\r\nfunction resetGame(){\r\n  S.balls = [];\r\n}\r\nfunction draw(){}\r\n';
-  expect(editMissHint('wordfreq.html', file, [{ oldText: '  parts: [],\n};\n// ---------- audio' }]))
-    .toBe('[Warp: in wordfreq.html, edits[0] matched nothing exactly; the closest lines are 3–5:\n  parts: [],\n};\nfunction resetGame(){\nCopy oldText exactly from the file.]');
-  expect(editMissHint('wordfreq.html', file, [{ oldText: 'S.balls = [] ;' }]))
-    .toBe('[Warp: in wordfreq.html, edits[0] matched nothing exactly; the closest lines are 6–6:\n  S.balls = [];\nCopy oldText exactly from the file.]');
-  expect(editMissHint('wordfreq.html', 'a();\nb();\na();\n', [{ oldText: 'a();' }]))
-    .toBe('[Warp: in wordfreq.html, edits[0] matched more than once; its first line is at lines 1, 3; add a neighbouring line to make it unique. Lines 1–1:\na();\nCopy oldText exactly from the file.]');
+  const file = 'const S = {\r\n  items: [],\r\n  parts: [],\r\n};\r\nfunction resetStore(){\r\n  S.items = [];\r\n}\r\nfunction draw(){}\r\n';
+  expect(editMissHint('store.js', file, [{ oldText: '  parts: [],\n};\n// ---------- output' }]))
+    .toBe('[Warp: in store.js, edits[0] matched nothing exactly; the closest lines are 3–5:\n  parts: [],\n};\nfunction resetStore(){\nCopy oldText exactly from the file.]');
+  expect(editMissHint('store.js', file, [{ oldText: 'S.items = [] ;' }]))
+    .toBe('[Warp: in store.js, edits[0] matched nothing exactly; the closest lines are 6–6:\n  S.items = [];\nCopy oldText exactly from the file.]');
+  expect(editMissHint('store.js', 'a();\nb();\na();\n', [{ oldText: 'a();' }]))
+    .toBe('[Warp: in store.js, edits[0] matched more than once; its first line is at lines 1, 3; add a neighbouring line to make it unique. Lines 1–1:\na();\nCopy oldText exactly from the file.]');
   // An edit that matched, or one sharing nothing with the file, gets no hint.
-  expect(editMissHint('wordfreq.html', file, [{ oldText: 'function draw(){}' }, { oldText: 'zebra quokka' }])).toBeUndefined();
+  expect(editMissHint('store.js', file, [{ oldText: 'function draw(){}' }, { oldText: 'zebra quokka' }])).toBeUndefined();
 });
 
 it('adds the check to a small Warp window\'s writes and edits, and the closest lines to its failed edits', async () => {

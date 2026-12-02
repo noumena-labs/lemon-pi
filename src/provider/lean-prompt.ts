@@ -10,7 +10,7 @@ import { tinyWindow } from './small-window.js';
  */
 
 /** Lines past which a tiny window's model writes a new file as an outline first. */
-export const skeletonLines = (contextWindow: number) => Math.max(40, Math.round(contextWindow / 100));
+const skeletonLines =(contextWindow: number) => Math.max(40, Math.round(contextWindow / 100));
 
 /**
  * What a model must know about the shell where it differs from what it assumes. On Windows Pi's bash tool runs a

@@ -219,6 +219,7 @@ What Warp says about a file (`src/provider/outline.ts`, `src/provider/file-check
   to its `oldText`, or the lines where a repeated `oldText` begins, so the next edit can copy them.
 - **In each checkpoint** (16K–32K tokens). The file view (below) of every written file is appended
   as a `## File State` section, rebuilt from disk at each compaction.
+
 In compaction (`src/provider/compaction.ts`), above 16K tokens:
 
 - **Checkpoint cap.** Pi's checkpoint grows with every update until it fills the window it is
@@ -295,8 +296,8 @@ and a line Warp names must be shown, or the model reads the file to find it.
   about `window / 100` lines is written as an outline with one-line STUB items that say what
   each must do, then filled a few per edit; what is planned and not written goes into a STUB
   line; `oldText` is copied exactly; a read returns what fits, and a search comes before reading a
-  file through; a bug is fixed in the step that notices it; Warp checks only that JavaScript parses and that no STUB is left, and the rest is
-  the model's to check with its tools. On Windows one more line says that `bash` is a Unix shell
+  file through; a bug is fixed in the step that notices it; Warp checks only that JavaScript
+  parses and that no STUB is left, and the rest is the model's to check with its tools. On Windows one more line says that `bash` is a Unix shell
   (`rm`, not `del`) and that scratch files belong in the working directory, not in `/tmp`: one
   run spent six turns on those two. Pi then leaves out its own tools, rules and documentation
   sections. A user's own `SYSTEM.md` or `--system-prompt` is kept, and the mode does without
@@ -321,8 +322,8 @@ and a line Warp names must be shown, or the model reads the file to find it.
   compaction, itself and at once. No request goes to the model, so it costs no prefill and states
   nothing that is not in the session or on disk. It holds, within a fifth of the window:
   - the user's requests, verbatim;
-  - the steps taken, one line per call (`edit store.py: replaced save (12 lines now)`), a call
-    repeated with no file changed in between marked `(repeated)`;
+  - the steps taken, one line per call (`edit store.py: replaced "def save(path, items):" (12
+    lines now)`), a call repeated with no file changed in between marked `(repeated)`;
   - the file view (below), read from disk at that moment;
   - the next piece of work, where Warp is certain of one: a file that does not parse, or the
     first STUB line left. It says the line is quoted in the view, so it needs no read.
@@ -456,10 +457,21 @@ whether it finished, turns, checkpoints, the longest stretch of turns that chang
 edits that failed, and whether the result passes the task's own check. A change is judged on
 all five. A failure seen in one task alone is not a reason for a new mechanism.
 
-Each task works in the same folder every run (`.pi-warp/tiny-tasks/work/<task>`), and its files
-are copied to the run's own folder afterwards. Pi puts the working directory in the prompt, and
-decoding is greedy, so a folder named for the time of the run sent every run down a different
-path; with the folder fixed, the same code gives the same run token for token.
+Decoding is greedy, so a run repeats token for token as long as every text the model is sent
+repeats. The script removes two things that changed between runs. Pi puts the working directory
+in the prompt, so each task works in the same folder every run
+(`.pi-warp/tiny-tasks/work/<task>`) and its files are copied to the run's own folder afterwards.
+And a listing shows when a folder last changed, so the folder and its seed files are given one
+fixed time. What remains is the clock in a command's own output: `ls -la` after the task wrote a
+file, or the duration a test run reports (`Ran 14 tests in 0.002s`). The tasks whose commands
+print no time (the Python tool, the Node CLI, the guide) repeated token for token; the bug fix
+took six turns in one run and seven in the next, with nothing changed but that duration.
+
+One changed line can change a run a great deal. Three runs of the game that differed in the time
+shown by their first `ls -la` took 26, 59 and 127 turns, and all three passed the check. The long
+ones spent most of their turns reading the file again, a checkpoint after nearly every read. So a
+task's turn count from one run is a sample, not a measure: compare runs entry by entry where
+they repeat, and otherwise judge on whether the check passes and on what the session shows.
 
 A check passes on what is certain, which for the game is that its script parses and no STUB
 line is left. It does not say the game runs: one that passed had a loop that was never started

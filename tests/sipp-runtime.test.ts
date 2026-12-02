@@ -296,7 +296,7 @@ it('cuts the largest tool result of a small-window request until a response has 
   type Chat = { messages: { role: string; content: string }[] };
   const measure = (input: unknown, window = 24576, fixed = 14332) => ({ inputTokens: fixed + Math.ceil((input as Chat).messages.reduce((sum, message) => sum + message.content.length, 0) / 3), outputTokens: 1, contextWindow: window, fits: true });
   h.prepareChat.mockImplementation(async input => measure(input));
-  const page = (count: number) => Array.from({ length: count }, (_, line) => `line ${line + 1}: ${'const juice = shake(particles);'.padEnd(48, ' ')}`).join('\n'), file = page(540);
+  const page = (count: number) => Array.from({ length: count }, (_, line) => `line ${line + 1}: ${'const total = count(inventory);'.padEnd(48, ' ')}`).join('\n'), file = page(540);
   const reading = (file: string): WarpRequest => ({ ...request, tools: [read], messages: [{ role: 'user', content: [{ type: 'text', text: 'Build it.' }] },
     { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'read', arguments: { path: 'wordfreq.html' } }] },
     { role: 'toolResult', toolCallId: 'call-1', toolName: 'read', content: [{ type: 'text', text: file }], isError: false }] });

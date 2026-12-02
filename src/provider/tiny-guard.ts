@@ -7,9 +7,9 @@ import { tinyCharsPerToken, tinyWindow } from './small-window.js';
 /**
  * Everything a tiny window's history holds stays in it as it was made until the next checkpoint (checkpoint.ts), so
  * what enters it is bounded when it is made. The results of one turn share a sixth of the window: a read returns the
- * lines that fit, whole, and Pi says where to read on; other output keeps its first and last whole lines. A read whose exact
- * lines are already in the request is refused once, since the model then has them and reading them again was how a
- * run spent 23 turns in a row changing nothing (docs/CONTEXT_RECOVERY.md, "Tiny windows").
+ * lines that fit, whole, and Pi says where to read on; other output keeps its first and last whole lines. A read whose
+ * exact lines are already in the request is refused once, since the model then has them and reading them again was how
+ * a run spent 23 turns in a row changing nothing (docs/CONTEXT_RECOVERY.md, "Tiny windows").
  */
 
 /** What Warp's own notes start with; never code for the model to write. */

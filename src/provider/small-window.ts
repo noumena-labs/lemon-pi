@@ -5,7 +5,7 @@ import { namedEffort } from '../runtime/uma.js';
  * Windows at or below this are small enough that one reply can use up the whole window, so Warp works the
  * response in passes, cuts what earlier turns replay, and caps the checkpoint (docs/CONTEXT_RECOVERY.md).
  */
-export const smallWindowTokens = 32768;
+const smallWindowTokens = 32768;
 
 export function smallWindow(contextWindow: number): boolean {
   return contextWindow <= smallWindowTokens;
@@ -16,7 +16,7 @@ export function smallWindow(contextWindow: number): boolean {
  * a lean prompt, the model's last turns as it made them, a checkpoint Warp writes from the files when the reply
  * runs out of room, and a check before the model finishes (docs/CONTEXT_RECOVERY.md, "Tiny windows").
  */
-export const tinyWindowTokens = 16384;
+const tinyWindowTokens = 16384;
 
 export function tinyWindow(contextWindow: number): boolean {
   return contextWindow <= tinyWindowTokens;
@@ -36,7 +36,7 @@ export const tinyCharsPerToken = 2.4;
  * Longer reasoning is not sent whole, since the reply needs the room, and the request after it prefills in full: with
  * a twelfth, one reply of the next run reasoned for 1,449 characters and the request after it prefilled 4,883 tokens.
  */
-export const replayedReasoningChars = (contextWindow: number) => Math.floor(contextWindow / 8 * tinyCharsPerToken);
+const replayedReasoningChars =(contextWindow: number) => Math.floor(contextWindow / 8 * tinyCharsPerToken);
 
 /** Characters at the start of a reasoning's kept end within which it begins at a new line, else at a new sentence. */
 const cleanStart = 240;
