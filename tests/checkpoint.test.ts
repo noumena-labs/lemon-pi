@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { buildCheckpoint, checkpointDue, renderCheckpoint, requestTokens, stepLabel } from '../src/provider/checkpoint.js';
+import { buildCheckpoint, checkpointDue, lastCommandNote, readCoverage, renderCheckpoint, requestTokens, stepLabel } from '../src/provider/checkpoint.js';
 
 const entry = (id: string, message: unknown) => ({ type: 'message', id, parentId: null, timestamp: '', message }) as never;
 const user = (id: string, content: string) => entry(id, { role: 'user', content, timestamp: 0 });
@@ -52,6 +52,7 @@ it('writes the checkpoint of a loop of reads: each repeat marked, the next STUB 
   const checkpoint = buildCheckpoint(cwd, entries, 6144, 2400);
   expect(checkpoint.summary).toBe(['## Requests', '- Write store.py: load and save a list of items.', '## Steps so far', '1. write store.py: 4 lines', '2. read store.py lines 1–54',
     '3. read store.py lines 55–104', '4. read store.py lines 1–54 (repeated)', '5. read store.py lines 55–104 (repeated)',
+    'Already read since last change: store.py lines 1–104.',
     '[Warp file view, read from disk now]', 'store.py (3 lines)', '1: ITEMS = []',
     'STUB lines at 2, exactly as on disk (each is the whole oldText of an edit):', stub,
     'Next: fill the STUB lines in store.py with edit, a few per call, starting at line 2. A STUB line quoted above is its exact oldText; no read is needed.',
@@ -60,11 +61,11 @@ it('writes the checkpoint of a loop of reads: each repeat marked, the next STUB 
   expect(checkpoint.firstKeptEntryId).toBe('b');
   expect(checkpoint.details).toEqual({ readFiles: ['store.py'], modifiedFiles: ['store.py'] });
 
-  // A large read steps down gracefully: 3 exchanges, then 2 (leaving a third of the window), then 1 (leaving a quarter), then none.
+  // A large read steps down gracefully: 3 exchanges (leaving a third of the window), then 2 (leaving a quarter), then 1 (leaving a quarter), then none.
   const large = (chars: number) => [...entries.slice(0, -1), result('d', 'read', 'x'.repeat(chars))];
   expect(buildCheckpoint(cwd, large(2460), 6144, 2400).firstKeptEntryId).toBe('b');
-  expect(buildCheckpoint(cwd, large(4000), 6144, 2400).firstKeptEntryId).toBe('c');
-  expect(buildCheckpoint(cwd, large(5500), 6144, 2400).firstKeptEntryId).toBe('d');
+  expect(buildCheckpoint(cwd, large(5500), 6144, 2400).firstKeptEntryId).toBe('c');
+  expect(buildCheckpoint(cwd, large(6000), 6144, 2400).firstKeptEntryId).toBe('d');
   expect(buildCheckpoint(cwd, large(7000), 6144, 2400).firstKeptEntryId).toBeNull();
   expect(buildCheckpoint(cwd, large(7000), 6144, 2400).summary).not.toContain('Below is your last step');
   expect(buildCheckpoint(cwd, entries, 6144).firstKeptEntryId).toBeNull();
@@ -155,5 +156,46 @@ it('calibrates checkpointDue from measured Warp usage on dense code and keeps ch
   const cp = buildCheckpoint(cwd, entries, 6144, 2400);
   // Accounting for keptNote before sizing the view prevents the checkpoint from blowing past its fifth-of-window budget (~2,949 chars).
   expect(cp.summary.length).toBeLessThanOrEqual(2949);
+  await rm(cwd, { recursive: true, force: true });
+});
+
+it('records clamped read ranges, merges read coverage, preserves last-command output, and reminds to re-run after edits', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'warp-wave2-cp-'));
+  await writeFile(join(cwd, 'ledger.py'), 'CREDIT = {"liability"}\nclass Ledger:\n    def post(self):\n        return 1\n');
+  const clamped1 = 'line1\nline2\n\n[232 more lines in file. Use offset=41 to continue.]';
+  const clamped2 = 'line41\nline42\n\n[200 more lines in file. Use offset=73 to continue.]';
+  const testOut = 'total 8\n-rw-r--r-- dense_ledger.py\n' + 'trace detail\n'.repeat(25) + 'AssertionError: -1200.0 != 1200.0\nFAILED (failures=1, errors=2)';
+  const entries = [
+    user('u1', 'Fix dense_ledger.py without changing tests.'),
+    ...exchange('b1', 'bash', { command: 'ls -la && python -m unittest -q 2>&1 | head -80' }, testOut, false),
+    ...exchange('r1', 'read', { path: 'ledger.py', offset: 1, limit: 115 }, clamped1),
+    ...exchange('r2', 'read', { path: 'ledger.py', offset: 41, limit: 115 }, clamped2),
+    ...exchange('r3', 'read', { path: 'ledger.py', offset: 73, limit: 115 }, "[Warp: this step's reads already fill what the window holds of one step. Read ledger.py from line 73 in your next step.]", true),
+  ];
+  // Clamped read range prefers Pi's exact `Use offset=N` footer over the originally requested limit (115).
+  expect(stepLabel('read', { path: 'ledger.py', offset: 1, limit: 115 }, clamped1)).toBe('read ledger.py lines 1–40');
+  expect(readCoverage(entries)).toBe('Already read since last change: ledger.py lines 1–72.');
+  // Piped command (isError=false) still keeps its tail-biased verbatim output when not already in kept exchanges.
+  const cmd = lastCommandNote(entries, new Set(['r1', 'r2']));
+  expect(cmd).toContain('Last command (step 1): ls -la && python -m unittest -q 2>&1 | head -80');
+  expect(cmd).toContain('FAILED (failures=1, errors=2)');
+  expect(lastCommandNote(entries, new Set(['b1']))).toBeUndefined();
+
+  // Checkpoint includes read-only outline of ledger.py + verbatim test failure output + true clamped ranges.
+  const cp = buildCheckpoint(cwd, entries, 6144, 2400);
+  expect(cp.summary).toContain('2. read ledger.py lines 1–40');
+  expect(cp.summary).toContain('3. read ledger.py lines 41–72');
+  expect(cp.summary).toContain('4. read ledger.py lines 73–187 → deferred to next step');
+  expect(cp.summary).toContain('Already read since last change: ledger.py lines 1–72.');
+  expect(cp.summary).toContain('FAILED (failures=1, errors=2)');
+  expect(cp.summary).toContain('ledger.py (4 lines, read-only)');
+
+  // Once a file is edited after a failing command, stale output is replaced by a factual reminder to re-run it.
+  const afterEdit = [
+    user('u1', 'Fix tests.'),
+    ...exchange('b1', 'bash', { command: 'python test_sheet.py' }, 'FAIL empty get got=0 want=None', true),
+    ...exchange('e1', 'edit', { path: 'ledger.py', edits: [{ oldText: 'a', newText: 'b' }] }, 'Successfully replaced 1 block(s).'),
+  ];
+  expect(lastCommandNote(afterEdit, new Set(['e1']))).toBe('Note: step 1 (python test_sheet.py) failed before your later edit; re-run it to verify.');
   await rm(cwd, { recursive: true, force: true });
 });

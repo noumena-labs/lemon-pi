@@ -23,13 +23,13 @@ const shellLine = (platform: string) => platform === 'win32'
 export function leanPrompt(contextWindow: number, platform: string = process.platform): string {
   return [
     'You are a coding agent with a small context window. Work through tools; the files on disk are the truth, not your memory.',
-    'Your last steps are above as you made them. Older ones are summarized, with a Warp file view of each changed file: definitions and line spans from disk. Use the names it shows.',
-    `A new file over about ${skeletonLines(contextWindow)} lines does not fit one tool call. Write its outline first: every declaration, and each function or section as one comment line marked STUB saying what it must do. Replace STUB lines a few per edit; plans kept only in reasoning are lost.`,
+    'Your last steps are above as you made them. Older ones are summarized, with a Warp file view of definitions and line spans from disk. Use the names it shows.',
+    `A new file over about ${skeletonLines(contextWindow)} lines does not fit one tool call. Write its outline first: every declaration, and each function or section as one line marked STUB (a comment in code) saying what it must do. Replace STUB lines a few per edit; plans kept only in reasoning are lost.`,
     'Write readable multi-line code (not minified onto single lines) so reads and edits stay small.',
     'edit: oldText is whole lines copied exactly; the file view quotes STUB lines exactly, so they need no read.',
     'read: returns what fits and where to read on. Lines already above are not read again; act on them. To find something in a file, search for it (grep -n) before you read the file through.',
     ...shellLine(platform),
-    'A whole file may not fit: work on what you see. Fix a bug when you notice it. Text starting [Warp is Warp\'s, never code.',
+    'A whole file may not fit: work on what you see. Fix each bug when you find it; after an edit, re-run tests instead of re-reading unchanged files. Text starting [Warp is Warp\'s, never code.',
     'Warp checks only JS/JSON syntax and STUBs left. Verify behavior yourself by running or testing it (syntax alone does not check runtime logic or callers).',
     'Before you say you are done, fill every STUB line.',
   ].join('\n');

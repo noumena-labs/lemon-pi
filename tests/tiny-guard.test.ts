@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { fitOutput, linesThatFit, readChars, registerTinyGuards, sameRuns, turnChars } from '../src/provider/tiny-guard.js';
+import { actualReadRange, fitOutput, linesThatFit, readChars, readRepeatCount, registerTinyGuards, sameRuns, turnChars } from '../src/provider/tiny-guard.js';
 import { model } from './fixtures.js';
 
 type Handler = (event: Record<string, unknown>, ctx: unknown) => { block?: boolean; reason?: string; content?: { type: string; text: string }[] } | undefined;
@@ -177,5 +177,37 @@ it('does not run a third time a call that twice returned the same with nothing c
   expect(g.call('bash', { command: 'del a.js' })?.reason).toContain('The output:\nbash: del: command not found\nAct on it');
   g.state.entries = [...ran('bash', { command: 'true' }, ''), ...ran('bash', { command: 'true' }, '')];
   expect(g.call('bash', { command: 'true' })?.reason).toBe('[Warp: not run. This same call ran 2 times and returned the same output each time, and no step of yours has changed anything in between or since. It printed nothing. Take a different step.]');
+  await rm(cwd, { recursive: true, force: true });
+});
+
+it('catches shifted-offset repeated reads of lines already read twice since the last change, and allows immediate retry', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'warp-range-guard-'));
+  await writeFile(join(cwd, 'sheet.py'), `${numbered(260).join('\n')}\n`);
+  const g = guards(cwd);
+  const entry = (message: unknown) => ({ type: 'message', message }) as never;
+  let calls = 0;
+  const ran = (name: string, args: Record<string, unknown>, text: string, isError = false) => {
+    const id = `rc-${calls++}`;
+    return [entry({ role: 'assistant', content: [{ type: 'toolCall', id, name, arguments: args }] }), entry({ role: 'toolResult', toolCallId: id, toolName: name, content: [{ type: 'text', text }], isError })];
+  };
+  const chunk185 = `${numbered(48, 185).join('\n')}\n\n[28 more lines in file. Use offset=233 to continue.]`;
+  expect(actualReadRange({ path: 'sheet.py', offset: 185, limit: 70 }, chunk185)).toEqual({ from: 185, to: 232 });
+  // Two reads of lines 185–232 with nothing changed in between.
+  const twice = [entry({ role: 'user', content: 'Fix sheet.py.' }), ...ran('read', { path: 'sheet.py', offset: 185, limit: 70 }, chunk185),
+    { type: 'compaction' } as never, ...ran('read', { path: 'sheet.py', offset: 185, limit: 70 }, chunk185)];
+  // Shifting offset by 4 lines (189+30 => 189–218) is still fully covered 2x and is refused once!
+  expect(readRepeatCount(twice, 'sheet.py', 189, 218)).toEqual({ times: 2, refused: false });
+  g.state.entries = twice;
+  const shifted = g.call('read', { path: 'sheet.py', offset: 189, limit: 30 });
+  expect(shifted).toEqual({ block: true, reason: '[Warp: not run. Lines 189–218 of sheet.py were already read 2 times since the file last changed. Edit, search with grep, run a check, or finish — ask again if you need them once more.]' });
+  // Reading new uncovered lines (225–254) passes cleanly because lines 233–254 have count 0.
+  g.turn();
+  expect(g.call('read', { path: 'sheet.py', offset: 225, limit: 30 })).toBeUndefined();
+  // Asking again right after the refusal passes through (escape hatch).
+  g.turn();
+  g.state.entries = [...twice, ...ran('read', { path: 'sheet.py', offset: 189, limit: 30 }, shifted!.reason!, true)];
+  expect(g.call('read', { path: 'sheet.py', offset: 189, limit: 30 })).toBeUndefined();
+  // Editing resets the read count cleanly.
+  expect(readRepeatCount([...twice, ...ran('edit', { path: 'sheet.py' }, 'Successfully replaced 1 block(s).')], 'sheet.py', 189, 218).times).toBe(0);
   await rm(cwd, { recursive: true, force: true });
 });

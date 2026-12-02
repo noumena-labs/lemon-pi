@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { renderFileView, touchedFiles } from '../src/provider/file-view.js';
+import { readOnlyFiles, renderFileView, touchedFiles } from '../src/provider/file-view.js';
 
 it('views the files a session wrote, most recent first, as their outlines with the STUB lines it wrote', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'warp-view-'));
@@ -43,5 +43,27 @@ it('cuts a view to its room by dropping detail, never a STUB line or a syntax er
   const roomier = [2400, 2600, 2800, 3000, 3200].map(chars => renderFileView(cwd, ['app.js'], chars, written)!).find(view => view.includes(stubs[4]!) && !view.includes('score: 0'));
   expect(roomier).toBeDefined();
   expect(roomier!.indexOf(stubs[3]!)).toBeLessThan(roomier!.indexOf(stubs[4]!));
+  await rm(cwd, { recursive: true, force: true });
+});
+
+it('outlines read-only files when no file was modified yet or room remains, without displacing modified files', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'warp-readonly-view-'));
+  await writeFile(join(cwd, 'ledger.py'), ['CREDIT = {"liability"}', 'class Ledger:', '    def post(self):', '        return 1', ''].join('\n'));
+  await writeFile(join(cwd, 'app.js'), 'const A = 1;\nfunction run() {\n  return A;\n}\n');
+  const readCall = (path: string) => ({ type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: path, name: 'read', arguments: { path } }] } }) as never;
+  expect(readOnlyFiles([readCall('ledger.py'), readCall('app.js')], ['app.js'])).toEqual(['ledger.py']);
+
+  // No modified files yet (bugfix / dense-edit): read-only files get the full view budget with definitions and spans.
+  const onlyRead = renderFileView(cwd, [], 2000, new Set(), ['ledger.py', 'missing.py'])!;
+  expect(onlyRead).toBe(['[Warp file view, read from disk now]', 'ledger.py (4 lines, read-only)', '1: CREDIT = {"liability"}', '2–4: class Ledger:', '  3–4: def post(self):'].join('\n'));
+
+  // With modified files and plenty of room: modified files come first, read-only files follow.
+  const both = renderFileView(cwd, ['app.js'], 2000, new Set(), ['ledger.py'])!;
+  expect(both).toContain('app.js (4 lines): syntax OK\n1: const A = 1;\n2–4: function run() {\nledger.py (4 lines, read-only)');
+
+  // When modified files leave less than the minimum leftover room, read-only files are omitted rather than displacing them.
+  const tight = renderFileView(cwd, ['app.js'], 200, new Set(), ['ledger.py'])!;
+  expect(tight).toContain('app.js (4 lines): syntax OK');
+  expect(tight).not.toContain('ledger.py');
   await rm(cwd, { recursive: true, force: true });
 });

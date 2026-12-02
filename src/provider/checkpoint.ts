@@ -1,18 +1,20 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { CompactionEntryDraft, ExtensionAPI, SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { WarpModel } from '../runtime/types.js';
-import { renderFileView, touchedFiles } from './file-view.js';
+import { readOnlyFiles, renderFileView, touchedFiles } from './file-view.js';
 import { leanTools } from './lean-prompt.js';
 import { capped, pathOutline, stubsLeft, syntaxPhrase, writtenStubs } from './outline.js';
 import { calibratedCharsPerToken, lostCallDiagnostic, replayedReasoning, tinyCharsPerToken, tinyWindow } from './small-window.js';
-import { warpMark } from './tiny-guard.js';
+import { actualReadRange, warpMark } from './tiny-guard.js';
 
 /**
  * A tiny window holds two or three of the model's turns beside its prompt. The model keeps those turns exactly as it
  * made them, so it sees what it just did and each request begins with the last one. When the next reply would have
  * less than a quarter of the window, Warp writes a checkpoint in their place, itself and at once: the user's requests,
- * the steps taken, the files as they are on disk now, and the next piece of work. No model writes it, so it costs no
- * request and states nothing that is not on disk or in the session (docs/CONTEXT_RECOVERY.md, "Tiny windows").
+ * the steps taken (with true clamped read ranges and merged read coverage), the compact tail of the latest command
+ * output when relevant, the files as they are on disk now (modified first, read-only in remaining room), and the next
+ * piece of work. No model writes it, so it costs no request and states nothing that is not on disk or in the session
+ * (docs/CONTEXT_RECOVERY.md, "Tiny windows").
  */
 
 export interface CheckpointDetails {
@@ -22,7 +24,7 @@ export interface CheckpointDetails {
 
 /** The share of a tiny window a reply is always left: a quarter. Below it, a checkpoint is due. */
 const floorShare = 4;
-/** The share of a tiny window left when keeping multiple recent exchanges together: a third, leaving room for follow-up turns. */
+/** The share of a tiny window left when keeping three recent exchanges together: a third; two exchanges keep at least a quarter. */
 const multiExchangeFloorShare = 3;
 /** The share of a tiny window a checkpoint takes at most, and a last exchange that only changed files kept beside it: a fifth each. */
 const checkpointShare = 5, keptShare = 5;
@@ -30,8 +32,8 @@ const checkpointShare = 5, keptShare = 5;
 const maxKeptExchanges = 3;
 /** Characters of the first request a checkpoint keeps, of each later one, and how many later ones. */
 const firstRequestChars = 900, laterRequestChars = 300, laterRequests = 3;
-/** Characters the steps are always left, and the file view at the least. */
-const leastStepsChars = 300, leastViewChars = 400;
+/** Characters the steps are always left, the file view at the least, and the verbatim tail of the latest command. */
+const leastStepsChars = 300, leastViewChars = 400, lastCommandChars = 460;
 /** Tokens a request takes beside its text: Warp's note of the room, and the template around each message. */
 const requestSlack = 60;
 /** Characters Pi puts around a checkpoint's summary when it sends it. */
@@ -50,14 +52,16 @@ const plural = (count: number, word: string) => `${count.toLocaleString('en-US')
 const text = (message: AgentMessage) => !('content' in message) ? '' : typeof message.content === 'string' ? message.content
   : (message.content as readonly { type: string; text?: string }[]).map(part => part.type === 'text' ? part.text ?? '' : '').join('');
 const changes = (name: string) => name === 'write' || name === 'edit';
+const isShell = (name: string) => name === 'bash' || name === 'powershell';
+const readOnlyTools = new Set(['read', 'grep', 'find', 'ls']);
 
 /** What an edit replaced: the first line of its old text, quoted, in any language. */
 const replaced = (oldText: unknown) => `"${capped(typeof oldText === 'string' ? oldText.trim().split('\n')[0]!.trim() : '', 48)}"`;
 
 const codeLines = (code: unknown) => typeof code === 'string' ? code.split('\n').length : 0;
 
-/** One tool call in a line: the tool and what it acted on. */
-export function stepLabel(name: string, args: Record<string, unknown>): string {
+/** One tool call in a line: the tool and what it acted on (using actual returned read range when available). */
+export function stepLabel(name: string, args: Record<string, unknown>, resultText?: string): string {
   const path = typeof args.path === 'string' ? args.path : typeof args.file_path === 'string' ? args.file_path : undefined;
   if (name === 'write' && path) return `write ${path}: ${plural(codeLines(args.content), 'line')}`;
   if (name === 'edit' && path) {
@@ -66,8 +70,10 @@ export function stepLabel(name: string, args: Record<string, unknown>): string {
     return `edit ${path}: replaced ${edits.map(edit => replaced(edit.oldText)).join(', ')} (${plural(added, 'line')} now)`;
   }
   if (name === 'read' && path) {
-    const from = typeof args.offset === 'number' ? args.offset : undefined, count = typeof args.limit === 'number' ? args.limit : undefined;
-    return `read ${path}${count ? ` lines ${from ?? 1}–${(from ?? 1) + count - 1}` : from ? ` from line ${from}` : ''}`;
+    const range = actualReadRange(args, resultText);
+    if (range) return `read ${path} lines ${range.from}–${range.to}`;
+    const from = typeof args.offset === 'number' ? args.offset : undefined;
+    return `read ${path}${from ? ` from line ${from}` : ''}`;
   }
   const target = typeof args.command === 'string' ? args.command : typeof args.pattern === 'string' ? `${args.pattern}${path ? ` in ${path}` : ''}` : path ?? JSON.stringify(args);
   return `${name} ${capped(oneLine(target), 100)}`;
@@ -111,18 +117,26 @@ function requestsOf(entries: readonly SessionEntry[]): string[] {
   return entries.flatMap(entry => entry.type === 'message' && entry.message.role === 'user' && text(entry.message).trim() ? [text(entry.message).trim()] : []);
 }
 
-/** One line per tool call on the branch with how it ended. A call made before with no file changed in between is marked, so a loop shows as one. */
-function stepsOf(entries: readonly SessionEntry[]): string[] {
+/** Builds a lookup map of toolCallId -> result for all toolResult entries on the branch. */
+function toolResultsMap(entries: readonly SessionEntry[]): Map<string, { isError: boolean; text: string }> {
   const results = new Map<string, { isError: boolean; text: string }>();
   for (const entry of entries) if (entry.type === 'message' && entry.message.role === 'toolResult')
     results.set(entry.message.toolCallId, { isError: entry.message.isError, text: text(entry.message) });
+  return results;
+}
+
+/** One line per tool call on the branch with how it ended. A call made before with no file changed in between is marked, so a loop shows as one. */
+function stepsOf(entries: readonly SessionEntry[], results: ReadonlyMap<string, { isError: boolean; text: string }>): string[] {
   const steps: string[] = [], seen = new Set<string>();
   for (const entry of entries) {
     if (entry.type !== 'message' || entry.message.role !== 'assistant') continue;
     for (const part of entry.message.content) {
       if (part.type !== 'toolCall') continue;
-      const label = stepLabel(part.name, part.arguments), result = results.get(part.id);
-      const failed = result?.isError ? ` → failed: ${capped(oneLine(result.text.replace(/^\[Tool execution failed\]\s*/, '')), 100)}` : '';
+      const result = results.get(part.id);
+      const label = stepLabel(part.name, part.arguments, result && !result.isError ? result.text : undefined);
+      const deferred = result?.isError && result.text.includes("this step's reads already fill");
+      const failed = deferred ? ' → deferred to next step'
+        : result?.isError ? ` → failed: ${capped(oneLine(result.text.replace(/^\[Tool execution failed\]\s*/, '')), 100)}` : '';
       // An edit Warp applied in part (file-check.ts) says which parts; the call still lists them all.
       const partly = /\[Warp: (applied only [^.]*)\./.exec(result?.text ?? '')?.[1];
       if (changes(part.name) && !result?.isError) { seen.clear(); steps.push(partly ? `${label} → ${partly}` : label); continue; }
@@ -131,6 +145,110 @@ function stepsOf(entries: readonly SessionEntry[]): string[] {
     }
   }
   return steps;
+}
+
+/** Merges overlapping or adjacent 1-based line intervals `[from, to]`. */
+function mergeIntervals(intervals: readonly { from: number; to: number }[]): { from: number; to: number }[] {
+  const sorted = [...intervals].sort((a, b) => a.from - b.from || a.to - b.to);
+  const merged: { from: number; to: number }[] = [];
+  for (const next of sorted) {
+    const prev = merged.at(-1);
+    if (prev && next.from <= prev.to + 1) prev.to = Math.max(prev.to, next.to);
+    else merged.push({ ...next });
+  }
+  return merged;
+}
+
+/**
+ * Merged line ranges of each file read two or more times since the last user message, successful file change, or
+ * non-read-only command. Gives the model a factual map of what it already read without listing 15 overlapping steps.
+ */
+export function readCoverage(entries: readonly SessionEntry[], results: ReadonlyMap<string, { isError: boolean; text: string }> = toolResultsMap(entries)): string | undefined {
+  const byFile = new Map<string, { from: number; to: number }[]>();
+  walk: for (let at = entries.length - 1; at >= 0; at--) {
+    const entry = entries[at]!;
+    if (entry.type !== 'message' || entry.message.role === 'toolResult') continue;
+    if (entry.message.role !== 'assistant') break;
+    for (const part of [...entry.message.content].reverse()) {
+      if (part.type !== 'toolCall') continue;
+      const result = results.get(part.id);
+      if (!result) continue;
+      const notRun = result.isError && result.text.startsWith(warpMark);
+      if (part.name === 'read') {
+        if (result.isError) continue;
+        const path = typeof part.arguments.path === 'string' ? part.arguments.path : typeof part.arguments.file_path === 'string' ? part.arguments.file_path : undefined;
+        const range = actualReadRange(part.arguments, result.text);
+        if (path && range) byFile.set(path, [...byFile.get(path) ?? [], range]);
+      } else if (!notRun && !readOnlyTools.has(part.name) && !(changes(part.name) && result.isError)) break walk;
+    }
+  }
+  const parts: string[] = [];
+  for (const [file, ranges] of byFile) {
+    if (ranges.length < 2) continue;
+    const merged = mergeIntervals(ranges).map(r => r.from === r.to ? `${r.from}` : `${r.from}–${r.to}`).join(', ');
+    parts.push(`${file} lines ${merged}`);
+  }
+  return parts.length ? `Already read since last change: ${parts.join('; ')}.` : undefined;
+}
+
+/** Cuts command output biased 25%/75% toward its tail, where test runners and compilers put failures and tracebacks. */
+function tailBiasedOutput(output: string, chars: number): string {
+  if (output.length <= chars) return output;
+  const headCap = Math.max(60, Math.floor(chars * 0.25));
+  const tailCap = Math.max(120, chars - headCap - 16);
+  const headSlice = output.slice(0, headCap);
+  const headBreak = headSlice.lastIndexOf('\n');
+  const head = (headBreak > 20 ? headSlice.slice(0, headBreak) : headSlice).trimEnd();
+  const tailSlice = output.slice(output.length - tailCap);
+  const tailBreak = tailSlice.indexOf('\n');
+  const tail = (tailBreak >= 0 && tailBreak < tailCap / 2 ? tailSlice.slice(tailBreak + 1) : tailSlice).trimStart();
+  return `${head}\n[… omitted …]\n${tail}`;
+}
+
+/**
+ * Compact verbatim note of the most recent shell command since the last user message (skipped when that command's
+ * exchange is already kept verbatim after the checkpoint). Preserves test/compiler tracebacks across checkpoints
+ * until a file changes, and reminds the model to re-run a failing command once it has edited a file.
+ */
+export function lastCommandNote(entries: readonly SessionEntry[], keptIds: ReadonlySet<string>, results: ReadonlyMap<string, { isError: boolean; text: string }> = toolResultsMap(entries), maxChars = lastCommandChars): string | undefined {
+  let start = 0;
+  for (let at = entries.length - 1; at >= 0; at--) {
+    const entry = entries[at]!;
+    if (entry.type === 'message' && entry.message.role === 'user') { start = at + 1; break; }
+  }
+  let stepNum = 0;
+  // Count earlier tool calls before `start` so step numbers match `## Steps so far`.
+  for (let at = 0; at < start; at++) {
+    const entry = entries[at]!;
+    if (entry.type === 'message' && entry.message.role === 'assistant')
+      for (const part of entry.message.content) if (part.type === 'toolCall') stepNum++;
+  }
+  let last: { entryId: string; step: number; command: string; isError: boolean; output: string; editedAfter: boolean } | undefined;
+  for (let at = start; at < entries.length; at++) {
+    const entry = entries[at]!;
+    if (entry.type !== 'message' || entry.message.role !== 'assistant') continue;
+    for (const part of entry.message.content) {
+      if (part.type !== 'toolCall') continue;
+      stepNum++;
+      const result = results.get(part.id);
+      if (!result) continue;
+      const notRun = result.isError && result.text.startsWith(warpMark);
+      if (isShell(part.name) && !notRun) {
+        const command = typeof part.arguments.command === 'string' ? capped(oneLine(part.arguments.command), 72) : part.name;
+        const cleaned = result.text.replace(/^\[Tool execution failed\]\s*/, '').trim();
+        last = { entryId: entry.id, step: stepNum, command, isError: result.isError, output: cleaned === '(no output)' ? '' : cleaned, editedAfter: false };
+      } else if (changes(part.name) && !result.isError && last) {
+        last.editedAfter = true;
+      }
+    }
+  }
+  if (!last || keptIds.has(last.entryId)) return undefined;
+  if (last.editedAfter) {
+    return last.isError ? `Note: step ${last.step} (${last.command}) failed before your later edit; re-run it to verify.` : undefined;
+  }
+  if (!last.isError && !last.output) return undefined;
+  const header = `Last command (step ${last.step}${last.isError ? ', failed' : ''}): ${last.command}`;
+  return last.output ? `${header}\n${tailBiasedOutput(last.output, maxChars)}` : header;
 }
 
 /**
@@ -149,16 +267,17 @@ function nextWork(cwd: string, files: readonly string[], written: ReadonlySet<st
 }
 
 /**
- * The checkpoint text in at most about `chars`: the requests, the steps (the latest that fit), the file view and the
- * next piece of work. The steps give way first; the requests, the view's stubs and syntax error, and the next work stay.
+ * The checkpoint text in at most about `chars`: the requests, the steps (the latest that fit, plus merged read
+ * coverage), the compact latest command note, the file view and the next piece of work. The steps give way first;
+ * the requests, the view's stubs and syntax error, and the next work stay.
  */
-export function renderCheckpoint(parts: { requests: readonly string[]; steps: readonly string[]; view?: string; next?: string }, chars: number): string {
+export function renderCheckpoint(parts: { requests: readonly string[]; steps: readonly string[]; coverage?: string; command?: string; view?: string; next?: string }, chars: number): string {
   const [first, ...later] = parts.requests;
   const requests = first === undefined ? [] : ['## Requests', `- ${capped(first, firstRequestChars)}`,
     ...(later.length > laterRequests ? [`- (${plural(later.length - laterRequests, 'more request')})`] : []),
     ...later.slice(-laterRequests).map(request => `- ${capped(request, laterRequestChars)}`)];
-  const rest = [...requests, ...(parts.view ? [parts.view] : []), ...(parts.next ? [parts.next] : [])];
-  const overhead = rest.join('\n').length + '## Steps so far\n'.length;
+  const extras = [...(parts.coverage ? [parts.coverage] : []), ...(parts.command ? [parts.command] : []), ...(parts.view ? [parts.view] : []), ...(parts.next ? [parts.next] : [])];
+  const overhead = [...requests, ...extras].join('\n').length + '## Steps so far\n'.length;
   let room = chars - overhead, shown = 0;
   while (shown < parts.steps.length) {
     const line = `${parts.steps.length - shown}. ${parts.steps[parts.steps.length - 1 - shown]!}`;
@@ -173,7 +292,7 @@ export function renderCheckpoint(parts: { requests: readonly string[]; steps: re
     return room < 0 && step.length > 72 ? `${prefix}${capped(step, 72)}` : `${prefix}${step}`;
   });
   const steps = parts.steps.length ? ['## Steps so far', ...(from ? [`(${plural(from, 'earlier step')} not listed)`] : []), ...listed] : [];
-  return [...requests, ...steps, ...(parts.view ? [parts.view] : []), ...(parts.next ? [parts.next] : [])].join('\n');
+  return [...requests, ...steps, ...extras].join('\n');
 }
 
 interface Exchange { id: string; messages: AgentMessage[] }
@@ -184,10 +303,10 @@ function onlyChanged([reply, ...results]: readonly AgentMessage[]): boolean {
     && results.every(result => result.role === 'toolResult' && !result.isError && !text(result).includes(warpMark));
 }
 
-/** Whether an exchange contains a tiny-guard refusal that refers to an earlier read or call above it. */
+/** Whether an exchange contains a tiny-guard refusal that refers to earlier reads or calls above it. */
 function isGuardRefusal(messages: readonly AgentMessage[]): boolean {
   return messages.some(message => message.role === 'toolResult' && message.isError
-    && (text(message).includes('are already above') || text(message).includes('not run. This same call')));
+    && (text(message).includes('are already above') || text(message).includes('not run. This same call') || text(message).includes('were already read')));
 }
 
 /**
@@ -245,19 +364,26 @@ const cutOffNote = (lost?: number) => lost === undefined ? 'Your last reply was 
  * The checkpoint of a branch for a tiny window (or an escalated small-window cut-off), read from the session and from
  * disk. Given `fixedChars`, the size of the request's prompt and tools, recent exchanges stay as the model made them
  * when they fit: a pure file-change exchange stays only within a fifth of the window (the view holds what it did),
- * while up to `maxKeptExchanges` investigation exchanges (reads, commands, failed edits) stay together when they leave
- * at least a third of the window (falling back to the latest exchange within a quarter). A guard refusal ("already
- * above") is never kept alone without the exchange it refers to.
+ * while up to `maxKeptExchanges` investigation exchanges (reads, commands, failed edits) stay together (3 exchanges
+ * require a third of the window; 2 exchanges and single exchanges require at least a quarter). A guard refusal is
+ * never kept alone without the exchange it refers to.
  */
 export function buildCheckpoint(cwd: string, entries: readonly SessionEntry[], contextWindow: number, fixedChars?: number, ratio = tinyCharsPerToken): { summary: string; firstKeptEntryId: string | null; details: CheckpointDetails } {
   const chars = Math.floor(contextWindow / checkpointShare * tinyCharsPerToken);
-  const files = touchedFiles(entries), requests = requestsOf(entries), steps = stepsOf(entries), written = writtenStubs(entries);
+  const results = toolResultsMap(entries);
+  const files = touchedFiles(entries), alsoRead = readOnlyFiles(entries, files);
+  const requests = requestsOf(entries), steps = stepsOf(entries, results), written = writtenStubs(entries);
+  const coverage = readCoverage(entries, results);
   const cut = cutOffReply(entries);
   const next = [nextWork(cwd, files, written), ...(cut ? [cutOffNote(cut.lost)] : [])].filter(Boolean).join('\n') || undefined;
   const noteAllowance = fixedChars === undefined ? 0 : keptNote(true, 2).length + 1;
-  const taken = renderCheckpoint({ requests, steps: [], ...(next ? { next } : {}) }, chars).length + noteAllowance;
-  const view = renderFileView(cwd, files, Math.max(leastViewChars, chars - taken - leastStepsChars), written);
-  const render = (after?: string) => renderCheckpoint({ requests, steps, ...(view ? { view } : {}), ...(next || after ? { next: [next, after].filter(Boolean).join('\n') } : {}) }, chars);
+  const renderWith = (keptIds: ReadonlySet<string>, after?: string) => {
+    const command = lastCommandNote(entries, keptIds, results, next?.includes('STUB') ? Math.floor(lastCommandChars / 2) : lastCommandChars);
+    const taken = renderCheckpoint({ requests, steps: [], ...(coverage ? { coverage } : {}), ...(command ? { command } : {}), ...(next ? { next } : {}) }, chars).length + noteAllowance;
+    const view = renderFileView(cwd, files, Math.max(leastViewChars, chars - taken - leastStepsChars), written, alsoRead);
+    const note = after ? keptNote(view !== undefined, Number(after)) : undefined;
+    return renderCheckpoint({ requests, steps, ...(coverage ? { coverage } : {}), ...(command ? { command } : {}), ...(view ? { view } : {}), ...(next || note ? { next: [next, note].filter(Boolean).join('\n') } : {}) }, chars);
+  };
 
   let chosen: { id: string; summary: string } | undefined;
   if (fixedChars !== undefined) {
@@ -265,12 +391,13 @@ export function buildCheckpoint(cwd: string, entries: readonly SessionEntry[], c
     for (let start = 0; start < exchanges.length; start++) {
       const suffix = exchanges.slice(start);
       const msgs = suffix.flatMap(ex => ex.messages);
-      // Never orphan a tiny-guard refusal ("lines X-Y are already above") by dropping the read it refers to.
+      // Never orphan a tiny-guard refusal ("lines X-Y are already above" / "already read") by dropping what it refers to.
       if (suffix.length === 1 && isGuardRefusal(suffix[0]!.messages)) continue;
       if (suffix.length === 1 && onlyChanged(msgs) && requestTokens(msgs, 0, contextWindow, ratio) > Math.floor(contextWindow / keptShare)) continue;
-      const kept = render(keptNote(view !== undefined, suffix.length));
+      const keptIds = new Set(suffix.map(ex => ex.id));
+      const kept = renderWith(keptIds, String(suffix.length));
       const tokens = requestTokens([{ role: 'compactionSummary', summary: kept, tokensBefore: 0, timestamp: 0 }, ...msgs], fixedChars, contextWindow, ratio);
-      const minRoom = suffix.length > 1 && !isGuardRefusal(suffix.at(-1)!.messages)
+      const minRoom = suffix.length > 2 && !isGuardRefusal(suffix.at(-1)!.messages)
         ? Math.floor(contextWindow / multiExchangeFloorShare)
         : Math.floor(contextWindow / floorShare);
       if (contextWindow - tokens >= minRoom) {
@@ -280,7 +407,7 @@ export function buildCheckpoint(cwd: string, entries: readonly SessionEntry[], c
     }
   }
 
-  const summary = chosen ? chosen.summary : render();
+  const summary = chosen ? chosen.summary : renderWith(new Set());
   const read = new Set<string>();
   for (const entry of entries) {
     if (entry.type === 'compaction') for (const file of (entry.details as { readFiles?: unknown } | undefined)?.readFiles as unknown[] ?? []) if (typeof file === 'string') read.add(file);

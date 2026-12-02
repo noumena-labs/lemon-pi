@@ -28,8 +28,8 @@ const call = (id: string, name: string, args: Record<string, unknown>, thinking?
 const say = (text: string) => ({ steps: [{ type: 'text' as const, delta: text }], stopReason: 'stop' as const });
 const text = (message: WarpRequest['messages'][number] | undefined) => JSON.stringify(message?.content ?? '');
 
-/** A real Pi session on a configured Warp model in a temporary directory, with read, write and edit. */
-async function tinySession(run: (session: Awaited<ReturnType<typeof createAgentSession>>['session'], runtime: QueuedRuntime, directory: string) => Promise<void>, compaction: object = { enabled: false }, contextWindow = 6144): Promise<void> {
+/** A real Pi session on a configured Warp model in a temporary directory, with configurable tools. */
+async function tinySession(run: (session: Awaited<ReturnType<typeof createAgentSession>>['session'], runtime: QueuedRuntime, directory: string) => Promise<void>, compaction: object = { enabled: false }, contextWindow = 6144, tools: ('read' | 'write' | 'edit' | 'bash')[] = ['read', 'write', 'edit']): Promise<void> {
   const directory = await mkdtemp(path.join(tmpdir(), 'warp-tiny-'));
   const runtime = new QueuedRuntime();
   let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | undefined;
@@ -45,7 +45,7 @@ async function tinySession(run: (session: Awaited<ReturnType<typeof createAgentS
       extensionFactories: [pi => { registerWarpCatalog(pi, filename, catalog, undefined, { runtimeFactory: () => runtime }); }] });
     await loader.reload();
     ({ session } = await createAgentSession({ cwd: directory, agentDir: directory, resourceLoader: loader,
-      sessionManager: SessionManager.inMemory(directory), settingsManager: settings, model: toPiModel(catalog.configurations[0]!.model), tools: ['read', 'write', 'edit'] }));
+      sessionManager: SessionManager.inMemory(directory), settingsManager: settings, model: toPiModel(catalog.configurations[0]!.model), tools }));
     await session.bindExtensions({});
     await run(session, runtime, directory);
   } finally {
@@ -308,3 +308,25 @@ it('leaves a 24K window on stock Pi until an output cut-off or STUB triggers esc
   expect(await readFile(path.join(directory, 'app.js'), 'utf8')).toContain('return 42');
   expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Finished cleanly.' }] });
 }, { enabled: false }, 24576), 30_000);
+
+it('preserves read-only file outlines and latest failing command output across checkpoints during bug diagnosis', () => tinySession(async (session, runtime, directory) => {
+  const code = ['const RATE = 2;', ...Array.from({ length: 140 }, (_, i) => `function helper${i}(x) {\n  return x + ${i}; // helper ${i} padding for window pressure\n}`)].join('\n') + '\n';
+  await writeFile(path.join(directory, 'calc.js'), code);
+  runtime.replies = [
+    call('b1', 'bash', { command: 'node -e "console.error(\'FAIL calc.js:1 expected 3\'); process.exit(1)"' }),
+    call('r1', 'read', { path: 'calc.js', offset: 1, limit: 60 }),
+    call('r2', 'read', { path: 'calc.js', offset: 40, limit: 60 }),
+    call('r3', 'read', { path: 'calc.js', offset: 80, limit: 60 }),
+    call('r4', 'read', { path: 'calc.js', offset: 120, limit: 60 }),
+    call('r5', 'read', { path: 'calc.js', offset: 160, limit: 60 }),
+    say('Found the bug.'),
+  ];
+  await session.prompt('Diagnose the failing test in calc.js.');
+  const checkpointed = runtime.requests.find(req => text(req.messages[0]).includes('## Steps so far'));
+  expect(checkpointed).toBeDefined();
+  const cp = text(checkpointed!.messages[0]);
+  expect(cp).toContain('calc.js (');
+  expect(cp).toContain('read-only)');
+  expect(cp).toContain('FAIL calc.js:1 expected 3');
+  expect(cp).toContain('Already read since last change: calc.js');
+}, { enabled: false }, 6144, ['read', 'write', 'edit', 'bash']), 30_000);

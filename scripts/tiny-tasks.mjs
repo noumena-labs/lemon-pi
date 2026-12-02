@@ -122,16 +122,20 @@ const tasks = {
       if (!existsSync(path.join(dir, 'sheet.py'))) return 'sheet.py was not written';
       const text = readFileSync(path.join(dir, 'sheet.py'), 'utf8');
       if (/\bSTUB\b/.test(text)) return 'a STUB line is left';
+      let ownFail;
       if (existsSync(path.join(dir, 'test_sheet.py'))) {
         const own = run(python, ['-m', 'unittest', 'test_sheet', '-q'], dir);
-        if (own.status !== 0) return `its own tests fail: ${own.stderr.trim().split('\n').at(-1)}`;
+        if (own.status !== 0) {
+          const lines = `${own.stderr}\n${own.stdout}`.trim().split('\n').filter(Boolean);
+          ownFail = `its own tests fail: ${lines.slice(-2).join(' | ').slice(0, 140)}`;
+        }
       }
       const probe = run(python, [path.join(seeds, 'check_sheet.py'), '-q'], dir);
       if (probe.status !== 0) {
         const lines = `${probe.stderr}\n${probe.stdout}`.trim().split('\n').filter(Boolean);
-        return `hidden checks failed: ${lines.slice(-3).join(' | ').slice(0, 180)}`;
+        return `${ownFail ? `${ownFail}; ` : ''}hidden checks failed: ${lines.slice(-3).join(' | ').slice(0, 180)}`;
       }
-      return undefined;
+      return ownFail;
     },
   },
   'dense-edit': {

@@ -338,8 +338,14 @@ and a line Warp names must be shown, or the model reads the file to find it.
   the window (accounting for `keptNote` before sizing the file view):
   - the user's requests, verbatim;
   - the steps taken, one line per call (`edit store.py: replaced "def save(path, items):" (12
-    lines now)`), a call repeated with no file changed in between marked `(repeated)`;
-  - the file view (below), read from disk at that moment;
+    lines now)`), using the actual clamped line range returned for `read` calls, with a merged
+    `Already read since last change:` coverage line whenever a file was read twice or more since
+    the last change;
+  - a compact, tail-biased verbatim quote (up to 460 characters) of the latest shell command's
+    output when no file changed after it and its exchange is not kept verbatim—or a one-line
+    reminder to re-run it if a failing command was followed by a later edit;
+  - the file view (below), read from disk at that moment (modified files first, then up to three
+    recently read files in any remaining budget, or the full budget when no file is modified yet);
   - the next piece of work, where Warp is certain of one: a file that does not parse, or the
     first STUB line left. It says the line is quoted in the view, so it needs no read.
 
@@ -347,11 +353,11 @@ and a line Warp names must be shown, or the model reads the file to find it.
   over budget). Recent exchanges stay as the model made them when they fit: an exchange that only
   changed files stays alone and only within a fifth of the window (the view holds what it did, and
   the next edit needs the room). During investigation (reads, searches, commands, failed or
-  partial edits), up to three trailing non-change exchanges stay together whenever they leave at
-  least a third of the window (falling back to fewer exchanges, or the single last exchange within
-  a quarter), so cross-section reads survive a checkpoint together instead of evicting one another.
-  A tiny-guard refusal ("lines X–Y are already above" or "not run. This same call") is never kept
-  alone without the exchange it refers to. The checkpoint says that the kept step(s) are done,
+  partial edits), up to three trailing non-change exchanges stay together (three exchanges when
+  they leave at least a third of the window, stepping down to two or one within a quarter), so
+  cross-section reads survive a checkpoint together instead of evicting one another. A tiny-guard
+  refusal ("lines X–Y are already above", "were already read", or "not run. This same call") is
+  never kept alone without the exchange it refers to. The checkpoint says that the kept step(s) are done,
   that they are the last ones listed and that the view already includes them ("Your last step
   follows as you made it" was once read as a request to make it again). A turn that called no tool
   is the run's answer and is never checkpointed. Pi's own threshold is set to an eighth of the
@@ -379,16 +385,18 @@ and a line Warp names must be shown, or the model reads the file to find it.
   lines are already in an earlier read of the same file is refused once, with a note that the
   lines are above and unchanged. Other lines, a file that changed, the same text in some other
   tool's output, and the same read asked a second time all pass.
-- **Repeated calls** (`sameRuns` in `src/provider/tiny-guard.ts`). Decoding is greedy, so a model
-  that reaches a call from some output reaches it again from the same output: one run made the
-  same shell command 27 times in a row, each with the same output and the same reasoning, while
-  every checkpoint changed its context by one step line. A call other than `write` or `edit`
-  that has just returned the very same output twice is not run a third time; the refusal says
-  how often it ran and holds that output. Only runs with nothing between them or since that
-  could have changed the result count: a request of the user's, a `write` or `edit` that worked,
-  or any other call but `read`, `grep`, `find` and `ls` ends the count, and so does a different
-  output. Asked again right after the refusal the call runs, since something outside the session
-  may have changed.
+- **Repeated calls and overlapping reads** (`sameRuns` and `readRepeatCount` in
+  `src/provider/tiny-guard.ts`). Decoding is greedy, so a model that reaches a call from some
+  output reaches it again from the same output: one run made the same shell command 27 times in a
+  row, each with the same output and the same reasoning, while every checkpoint changed its
+  context by one step line. A call other than `write` or `edit` that has just returned the very
+  same output twice is not run a third time; the refusal says how often it ran and holds that
+  output. Likewise, a `read` of three lines or more whose every requested line was already read at
+  least twice since the file last changed—even with shifted `offset`/`limit`—is refused once
+  (`readRepeatCount()`). Only runs with nothing between them or since that could have changed the
+  result count: a request of the user's, a `write` or `edit` that worked, or any other call but
+  `read`, `grep`, `find` and `ls` ends the count, and so does a different output. Asked again
+  right after the refusal the call runs, since something outside the session may have changed.
 - **Edits** (`src/provider/file-check.ts`). Pi applies the parts of an `edit` all or none. A tiny
   window's model edits lines it last saw before a checkpoint, so one part of three often cannot
   match, and sending all three again once took seven turns. Here the parts that match exactly

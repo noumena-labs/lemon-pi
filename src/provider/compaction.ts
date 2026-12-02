@@ -7,7 +7,7 @@ import type { WarpModel } from '../runtime/types.js';
 import type { createWarpProvider } from './provider.js';
 import { compactionSettings, keepRecentTokens, reserveCeiling, responseReserve } from './models.js';
 import { buildCheckpoint, requestChars } from './checkpoint.js';
-import { renderFileView, touchedFiles } from './file-view.js';
+import { readOnlyFiles, renderFileView, touchedFiles } from './file-view.js';
 import { writtenStubs } from './outline.js';
 import { charsPerToken, cutOffMarker, smallWindow, tinyWindow } from './small-window.js';
 
@@ -132,7 +132,9 @@ const smallInstructions = ' Keep each item to one short line, and list only the 
  * Pi's file lists cover only the history it summarizes, so the calls it keeps are read too. Empty when no file was written.
  */
 function fileState(cwd: string, entries: readonly SessionEntry[], fileOps: SessionBeforeCompactEvent['preparation']['fileOps'], chars: number): string {
-  const view = renderFileView(cwd, [...new Set([...touchedFiles(entries), ...fileOps.written, ...fileOps.edited])], chars, writtenStubs(entries));
+  const modified = [...new Set([...touchedFiles(entries), ...fileOps.written, ...fileOps.edited])];
+  const read = [...new Set([...readOnlyFiles(entries, modified), ...[...fileOps.read].filter(file => !modified.includes(file))])];
+  const view = renderFileView(cwd, modified, chars, writtenStubs(entries), read);
   return view ? `
 
 ## File State

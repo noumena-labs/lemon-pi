@@ -8,9 +8,9 @@ import { smallWindowEscalated, tinyCharsPerToken } from './small-window.js';
  * Everything a tiny window's history holds stays in it as it was made until the next checkpoint (checkpoint.ts), so
  * what enters it is bounded when it is made. Reads share an eighth of the window per turn (so two reads fit in view
  * together between checkpoints with KV-cache reuse); other tool output shares a sixth, keeping its first and last
- * whole lines. A read whose exact lines are already in the request is refused once, since the model then has them and
- * reading them again was how a run spent 23 turns in a row changing nothing. In 16K–32K windows these guards stay
- * dormant until an output/truncation issue triggers escalation (docs/CONTEXT_RECOVERY.md).
+ * whole lines. A read whose exact lines are already in the request is refused once, and a read whose every line has
+ * already been read twice since the file last changed (even with shifted offset/limit) is refused once. In 16K–32K
+ * windows these guards stay dormant until an output/truncation issue triggers escalation (docs/CONTEXT_RECOVERY.md).
  */
 
 /** What Warp's own notes start with; never code for the model to write. */
@@ -22,9 +22,9 @@ const turnShare = 6;
 const readShare = 8;
 /** Characters below which what is left of a turn's share is not worth a read. */
 const leastRead = 200;
-/** Lines from which a read of lines already in the request is refused. */
+/** Lines from which a read of lines already in the request (or already covered twice) is refused. */
 const repeatLines = 3;
-/** Runs of one call with the very same output after which it is not run again. */
+/** Runs of one call (or full coverage of a read range) with nothing changed after which it is not run again. */
 const sameOutputs = 2;
 /** Characters of that output a refusal quotes. */
 const quotedOutput = 600;
@@ -33,6 +33,29 @@ const readOnly = new Set(['read', 'grep', 'find', 'ls']);
 
 export const turnChars = (contextWindow: number) => Math.floor(contextWindow / turnShare * tinyCharsPerToken);
 export const readChars = (contextWindow: number) => Math.floor(contextWindow / readShare * tinyCharsPerToken);
+
+/**
+ * The actual 1-based inclusive `[from, to]` line range returned by a `read` tool call, preferring Pi's exact
+ * `Use offset=N to continue.` footer (which reflects `tiny-guard`'s clamped `limit`) or returned multi-line count
+ * over the originally requested `args.limit`.
+ */
+export function actualReadRange(args: Record<string, unknown>, resultText?: string): { from: number; to: number } | undefined {
+  const from = typeof args.offset === 'number' && args.offset > 0 ? Math.floor(args.offset) : 1;
+  const asked = typeof args.limit === 'number' && args.limit > 0 ? Math.floor(args.limit) : undefined;
+  if (resultText) {
+    const cont = /Use offset=(\d+) to continue\./.exec(resultText);
+    if (cont) {
+      const next = Number(cont[1]);
+      if (next > from) return { from, to: next - 1 };
+    }
+    const clean = resultText.replace(/\r/g, '').replace(/\n+\[(?:\d+ more lines|Warp:)[\s\S]*$/, '').replace(/\n$/, '');
+    if (clean.includes('\n')) {
+      const count = clean.split('\n').length;
+      return { from, to: from + (asked ? Math.min(asked, count) : count) - 1 };
+    }
+  }
+  return asked ? { from, to: from + asked - 1 } : undefined;
+}
 
 /** The lines `[from, from + count)` of a text, 1-based, that fit `chars` whole; at least one. */
 export function linesThatFit(lines: readonly string[], from: number, count: number, chars: number): number {
@@ -101,9 +124,54 @@ export function sameRuns(entries: readonly SessionEntry[], name: string, input: 
 }
 
 /**
+ * Minimum number of times every line in `[from, to]` of `file` has already been read since the last user message,
+ * successful file change, or non-read-only command. Closes the shifted-offset loophole where changing `offset` by a
+ * few lines (`185+70` → `189+45`) bypassed exact-argument `sameRuns` and looped over the same code.
+ */
+export function readRepeatCount(entries: readonly SessionEntry[], file: string, from: number, to: number): { times: number; refused: boolean } {
+  if (to < from || to - from + 1 < repeatLines) return { times: 0, refused: false };
+  const results = new Map<string, { text: string; isError: boolean }>();
+  for (const entry of entries) if (entry.type === 'message' && entry.message.role === 'toolResult')
+    results.set(entry.message.toolCallId, { text: entry.message.content.map(part => part.type === 'text' ? part.text : '').join(''), isError: entry.message.isError });
+  const ranges: { from: number; to: number }[] = [];
+  let refused: boolean | undefined;
+  walk: for (let at = entries.length - 1; at >= 0; at--) {
+    const entry = entries[at]!;
+    if (entry.type !== 'message' || entry.message.role === 'toolResult') continue;
+    if (entry.message.role !== 'assistant') break;
+    for (const part of [...entry.message.content].reverse()) {
+      const result = part.type === 'toolCall' ? results.get(part.id) : undefined;
+      if (part.type !== 'toolCall' || !result) continue;
+      const notRun = result.isError && result.text.startsWith(warpMark);
+      const target = part.arguments.path ?? part.arguments.file_path;
+      if (part.name === 'read' && target === file) {
+        if (notRun) {
+          if (refused === undefined && (result.text.includes('were already read') || result.text.includes('not run. This same call'))) refused = true;
+          continue;
+        }
+        if (result.isError) continue;
+        const range = actualReadRange(part.arguments, result.text);
+        if (!range) continue;
+        if (refused === undefined && range.from <= to && range.to >= from) refused = false;
+        ranges.push(range);
+      } else if (!notRun && !readOnly.has(part.name) && !((part.name === 'write' || part.name === 'edit') && result.isError)) break walk;
+    }
+  }
+  if (!ranges.length) return { times: 0, refused: refused ?? false };
+  let times = Infinity;
+  for (let line = from; line <= to; line++) {
+    let count = 0;
+    for (const range of ranges) if (line >= range.from && line <= range.to) count++;
+    if (count < times) times = count;
+    if (times === 0) break;
+  }
+  return { times, refused: refused ?? false };
+}
+
+/**
  * For tiny-window (and escalated 16K–32K) Warp models: bounds each turn's results, refuses a read of lines already
- * in the request, refuses once a call that has just returned the same output twice with nothing changed, and refuses
- * code that copies a Warp note.
+ * in the request, refuses once a call that has just returned the same output twice (or a read whose every line was
+ * already read twice since anything changed), and refuses code that copies a Warp note.
  */
 export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: string) => WarpModel | undefined): void {
   const guarded = (ctx: { model?: { provider: string; id: string }; sessionManager?: { getBranch(): SessionEntry[] } }) => {
@@ -126,9 +194,10 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
         return { block: true, reason: `${warpMark} text starting [Warp is a note from Warp, not code. Write the real code.]` };
       return;
     }
+    const branch = ctx.sessionManager.getBranch();
     // The same call with the same output twice and nothing changed: it is not run a third time, and the refusal holds
     // that output. Asked again right after, it runs, since something outside the session may have changed.
-    const runs = sameRuns(ctx.sessionManager.getBranch(), event.toolName, event.input);
+    const runs = sameRuns(branch, event.toolName, event.input);
     if (runs.times >= sameOutputs && !runs.refused) return { block: true, reason: `${warpMark} not run. This same call ran ${runs.times} times and returned the same output each time, and no step of yours has changed anything in between or since. ${runs.output.trim() ? `The output:\n${fitOutput(runs.output, quotedOutput)}\nAct on it, or take a different step.]` : 'It printed nothing. Take a different step.]'}` };
     if (event.toolName !== 'read') return;
     const input = event.input as { path?: unknown; offset?: unknown; limit?: unknown };
@@ -142,6 +211,7 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
     if (left < leastRead) return { block: true, reason: `${warpMark} this step's reads already fill what the window holds of one step. Read ${input.path} from line ${from} in your next step.]` };
     const fit = linesThatFit(lines, from, asked, left);
     if (!fit) return;
+    const to = from + fit - 1;
     const slice = lines.slice(from - 1, from - 1 + fit).join('\n');
     const key = `${input.path}:${from}:${fit}`;
     // Only an earlier read of this file counts, and only for a few lines or more: one short line, such as a closing
@@ -152,7 +222,11 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
     if (slice.trim() && messages.some(message => message.role === 'toolResult' && reads.has(message.toolCallId) && !message.isError
       && message.content.some(part => part.type === 'text' && part.text.replaceAll('\r', '').includes(slice)))) {
       refused.add(key);
-      return { block: true, reason: `${warpMark} lines ${from}–${from + fit - 1} of ${input.path} are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]` };
+      return { block: true, reason: `${warpMark} lines ${from}–${to} of ${input.path} are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]` };
+    }
+    const repeat = readRepeatCount(branch, input.path, from, to);
+    if (repeat.times >= sameOutputs && !repeat.refused) {
+      return { block: true, reason: `${warpMark} not run. Lines ${from}–${to} of ${input.path} were already read ${repeat.times} times since the file last changed. Edit, search with grep, run a check, or finish — ask again if you need them once more.]` };
     }
     refused.delete(key);
     spent += Math.min(slice.length, readChars(configured.contextWindow));
