@@ -472,6 +472,8 @@ shown by their first `ls -la` took 26, 59 and 127 turns, and all three passed th
 ones spent most of their turns reading the file again, a checkpoint after nearly every read. So a
 task's turn count from one run is a sample, not a measure: compare runs entry by entry where
 they repeat, and otherwise judge on whether the check passes and on what the session shows.
+`node scripts/session-diff.mjs <session A> <session B>` prints the first entry at which two
+sessions differ, so a difference that is only a time can be told from one a change made.
 
 A check passes on what is certain, which for the game is that its script parses and no STUB
 line is left. It does not say the game runs: one that passed had a loop that was never started
