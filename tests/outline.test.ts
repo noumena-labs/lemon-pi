@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { checkPath } from '../src/provider/file-check.js';
-import { outline, stubsLeft, writtenStubs } from '../src/provider/outline.js';
+import { capped, outline, stubsLeft, writtenStubs } from '../src/provider/outline.js';
 
 const shown = (file: string, text: string) => outline(file, text).entries.map(entry => `${entry.line}${entry.nested ? '+' : ''} ${entry.whole ?? entry.text}`);
 
@@ -79,4 +79,38 @@ it('says nothing false about the ordinary scripts of this repository', () => {
     // Nothing to say about a file Warp did not compile and the session put no stub in.
     expect(checkPath(directory, name), name).toBeUndefined();
   }
+});
+
+it('never splits an identifier in half when capping text, collapses minified one-line functions, and records spans', () => {
+  // Real failure from Run 2: cutting `else` at char 60 produced `els…` and sent the model grepping for `els`.
+  const line = "function togglePause(){if(state==='play')state='paused';else if(state==='paused')state='play';}";
+  expect(capped(line, 60)).toBe("function togglePause(){if(state==='play')state='paused';…");
+  expect(capped('function spawn(dt) { /* STUB: spawn every ball */ }', 48)).toBe('function spawn(dt) { /* STUB: spawn every ball …');
+  // Minified single-line definitions (>100 chars) collapse to their signature header; short helpers stay whole.
+  const minified = `function short(a){return a+1;}\nfunction draw(){${'ctx.fillRect(0,0,10,10);'.repeat(10)}}\n`;
+  expect(outline('app.js', minified).entries.map(e => `${e.line}${e.endLine ? `–${e.endLine}` : ''}: ${e.text}`))
+    .toEqual(['1: function short(a){return a+1;}', '2: function draw(){ …']);
+  // Multi-line definitions carry structural endLine spans in both brace and indentation languages.
+  const js = ['function a() {', '  const x = "{";', '  return x;', '}', 'a();', ''].join('\n');
+  expect(outline('app.js', js).entries).toEqual([{ line: 1, endLine: 4, text: 'function a() {', nested: false, value: false }]);
+  const py = ['class C:', '    def f(self):', '        return 1', '', '# top-level comment', 'def g():', '    return 2', ''].join('\n');
+  expect(outline('m.py', py).entries.map(e => `${e.line}${e.endLine ? `–${e.endLine}` : ''}${e.nested ? '+' : ''} ${e.text}`))
+    .toEqual(['1–3 class C:', '2–3+ def f(self):', '6–7 def g():']);
+});
+
+it('sees top-level declarations inside indented HTML scripts, validates JSON, and unmasks syntax errors behind bare STUBs', () => {
+  const html = [
+    '<!DOCTYPE html>', '<html><body><canvas id="c"></canvas>', '<script>',
+    '  const W = 800, H = 600;', '  let state = "menu";', '  function loop(t) {', '    const local = t;', '    function inner() {}', '  }',
+    '</script>', '</body></html>', '',
+  ].join('\n');
+  expect(outline('game.html', html).entries.map(e => `${e.line}${e.endLine ? `–${e.endLine}` : ''}${e.nested ? '+' : ''} ${e.text}`))
+    .toEqual(['4 const W = 800, H = 600;', '5 let state = "menu";', '6–9 function loop(t) {', '8+ function inner() {}']);
+  const validJson = outline('config.json', '{"a": 1, "b": [2, 3]}');
+  expect(validJson).toMatchObject({ checked: true });
+  expect(validJson.syntax).toBeUndefined();
+  expect(outline('config.json', '{\n  "a": 1,\n}\n')).toMatchObject({ checked: true, syntax: { message: expect.any(String) } });
+  // A bare (uncommented) STUB line should not mask a real syntax error later in the script.
+  const masked = 'STUB: init\nfunction broken() {\n  return 1 + ;\n}\n';
+  expect(outline('app.js', masked).syntax).toMatchObject({ line: 3 });
 });

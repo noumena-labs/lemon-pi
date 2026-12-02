@@ -4,7 +4,7 @@ import type { WarpModel } from '../runtime/types.js';
 import { renderFileView, touchedFiles } from './file-view.js';
 import { leanTools } from './lean-prompt.js';
 import { capped, pathOutline, stubsLeft, syntaxPhrase, writtenStubs } from './outline.js';
-import { lostCallDiagnostic, replayedReasoning, tinyCharsPerToken, tinyWindow } from './small-window.js';
+import { calibratedCharsPerToken, lostCallDiagnostic, replayedReasoning, tinyCharsPerToken, tinyWindow } from './small-window.js';
 import { warpMark } from './tiny-guard.js';
 
 /**
@@ -22,8 +22,12 @@ export interface CheckpointDetails {
 
 /** The share of a tiny window a reply is always left: a quarter. Below it, a checkpoint is due. */
 const floorShare = 4;
+/** The share of a tiny window left when keeping multiple recent exchanges together: a third, leaving room for follow-up turns. */
+const multiExchangeFloorShare = 3;
 /** The share of a tiny window a checkpoint takes at most, and a last exchange that only changed files kept beside it: a fifth each. */
 const checkpointShare = 5, keptShare = 5;
+/** Maximum trailing investigation exchanges kept across a checkpoint so multi-section reads stay in view together. */
+const maxKeptExchanges = 3;
 /** Characters of the first request a checkpoint keeps, of each later one, and how many later ones. */
 const firstRequestChars = 900, laterRequestChars = 300, laterRequests = 3;
 /** Characters the steps are always left, and the file view at the least. */
@@ -33,11 +37,13 @@ const requestSlack = 60;
 /** Characters Pi puts around a checkpoint's summary when it sends it. */
 const summaryFrameChars = 110;
 /**
- * What a checkpoint says when the last step stays after it. The view is read after that step, so without this a model
+ * What a checkpoint says when recent steps stay after it. The view is read after those steps, so without this a model
  * that saw its own edit below a view already holding the edit's functions took the view for stale and read the file.
  * It says the step is done: "Your last step follows as you made it" was once read as a request to make it again.
  */
-const keptNote = (view: boolean) => `Below is your last step with its result, as it happened. It is done: it is the last step listed${view ? ', and the file view already includes it' : ''}. Continue from its result.`;
+const keptNote = (view: boolean, count = 1) => count === 1
+  ? `Below is your last step with its result, as it happened. It is done: it is the last step listed${view ? ', and the file view already includes it' : ''}. Continue from its result.`
+  : `Below are your last ${count} steps with their results, as they happened. They are done: they are the last steps listed${view ? ', and the file view already includes them' : ''}. Continue from their results.`;
 
 const oneLine = (value: string) => value.replace(/\s+/g, ' ').trim();
 const plural = (count: number, word: string) => `${count.toLocaleString('en-US')} ${word}${count === 1 ? '' : 's'}`;
@@ -84,14 +90,20 @@ function sentChars(message: AgentMessage, contextWindow: number): number {
     : part.type === 'thinking' ? replayedReasoning(part.thinking, changed, contextWindow)?.length ?? 0 : 0), 0);
 }
 
+/** Calibrated chars/token for `messages` using the latest measured Warp usage, or `tinyCharsPerToken` when unavailable. */
+export function effectiveCharsPerToken(messages: readonly AgentMessage[], fixedChars: number, contextWindow: number): number {
+  return calibratedCharsPerToken(messages, fixedChars, requestSlack, message => sentChars(message, contextWindow));
+}
+
 /** Tokens the request made of `messages` takes, about, with `fixedChars` of prompt and tools. */
-export function requestTokens(messages: readonly AgentMessage[], fixedChars: number, contextWindow: number): number {
-  return Math.ceil((fixedChars + messages.reduce((sum, message) => sum + sentChars(message, contextWindow), 0)) / tinyCharsPerToken) + requestSlack;
+export function requestTokens(messages: readonly AgentMessage[], fixedChars: number, contextWindow: number, ratio?: number): number {
+  const perToken = ratio ?? effectiveCharsPerToken(messages, fixedChars, contextWindow);
+  return Math.ceil((fixedChars + messages.reduce((sum, message) => sum + sentChars(message, contextWindow), 0)) / perToken) + requestSlack;
 }
 
 /** Whether the request made of `messages` leaves a reply less than a quarter of the window. */
-export function checkpointDue(messages: readonly AgentMessage[], fixedChars: number, contextWindow: number): boolean {
-  return contextWindow - requestTokens(messages, fixedChars, contextWindow) < Math.floor(contextWindow / floorShare);
+export function checkpointDue(messages: readonly AgentMessage[], fixedChars: number, contextWindow: number, ratio?: number): boolean {
+  return contextWindow - requestTokens(messages, fixedChars, contextWindow, ratio) < Math.floor(contextWindow / floorShare);
 }
 
 /** The requests the user made on the branch, in order. */
@@ -146,7 +158,8 @@ export function renderCheckpoint(parts: { requests: readonly string[]; steps: re
     ...(later.length > laterRequests ? [`- (${plural(later.length - laterRequests, 'more request')})`] : []),
     ...later.slice(-laterRequests).map(request => `- ${capped(request, laterRequestChars)}`)];
   const rest = [...requests, ...(parts.view ? [parts.view] : []), ...(parts.next ? [parts.next] : [])];
-  let room = chars - rest.join('\n').length - '## Steps so far\n'.length, shown = 0;
+  const overhead = rest.join('\n').length + '## Steps so far\n'.length;
+  let room = chars - overhead, shown = 0;
   while (shown < parts.steps.length) {
     const line = `${parts.steps.length - shown}. ${parts.steps[parts.steps.length - 1 - shown]!}`;
     if (shown >= 3 && line.length + 1 > room) break;
@@ -154,30 +167,60 @@ export function renderCheckpoint(parts: { requests: readonly string[]; steps: re
     shown++;
   }
   const from = parts.steps.length - shown;
-  const steps = parts.steps.length ? ['## Steps so far', ...(from ? [`(${plural(from, 'earlier step')} not listed)`] : []),
-    ...parts.steps.slice(from).map((step, at) => `${from + at + 1}. ${step}`)] : [];
+  const listed = parts.steps.slice(from).map((step, at) => {
+    const prefix = `${from + at + 1}. `;
+    // When even the mandatory latest three steps exceed `chars`, cap each step line so the checkpoint stays bounded.
+    return room < 0 && step.length > 72 ? `${prefix}${capped(step, 72)}` : `${prefix}${step}`;
+  });
+  const steps = parts.steps.length ? ['## Steps so far', ...(from ? [`(${plural(from, 'earlier step')} not listed)`] : []), ...listed] : [];
   return [...requests, ...steps, ...(parts.view ? [parts.view] : []), ...(parts.next ? [parts.next] : [])].join('\n');
 }
 
-/** The last exchange on the branch: a reply that called tools and every result of it, with nothing after them. */
-function lastExchange(entries: readonly SessionEntry[]): { id: string; messages: AgentMessage[] } | undefined {
-  let at = entries.length - 1;
-  const results: AgentMessage[] = [];
-  for (; at >= 0; at--) {
-    const entry = entries[at]!;
-    if (entry.type !== 'message') continue;
-    if (entry.message.role !== 'toolResult') break;
-    results.unshift(entry.message);
-  }
-  const entry = entries[at];
-  if (!results.length || entry?.type !== 'message' || entry.message.role !== 'assistant' || entry.message.stopReason !== 'toolUse') return undefined;
-  return { id: entry.id, messages: [entry.message, ...results] };
-}
+interface Exchange { id: string; messages: AgentMessage[] }
 
 /** Whether an exchange only changed files, with nothing said back but Warp's check: the view then holds all of it. */
 function onlyChanged([reply, ...results]: readonly AgentMessage[]): boolean {
   return reply?.role === 'assistant' && reply.content.every(part => part.type !== 'toolCall' || changes(part.name))
     && results.every(result => result.role === 'toolResult' && !result.isError && !text(result).includes(warpMark));
+}
+
+/** Whether an exchange contains a tiny-guard refusal that refers to an earlier read or call above it. */
+function isGuardRefusal(messages: readonly AgentMessage[]): boolean {
+  return messages.some(message => message.role === 'toolResult' && message.isError
+    && (text(message).includes('are already above') || text(message).includes('not run. This same call')));
+}
+
+/**
+ * Consecutive trailing tool exchanges on the branch, chronological (oldest first), stopping at a user message,
+ * compaction, gate message, or non-tool reply. When the newest exchange only changed files, only that one is kept
+ * (the view already holds disk state); during investigation (reads, searches, failed edits), up to `maxKeptExchanges`
+ * non-change exchanges are collected so cross-section context survives a checkpoint together.
+ */
+function trailingExchanges(entries: readonly SessionEntry[], max = maxKeptExchanges): Exchange[] {
+  const found: Exchange[] = [];
+  let at = entries.length - 1;
+  while (at >= 0 && found.length < max) {
+    const results: AgentMessage[] = [];
+    for (; at >= 0; at--) {
+      const entry = entries[at]!;
+      if (entry.type === 'compaction' || entry.type === 'custom_message') return found;
+      if (entry.type !== 'message') continue;
+      if (entry.message.role !== 'toolResult') break;
+      results.unshift(entry.message);
+    }
+    const entry = entries[at];
+    if (!results.length || entry?.type !== 'message' || entry.message.role !== 'assistant' || entry.message.stopReason !== 'toolUse') break;
+    const exchange: Exchange = { id: entry.id, messages: [entry.message, ...results] };
+    if (found.length === 0) {
+      found.unshift(exchange);
+      if (onlyChanged(exchange.messages)) break;
+    } else {
+      if (onlyChanged(exchange.messages)) break;
+      found.unshift(exchange);
+    }
+    at--;
+  }
+  return found;
 }
 
 /**
@@ -199,33 +242,52 @@ const cutOffNote = (lost?: number) => lost === undefined ? 'Your last reply was 
   : `Your last reply was cut off at the window's limit while writing a tool call of about ${lost.toLocaleString('en-US')} tokens, and the call was lost: nothing of it was written, and it is not among the steps above. Write less in one call: one part now, and the rest left as STUB lines that say what is planned.`;
 
 /**
- * The checkpoint of a branch for a tiny window, read from the session and from disk. Given `fixedChars`, the size of
- * the request's prompt and tools, the last exchange stays as the model made it when it leaves the reply its quarter;
- * without it nothing before the checkpoint stays, which gives the reply the most room. An
- * exchange that only changed files stays only within a fifth of the window, since the view holds what it did and the
- * next edit needs the room. One that read, or whose edit Warp answered, stays whatever its size: what it found and the
- * model's reasoning about it are nowhere else. Held to the fifth, a run dropped 15 of its 41 reads at the checkpoint
- * after them, the ones the model had reasoned about for more than 300 characters, and read the same file for 71 turns.
+ * The checkpoint of a branch for a tiny window (or an escalated small-window cut-off), read from the session and from
+ * disk. Given `fixedChars`, the size of the request's prompt and tools, recent exchanges stay as the model made them
+ * when they fit: a pure file-change exchange stays only within a fifth of the window (the view holds what it did),
+ * while up to `maxKeptExchanges` investigation exchanges (reads, commands, failed edits) stay together when they leave
+ * at least a third of the window (falling back to the latest exchange within a quarter). A guard refusal ("already
+ * above") is never kept alone without the exchange it refers to.
  */
-export function buildCheckpoint(cwd: string, entries: readonly SessionEntry[], contextWindow: number, fixedChars?: number): { summary: string; firstKeptEntryId: string | null; details: CheckpointDetails } {
+export function buildCheckpoint(cwd: string, entries: readonly SessionEntry[], contextWindow: number, fixedChars?: number, ratio = tinyCharsPerToken): { summary: string; firstKeptEntryId: string | null; details: CheckpointDetails } {
   const chars = Math.floor(contextWindow / checkpointShare * tinyCharsPerToken);
   const files = touchedFiles(entries), requests = requestsOf(entries), steps = stepsOf(entries), written = writtenStubs(entries);
   const cut = cutOffReply(entries);
   const next = [nextWork(cwd, files, written), ...(cut ? [cutOffNote(cut.lost)] : [])].filter(Boolean).join('\n') || undefined;
-  const taken = renderCheckpoint({ requests, steps: [], ...(next ? { next } : {}) }, chars).length;
+  const noteAllowance = fixedChars === undefined ? 0 : keptNote(true, 2).length + 1;
+  const taken = renderCheckpoint({ requests, steps: [], ...(next ? { next } : {}) }, chars).length + noteAllowance;
   const view = renderFileView(cwd, files, Math.max(leastViewChars, chars - taken - leastStepsChars), written);
   const render = (after?: string) => renderCheckpoint({ requests, steps, ...(view ? { view } : {}), ...(next || after ? { next: [next, after].filter(Boolean).join('\n') } : {}) }, chars);
-  const exchange = fixedChars === undefined ? undefined : lastExchange(entries), kept = exchange ? render(keptNote(view !== undefined)) : undefined;
-  const fits = exchange && kept !== undefined && fixedChars !== undefined && (!onlyChanged(exchange.messages) || requestTokens(exchange.messages, 0, contextWindow) <= Math.floor(contextWindow / keptShare))
-    && !checkpointDue([{ role: 'compactionSummary', summary: kept, tokensBefore: 0, timestamp: 0 }, ...exchange.messages], fixedChars, contextWindow);
-  const summary = fits ? kept : render();
+
+  let chosen: { id: string; summary: string } | undefined;
+  if (fixedChars !== undefined) {
+    const exchanges = trailingExchanges(entries);
+    for (let start = 0; start < exchanges.length; start++) {
+      const suffix = exchanges.slice(start);
+      const msgs = suffix.flatMap(ex => ex.messages);
+      // Never orphan a tiny-guard refusal ("lines X-Y are already above") by dropping the read it refers to.
+      if (suffix.length === 1 && isGuardRefusal(suffix[0]!.messages)) continue;
+      if (suffix.length === 1 && onlyChanged(msgs) && requestTokens(msgs, 0, contextWindow, ratio) > Math.floor(contextWindow / keptShare)) continue;
+      const kept = render(keptNote(view !== undefined, suffix.length));
+      const tokens = requestTokens([{ role: 'compactionSummary', summary: kept, tokensBefore: 0, timestamp: 0 }, ...msgs], fixedChars, contextWindow, ratio);
+      const minRoom = suffix.length > 1 && !isGuardRefusal(suffix.at(-1)!.messages)
+        ? Math.floor(contextWindow / multiExchangeFloorShare)
+        : Math.floor(contextWindow / floorShare);
+      if (contextWindow - tokens >= minRoom) {
+        chosen = { id: suffix[0]!.id, summary: kept };
+        break;
+      }
+    }
+  }
+
+  const summary = chosen ? chosen.summary : render();
   const read = new Set<string>();
   for (const entry of entries) {
     if (entry.type === 'compaction') for (const file of (entry.details as { readFiles?: unknown } | undefined)?.readFiles as unknown[] ?? []) if (typeof file === 'string') read.add(file);
     if (entry.type === 'message' && entry.message.role === 'assistant') for (const part of entry.message.content)
       if (part.type === 'toolCall' && part.name === 'read' && typeof part.arguments.path === 'string') read.add(part.arguments.path);
   }
-  return { summary, firstKeptEntryId: fits ? exchange.id : null, details: { readFiles: [...read], modifiedFiles: files } };
+  return { summary, firstKeptEntryId: chosen ? chosen.id : null, details: { readFiles: [...read], modifiedFiles: files } };
 }
 
 /** Writes a tiny-window Warp model's checkpoint at the end of the turn after which a reply would lack its room. */
@@ -236,8 +298,9 @@ export function registerCheckpoint(pi: Pick<ExtensionAPI, 'on' | 'getActiveTools
     const configured = model(ctx.model.id);
     if (!configured || !tinyWindow(configured.contextWindow)) return;
     const fixedChars = requestChars(pi, ctx);
-    if (!checkpointDue(event.context.contextMessages, fixedChars, configured.contextWindow)) return;
-    const { summary, firstKeptEntryId, details } = buildCheckpoint(ctx.cwd, ctx.sessionManager.getBranch(), configured.contextWindow, fixedChars);
+    const ratio = effectiveCharsPerToken(event.context.contextMessages, fixedChars, configured.contextWindow);
+    if (!checkpointDue(event.context.contextMessages, fixedChars, configured.contextWindow, ratio)) return;
+    const { summary, firstKeptEntryId, details } = buildCheckpoint(ctx.cwd, ctx.sessionManager.getBranch(), configured.contextWindow, fixedChars, ratio);
     const draft: CompactionEntryDraft = { type: 'compaction', summary, firstKeptEntryId, details };
     return { entries: [...event.entries, draft] };
   });

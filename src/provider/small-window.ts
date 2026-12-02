@@ -1,5 +1,8 @@
+import type { AgentMessage } from '@earendil-works/pi-agent-core';
+import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { WarpCapabilities } from '../runtime/types.js';
 import { namedEffort } from '../runtime/uma.js';
+import { stubMark } from './outline.js';
 
 /**
  * Windows at or below this are small enough that one reply can use up the whole window, so Warp works the
@@ -22,11 +25,80 @@ export function tinyWindow(contextWindow: number): boolean {
   return contextWindow <= tinyWindowTokens;
 }
 
+/** Marker appended to a small-window compaction summary that hit its output limit (compaction.ts). */
+export const cutOffMarker = '[… the rest of this checkpoint was cut off at its output limit]';
+
+/** Objective signals that a 16K–32K session hit output/truncation pressure and should engage Warp's guards and gate. */
+export type EscalationReason = 'length' | 'summary-cutoff' | 'stub';
+
+/**
+ * Why a 16K–32K (`smallWindow && !tinyWindow`) session has auto-escalated on the current user request, derived
+ * purely from `entries` on the branch (stateless, deterministic, survives /resume). Undefined outside 16K–32K or
+ * before any trigger occurs.
+ */
+export function escalationReason(entries: readonly SessionEntry[], contextWindow: number): EscalationReason | undefined {
+  if (!smallWindow(contextWindow) || tinyWindow(contextWindow)) return undefined;
+  for (let at = entries.length - 1; at >= 0; at--) {
+    const entry = entries[at]!;
+    if (entry.type === 'compaction') {
+      if (entry.summary.includes(cutOffMarker)) return 'summary-cutoff';
+      continue;
+    }
+    if (entry.type !== 'message') continue;
+    if (entry.message.role === 'assistant') {
+      if (entry.message.stopReason === 'length') return 'length';
+      for (const part of entry.message.content) {
+        if (part.type !== 'toolCall' || (part.name !== 'write' && part.name !== 'edit')) continue;
+        const args = part.arguments as { content?: unknown; newText?: unknown; edits?: unknown };
+        const texts = [args.content, args.newText, ...(Array.isArray(args.edits) ? args.edits.map(e => (e as { newText?: unknown })?.newText) : [])];
+        if (texts.some(value => typeof value === 'string' && stubMark.test(value))) return 'stub';
+      }
+    }
+    if (entry.message.role === 'user') break;
+  }
+  return undefined;
+}
+
+/**
+ * Whether Warp's protective guards, partial edits, and completion gate are active for `contextWindow`:
+ * always on at `<= 16K`, off by default at `16K–32K` until an objective output/truncation trigger occurs on the
+ * current request's branch, and always off above `32K`.
+ */
+export function smallWindowEscalated(entries: readonly SessionEntry[], contextWindow: number): boolean {
+  if (tinyWindow(contextWindow)) return true;
+  return escalationReason(entries, contextWindow) !== undefined;
+}
+
 /**
  * Characters a token of a tiny window's request covers: code, chat markup and tool JSON tokenize densely. A
  * 6,144-token window's requests of 8,549 characters measured 3,567 tokens.
  */
 export const tinyCharsPerToken = 2.4;
+
+/** Lower bound for empirically calibrated chars/token on dense code or non-ASCII text. */
+const minCalibratedCharsPerToken = 1.8;
+
+/**
+ * Empirically calibrated chars-per-token ratio derived from the latest assistant message's exact Warp usage
+ * (`input + cacheRead`) and the character count of the messages that preceded it. Clamped to
+ * `[1.8, tinyCharsPerToken]` so dense code tightens checkpoint timing accurately without ever becoming overly
+ * optimistic on loosely-tokenized prose.
+ */
+export function calibratedCharsPerToken(messages: readonly AgentMessage[], fixedChars: number, slackTokens: number,
+  measureMessage: (message: AgentMessage) => number): number {
+  for (let at = messages.length - 1; at >= 0; at--) {
+    const message = messages[at]!;
+    if (message.role !== 'assistant' || !message.usage) continue;
+    const measured = (message.usage.input ?? 0) + (message.usage.cacheRead ?? 0);
+    if (measured <= slackTokens + 200) continue;
+    let priorChars = fixedChars;
+    for (let i = 0; i < at; i++) priorChars += measureMessage(messages[i]!);
+    if (priorChars <= 0) continue;
+    const observed = priorChars / (measured - slackTokens);
+    return Math.max(minCalibratedCharsPerToken, Math.min(tinyCharsPerToken, observed));
+  }
+  return tinyCharsPerToken;
+}
 
 /**
  * Characters of a reply's reasoning a tiny window sends again with that reply: up to an eighth of the window. Warp
@@ -36,7 +108,7 @@ export const tinyCharsPerToken = 2.4;
  * Longer reasoning is not sent whole, since the reply needs the room, and the request after it prefills in full: with
  * a twelfth, one reply of the next run reasoned for 1,449 characters and the request after it prefilled 4,883 tokens.
  */
-const replayedReasoningChars =(contextWindow: number) => Math.floor(contextWindow / 8 * tinyCharsPerToken);
+const replayedReasoningChars = (contextWindow: number) => Math.floor(contextWindow / 8 * tinyCharsPerToken);
 
 /** Characters at the start of a reasoning's kept end within which it begins at a new line, else at a new sentence. */
 const cleanStart = 240;

@@ -15,9 +15,9 @@ it('views the files a session wrote, most recent first, as their outlines with t
     entry('write', 'store.py'), entry('write', 'README.md'), entry('write', 'cli.js'), entry('edit', 'store.py'), entry('read', 'notes.md')]);
   expect(files).toEqual(['store.py', 'cli.js', 'README.md', 'gone.py']);
   expect(renderFileView(cwd, files, 100_000, new Set(stubs))).toBe(['[Warp file view, read from disk now]',
-    'store.py (10 lines)', '2: LIMIT = 100', '3: class Store:', '  4: def __init__(self, path):',
+    'store.py (10 lines)', '2: LIMIT = 100', '3–5: class Store:', '  4–5: def __init__(self, path):',
     'STUB lines at 6, 8, exactly as on disk (each is the whole oldText of an edit):', ...stubs,
-    "cli.js (4 lines): syntax error at line 3: Unexpected token ';'", 'line 3, exactly as on disk:', '  return argv +;', '1: const store = require("./store");', '2: function main(argv) {',
+    "cli.js (4 lines): syntax error at line 3: Unexpected token ';'", 'line 3, exactly as on disk:', '  return argv +;', '1: const store = require("./store");', '2–4: function main(argv) {',
     'README.md (5 lines)', '1: # Store', '5: ## Usage',
     'gone.py: not on disk now'].join('\n'));
   expect(renderFileView(cwd, [], 900)).toBeUndefined();
@@ -31,7 +31,7 @@ it('cuts a view to its room by dropping detail, never a STUB line or a syntax er
     ...Array.from({ length: 40 }, (_, at) => `function helper${at}(a, b, c) { return S.score + a + b + c + ${at}; }`), 'class Shape {', '  area(scale) {', '    return scale;', '  }', '}', ...stubs, ''].join('\n'));
   const written = new Set(stubs), full = renderFileView(cwd, ['app.js'], 100_000, written)!;
   expect(full).toContain('app.js (56 lines): syntax OK\n1: const SPEED = 300, GRAVITY = 9.8;\n2: const S = { score: 0, lives: 3, parser: { x: 0, w: 80 }, };\n6: function helper0(a, b, c) { return S.score + a + b + c + 0; }');
-  expect(full).toContain(`46: class Shape {\n  47: area(scale) {\nSTUB lines at 51, 52, 53, 54, 55, 56, exactly as on disk (each is the whole oldText of an edit):\n${stubs.join('\n')}`);
+  expect(full).toContain(`46–50: class Shape {\n  47–49: area(scale) {\nSTUB lines at 51, 52, 53, 54, 55, 56, exactly as on disk (each is the whole oldText of an edit):\n${stubs.join('\n')}`);
   // Short of room: the literal's first line only, shorter lines, the later stubs named by line, then the values and
   // the indented definitions go, then lines from the end, with a count.
   const tight = renderFileView(cwd, ['app.js'], 1200, written)!;

@@ -1,43 +1,59 @@
 import type { CompactionEntryDraft, ExtensionAPI, SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { WarpModel } from '../runtime/types.js';
+import { diagnosticTrace } from '../telemetry/trace.js';
 import { buildCheckpoint, cutOffReply } from './checkpoint.js';
 import { pathOutline, stubsLeft, stubsPhrase, syntaxPhrase, writtenStubs } from './outline.js';
-import { tinyWindow } from './small-window.js';
+import { escalationReason, smallWindowEscalated } from './small-window.js';
 
 /**
  * A tiny window's model cannot see the file it wrote, so it declares a file done that still has parts to fill. Before
- * a tiny window's run settles, Warp looks at each file written since the user's last message. One with a STUB line the
- * session wrote, or one that does not parse, gets the run continued with a message saying so, at most `gateLimit`
- * times per request, so something the model cannot fix never loops (docs/CONTEXT_RECOVERY.md, "Tiny windows").
- * Warp asks for nothing it is not certain of; whether the work is right is the model's to check with its tools.
+ * a tiny window's (or escalated 16K–32K window's) run settles, Warp looks at each file written since the user's last
+ * message. One with a STUB line the session wrote, or one that does not parse, gets the run continued with a message
+ * saying so, at most `gateLimit` times per request, so something the model cannot fix never loops.
  *
  * A run also ends when the window's limit cuts its last reply off: the runtime's passes are used up and Pi's one
  * compact-and-retry is spent, has nothing to compact, or is skipped (it takes a reply made in the same millisecond as
  * Warp's checkpoint for an older one). A reply cut off while writing a tool call took no step, and one cut off with
- * work unfinished on disk left it so; both are certain. The run is continued from a checkpoint that keeps nothing
- * before it, so the reply has all the room the window can give, and that says what happened (checkpoint.ts).
+ * work unfinished on disk left it so; both are certain. Cut-off recoveries are counted separately from unfinished-file
+ * gates and reset after a successful file edit, so an early cut-off never disables the completion gate later in a long
+ * session (docs/CONTEXT_RECOVERY.md).
  */
 
 const gateType = 'warp-gate';
-/** Times one user request may be sent back to finish its files. */
+const cutoffGateType = 'warp-gate-cutoff';
+/** Times one user request may be sent back to finish its files, or consecutively after cut-off replies without progress. */
 const gateLimit = 2;
 
-/** The files written or edited since the last user message, and the gate messages sent since. */
-function sinceLastRequest(entries: readonly SessionEntry[]): { files: string[]; gates: number } {
+/**
+ * The files written or edited since the last user message, the unfinished-file gates sent since, and the cut-off
+ * recovery gates sent since the latest successful file edit (or since the last user message).
+ */
+function sinceLastRequest(entries: readonly SessionEntry[]): { files: string[]; unfinishedGates: number; cutoffGates: number } {
   const files = new Set<string>();
-  let gates = 0;
+  const failed = new Set<string>();
+  let unfinishedGates = 0, cutoffGates = 0, seenProgress = false;
   for (let at = entries.length - 1; at >= 0; at--) {
     const entry = entries[at]!;
-    if (entry.type === 'custom_message' && entry.customType === gateType) gates++;
+    if (entry.type === 'custom_message') {
+      if (entry.customType === gateType) unfinishedGates++;
+      else if (entry.customType === cutoffGateType && !seenProgress) cutoffGates++;
+      continue;
+    }
     if (entry.type !== 'message') continue;
     if (entry.message.role === 'user') break;
+    if (entry.message.role === 'toolResult') {
+      if (entry.message.isError) failed.add(entry.message.toolCallId);
+      continue;
+    }
     if (entry.message.role !== 'assistant') continue;
     for (const part of entry.message.content) {
-      const file = part.type === 'toolCall' && (part.name === 'write' || part.name === 'edit') ? part.arguments.path ?? part.arguments.file_path : undefined;
+      if (part.type !== 'toolCall' || (part.name !== 'write' && part.name !== 'edit')) continue;
+      const file = part.arguments.path ?? part.arguments.file_path;
       if (typeof file === 'string') files.add(file);
+      if (!failed.has(part.id)) seenProgress = true;
     }
   }
-  return { files: [...files], gates };
+  return { files: [...files], unfinishedGates, cutoffGates };
 }
 
 /** What is unfinished in `files` on disk, one line per file, or nothing when they are done as far as Warp can tell. */
@@ -56,19 +72,23 @@ export function registerCompletionGate(pi: Pick<ExtensionAPI, 'on'>, model: (id:
   pi.on('agent_before_settle', (event, ctx) => {
     if (event.outcome !== 'completed' || ctx.model?.provider !== 'warp') return;
     const configured = model(ctx.model.id);
-    if (!configured || !tinyWindow(configured.contextWindow)) return;
+    if (!configured) return;
     // The branch, not the context: Pi's retry leaves the reply it could not recover out of the context.
-    const branch = ctx.sessionManager.getBranch(), last = [...branch].reverse().find(entry => entry.type === 'message');
+    const branch = ctx.sessionManager.getBranch();
+    if (!smallWindowEscalated(branch, configured.contextWindow)) return;
+    const last = [...branch].reverse().find(entry => entry.type === 'message');
     if (last?.type !== 'message' || last.message.role !== 'assistant' || last.message.content.some(part => part.type === 'toolCall')) return;
     const cut = cutOffReply(branch);
     if (!cut && last.message.stopReason !== 'stop') return;
-    const { files, gates } = sinceLastRequest(branch);
-    if (gates >= gateLimit) return;
+    const { files, unfinishedGates, cutoffGates } = sinceLastRequest(branch);
+    if (cut ? cutoffGates >= gateLimit : unfinishedGates >= gateLimit) return;
     const left = unfinished(ctx.cwd, files, writtenStubs(branch));
     if (!left && cut?.lost === undefined) return;
+    const escalated = escalationReason(branch, configured.contextWindow);
+    if (escalated) diagnosticTrace('small-window-escalated', { reason: escalated, contextWindow: configured.contextWindow, gate: cut ? cutoffGateType : gateType });
     const checkpoint: CompactionEntryDraft[] = cut ? [{ type: 'compaction', ...buildCheckpoint(ctx.cwd, branch, configured.contextWindow) }] : [];
     return {
-      entries: [...event.entries, ...checkpoint, { type: 'custom_message', customType: gateType, display: true,
+      entries: [...event.entries, ...checkpoint, { type: 'custom_message', customType: cut ? cutoffGateType : gateType, display: true,
         content: left ? `[Warp: the work is not finished. On disk:\n${left}\nFinish these, then say you are done.]`
           : '[Warp: the step your last reply was writing did not happen. Take it again, in smaller parts.]' }],
       continue: true,

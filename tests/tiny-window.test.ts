@@ -28,8 +28,8 @@ const call = (id: string, name: string, args: Record<string, unknown>, thinking?
 const say = (text: string) => ({ steps: [{ type: 'text' as const, delta: text }], stopReason: 'stop' as const });
 const text = (message: WarpRequest['messages'][number] | undefined) => JSON.stringify(message?.content ?? '');
 
-/** A real Pi session on a 6,144-token Warp model in a temporary directory, with read, write and edit. */
-async function tinySession(run: (session: Awaited<ReturnType<typeof createAgentSession>>['session'], runtime: QueuedRuntime, directory: string) => Promise<void>, compaction: object = { enabled: false }): Promise<void> {
+/** A real Pi session on a configured Warp model in a temporary directory, with read, write and edit. */
+async function tinySession(run: (session: Awaited<ReturnType<typeof createAgentSession>>['session'], runtime: QueuedRuntime, directory: string) => Promise<void>, compaction: object = { enabled: false }, contextWindow = 6144): Promise<void> {
   const directory = await mkdtemp(path.join(tmpdir(), 'warp-tiny-'));
   const runtime = new QueuedRuntime();
   let session: Awaited<ReturnType<typeof createAgentSession>>['session'] | undefined;
@@ -37,7 +37,7 @@ async function tinySession(run: (session: Awaited<ReturnType<typeof createAgentS
     const filename = path.join(directory, 'agent/extensions/warp.json');
     await mkdir(path.dirname(filename), { recursive: true });
     await writeUmaFixture(path.join(directory, 'model.uma'), { tools: true, thinking: true });
-    await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'tiny-fixture', artifactPath: '../../model.uma', contextWindow: 6144 }] }));
+    await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'tiny-fixture', artifactPath: '../../model.uma', contextWindow }] }));
     const catalog = await readCatalog(filename);
     const settings = SettingsManager.inMemory({ compaction, retry: { enabled: false } });
     const loader = new DefaultResourceLoader({ cwd: directory, agentDir: directory, settingsManager: settings,
@@ -165,6 +165,8 @@ it('sends a tiny window back at most twice per request, only for what it is cert
   registerCompletionGate({ on: ((name: string, registered: Handler) => { if (name === 'agent_before_settle') handler = registered; }) } as never, () => ({ ...model, contextWindow: 6144 }));
   const write = (file: string, content: string) => ({ type: 'message', message: { role: 'assistant', content: [{ type: 'toolCall', id: file, name: 'write', arguments: { path: file, content } }] } });
   const wrote = write('store.py', stubbed), gate = { type: 'custom_message', customType: 'warp-gate' };
+  const cutoffGate = { type: 'custom_message', customType: 'warp-gate-cutoff' };
+  const okResult = (id: string) => ({ type: 'message', message: { role: 'toolResult', toolCallId: id, toolName: 'write', content: [{ type: 'text', text: 'ok' }], isError: false } });
   const done = { type: 'message', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done.' }] } };
   const settle = (entries: unknown[], outcome = 'completed', last: unknown = done) => handler!({ outcome, entries: [] },
     { cwd, model: { provider: 'warp', id: 'tiny' }, sessionManager: { getBranch: () => [{ type: 'message', message: { role: 'user', content: 'Go.' } }, ...entries, last] } });
@@ -173,6 +175,8 @@ it('sends a tiny window back at most twice per request, only for what it is cert
   expect(settle([wrote, gate])?.continue).toBe(true);
   expect(settle([wrote, gate, gate])).toBeUndefined();
   expect(settle([wrote], 'aborted')).toBeUndefined();
+  // Early cut-off recoveries do NOT consume the unfinished-file gate budget, and a successful edit resets cut-off count.
+  expect(settle([cutoffGate, cutoffGate, wrote, okResult('store.py')])?.continue).toBe(true);
   // A STUB comment the session did not write is not its to fill: the same file, edited without writing that line.
   expect(settle([write('store.py', 'def load(path):\n    return []\n')])).toBeUndefined();
   // A file that does not parse is sent back; code that parses and is wrong is the model's to find with its tools.
@@ -187,17 +191,30 @@ it('sends a tiny window back at most twice per request, only for what it is cert
     ...(lost ? { diagnostics: [{ type: 'warp_tool_call_lost', timestamp: 0, details: { outputTokens: lost } }] } : {}) } });
   const sent = settle([wrote], 'completed', cut())!;
   expect(sent).toMatchObject({ continue: true, entries: [{ type: 'compaction', firstKeptEntryId: null, details: { modifiedFiles: ['store.py'] } },
-    { type: 'custom_message', customType: 'warp-gate', content: '[Warp: the work is not finished. On disk:\nstore.py: 1 STUB line left, at 1\nFinish these, then say you are done.]' }] });
+    { type: 'custom_message', customType: 'warp-gate-cutoff', content: '[Warp: the work is not finished. On disk:\nstore.py: 1 STUB line left, at 1\nFinish these, then say you are done.]' }] });
   expect((sent.entries![0] as { summary: string }).summary).toContain('Your last reply was cut off at the window\'s limit before it finished.');
   // One that lost a tool call took no step, whatever is on disk: a first write that did not fit leaves nothing there.
   const retried = settle([], 'completed', cut(1796))!;
   expect(retried).toMatchObject({ continue: true, entries: [{ type: 'compaction', firstKeptEntryId: null },
-    { type: 'custom_message', customType: 'warp-gate', content: '[Warp: the step your last reply was writing did not happen. Take it again, in smaller parts.]' }] });
+    { type: 'custom_message', customType: 'warp-gate-cutoff', content: '[Warp: the step your last reply was writing did not happen. Take it again, in smaller parts.]' }] });
   expect((retried.entries![0] as { summary: string }).summary).toBe('## Requests\n- Go.\nYour last reply was cut off at the window\'s limit while writing a tool call of about 1,796 tokens, and the call was lost: nothing of it was written, and it is not among the steps above. Write less in one call: one part now, and the rest left as STUB lines that say what is planned.');
-  // An answer that ran out of room with nothing unfinished on disk is the answer, and the limit of two holds for all.
+  // An answer that ran out of room with nothing unfinished on disk is the answer, and the limit of two consecutive cut-offs holds.
   expect(settle([], 'completed', cut())).toBeUndefined();
-  expect(settle([gate, gate], 'completed', cut(1796))).toBeUndefined();
+  expect(settle([cutoffGate, cutoffGate], 'completed', cut(1796))).toBeUndefined();
+  // After a successful file change, cut-off recovery is available again.
+  expect(settle([cutoffGate, cutoffGate, wrote, okResult('store.py')], 'completed', cut(1796))?.continue).toBe(true);
   expect(settle([], 'aborted', cut(1796))).toBeUndefined();
+  // In a 16K–32K window, the gate is dormant for clean runs and auto-activates when a cut-off or STUB occurs.
+  let smallHandler: Handler | undefined;
+  registerCompletionGate({ on: ((name: string, registered: Handler) => { if (name === 'agent_before_settle') smallHandler = registered; }) } as never, () => ({ ...model, contextWindow: 24576 }));
+  const settle24k = (entries: unknown[], last: unknown = done) => smallHandler!({ outcome: 'completed', entries: [] },
+    { cwd, model: { provider: 'warp', id: 'small' }, sessionManager: { getBranch: () => [{ type: 'message', message: { role: 'user', content: 'Go.' } }, ...entries, last] } });
+  // Clean 24K run (no STUBs, no cut-off): stays dormant even if a syntax error is present in an unescalated edit.
+  await writeFile(path.join(cwd, 'clean.js'), 'const a = ;\n');
+  expect(settle24k([write('clean.js', 'const a = ;\n')])).toBeUndefined();
+  // 24K run that hits a cut-off reply or wrote a STUB line auto-escalates and continues.
+  expect(settle24k([], cut(2400))?.continue).toBe(true);
+  expect(settle24k([wrote])?.continue).toBe(true);
   await rm(cwd, { recursive: true, force: true });
 });
 
@@ -222,7 +239,7 @@ it('continues a tiny window\'s run from a fresh checkpoint when the limit cut it
   expect(text(after[1])).toContain('[Warp: the work is not finished. On disk:\\napp.js: 1 STUB line left, at 2');
   const branch = session.sessionManager.getBranch();
   expect(branch.filter(entry => entry.type === 'compaction')).toHaveLength(1);
-  expect(branch.filter(entry => entry.type === 'custom_message' && entry.customType === 'warp-gate')).toHaveLength(1);
+  expect(branch.filter(entry => entry.type === 'custom_message' && entry.customType === 'warp-gate-cutoff')).toHaveLength(1);
   expect(await readFile(path.join(directory, 'app.js'), 'utf8')).not.toContain('STUB');
   expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done: update is written.' }] });
 }), 30_000);
@@ -244,7 +261,7 @@ it.each([[0, 'the gate'], [3, 'Pi']] as const)('continues a cut-off run after %i
   expect(requests).toHaveLength(earlier + 4);
   expect(branch.filter(entry => entry.type === 'context_edit')).toHaveLength(1);
   expect(branch.filter(entry => entry.type === 'compaction')).toHaveLength(1);
-  expect(branch.filter(entry => entry.type === 'custom_message' && entry.customType === 'warp-gate')).toHaveLength(by === 'the gate' ? 1 : 0);
+  expect(branch.filter(entry => entry.type === 'custom_message' && entry.customType === 'warp-gate-cutoff')).toHaveLength(by === 'the gate' ? 1 : 0);
   // Either way the next request is a checkpoint that keeps nothing before it and says what happened.
   const after = requests[earlier + 2]!.messages;
   expect(after.map(message => message.role)).toEqual(by === 'the gate' ? ['user', 'user'] : ['user']);
@@ -252,3 +269,42 @@ it.each([[0, 'the gate'], [3, 'Pi']] as const)('continues a cut-off run after %i
   expect(await readFile(path.join(directory, 'app.js'), 'utf8')).not.toContain('STUB');
   expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop' });
 }, { enabled: true, ...compactionSettings(6144) }), 30_000);
+
+it('keeps multiple recent reads together across a tiny-window checkpoint so cross-section edits stay in view', () => tinySession(async (session, runtime, directory) => {
+  const lines = Array.from({ length: 180 }, (_, i) => `const v${i + 1} = ${i + 1}; // line ${i + 1} value definition for cross-section check`);
+  await writeFile(path.join(directory, 'big.js'), `${lines.join('\n')}\n`);
+  runtime.replies = [
+    call('r1', 'read', { path: 'big.js', offset: 1, limit: 25 }),
+    call('r2', 'read', { path: 'big.js', offset: 30, limit: 25 }),
+    call('r3', 'read', { path: 'big.js', offset: 60, limit: 25 }),
+    call('r4', 'read', { path: 'big.js', offset: 90, limit: 25 }),
+    call('r5', 'read', { path: 'big.js', offset: 120, limit: 25 }),
+    call('r6', 'read', { path: 'big.js', offset: 150, limit: 25 }),
+    say('Inspected all sections.'),
+  ];
+  await session.prompt('Inspect big.js across sections.');
+  const checkpointed = runtime.requests.find(req => text(req.messages[0]).includes('## Steps so far'));
+  expect(checkpointed).toBeDefined();
+  // After the checkpoint, at least TWO recent reads stayed together in context (not just the single last read).
+  const keptReads = checkpointed!.messages.filter(m => m.role === 'toolResult');
+  expect(keptReads.length).toBeGreaterThanOrEqual(2);
+  expect(text(checkpointed!.messages[0])).toContain('Below are your last ');
+}), 30_000);
+
+it('leaves a 24K window on stock Pi until an output cut-off or STUB triggers escalation, then recovers and gates', () => tinySession(async (session, runtime, directory) => {
+  const stub = 'function work() { /* STUB: return 42 */ }';
+  runtime.replies = [
+    // Normal 24K reply gets stock Pi prompt (not leanPrompt).
+    call('w1', 'write', { path: 'app.js', content: `const x = 1;\n${stub}\n` }),
+    // Now STUB escalated the 24K session: stopping with the STUB still on disk gets caught by the completion gate.
+    say('All done!'),
+    call('e1', 'edit', { path: 'app.js', edits: [{ oldText: stub, newText: 'function work() { return 42; }' }] }),
+    say('Finished cleanly.'),
+  ];
+  await session.prompt('Write work() in app.js.');
+  expect(runtime.requests).toHaveLength(4);
+  expect(runtime.requests[0]!.systemPrompt).not.toContain(leanPrompt(24576));
+  expect(session.sessionManager.getBranch().filter(e => e.type === 'custom_message' && e.customType === 'warp-gate')).toHaveLength(1);
+  expect(await readFile(path.join(directory, 'app.js'), 'utf8')).toContain('return 42');
+  expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Finished cleanly.' }] });
+}, { enabled: false }, 24576), 30_000);

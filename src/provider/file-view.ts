@@ -41,7 +41,7 @@ function fileBlock(name: string, found: Outline, stubs: Outline['stubs'], detail
   return [
     `${name} (${found.lines} line${found.lines === 1 ? '' : 's'})${found.syntax ? `: ${syntaxPhrase(found.syntax)}` : found.checked ? ': syntax OK' : ''}`,
     ...syntaxQuote(found.syntax),
-    ...shown.map(entry => `${droppable}${entry.nested ? '  ' : ''}${entry.line}: ${detail < 1 && entry.whole ? capped(entry.whole, wholeChars) : capped(entry.text, detail < 2 ? entryChars : shortChars)}`),
+    ...shown.map(entry => `${droppable}${entry.nested ? '  ' : ''}${entry.line}${entry.endLine ? `–${entry.endLine}` : ''}: ${detail < 1 && entry.whole ? capped(entry.whole, wholeChars) : capped(entry.text, detail < 2 ? entryChars : shortChars)}`),
     ...(quoted.length ? [`STUB lines at ${quoted.map(stub => stub.line).join(', ')}, exactly as on disk (each is the whole oldText of an edit):`, ...quoted.map(stub => stub.text)] : []),
     ...(named.length ? [`more STUB lines at ${named.map(stub => stub.line).join(', ')}`] : []),
   ];

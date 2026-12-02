@@ -192,7 +192,7 @@ it('sends a small-window request that extends the last one that request\'s notes
 it('stops reasoning at a third of a small window\'s room and acts on it in a pass without reasoning', async () => {
   const h = harness(declaring), onEvent = vi.fn(), options = { signal: new AbortController().signal, onEvent };
   h.prepareChat.mockResolvedValue({ inputTokens: 2864, outputTokens: 1, contextWindow: 8192, fits: true });
-  // The room is 5,328 tokens, so reasoning stops at 1,776 tokens (5,328 characters).
+  // The room is 5,328 tokens (tiny window: 2.4 chars/token), so reasoning stops at 1,776 tokens (4,262 characters).
   const chunk = 'Plan the parser, the tokens and the particles.\n'.repeat(20);
   h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () { for (let i = 0; i < 20; i++) yield { kind: 'thinking', text: chunk }; })(),
     response: Promise.resolve({ text: '', thinking: chunk.repeat(20), finishReason: 'cancelled', usage: { outputTokens: 4000 } }) }));
@@ -208,7 +208,7 @@ it('stops reasoning at a third of a small window\'s room and acts on it in a pas
   expect(second.reasoning).toBe(false);
   const streamed = onEvent.mock.calls.filter(([event]) => event.type === 'thinking').map(([event]) => event.delta as string);
   const kept = streamed.slice(0, -1).join('');
-  expect(kept.length).toBeGreaterThanOrEqual(5328); expect(kept.length).toBeLessThan(5328 + chunk.length);
+  expect(kept.length).toBeGreaterThanOrEqual(4262); expect(kept.length).toBeLessThan(4262 + chunk.length);
   expect(streamed.at(-1)).toContain('[Warp: reasoning stopped at about 1,776 tokens, a third of the room this 8,192-token window leaves');
   expect(second.messages.at(-1)!.content).toBe(`again\n\n[Your reasoning for this response so far, stopped to leave room for the answer. Act on it now, without reasoning again:\n<reasoning>\n${kept}\n</reasoning>]\n\n`
     + '[Room for this reply: about 5,328 tokens; keep each tool call under about 2,664 tokens (about 200 lines). A call cut off at the limit is lost whole.]');
@@ -255,6 +255,25 @@ it('runs a small-window pass again when the window cut off its tool call, up to 
   const reasoned = await h.runtime.generate({ ...request, tools: [read] }, options);
   expect(reasoned.stopReason).toBe('length'); expect(reasoned.lostTokens).toBeUndefined();
   expect(h.chat).toHaveBeenCalledTimes(1);
+  // Turn-1 failure pattern: pass 0 stops reasoning, pass 1 carries that reasoning and loses its oversized call;
+  // pass 2 must CLEAR the stale reasoning (reclaiming room) instead of re-sending the oversized plan.
+  h.chat.mockClear();
+  const planChunk = 'Write the entire game in one file.\n'.repeat(40);
+  h.chat
+    .mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () { for (let i = 0; i < 10; i++) yield { kind: 'thinking', text: planChunk }; })(),
+      response: Promise.resolve({ text: '', thinking: planChunk.repeat(10), finishReason: 'cancelled', usage: { outputTokens: 2000 } }) }))
+    .mockImplementationOnce(lost)
+    .mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () {})(),
+      response: Promise.resolve({ text: '', thinking: '', toolCalls: [{ id: 'c-small', name: 'read', arguments: { path: 'a.js' } }], finishReason: 'tool_use', usage: { outputTokens: 200 } }) }));
+  const recovered = await h.runtime.generate({ ...request, tools: [read], thinking: 'high' }, options);
+  expect(recovered.stopReason).toBe('toolUse');
+  expect(h.chat).toHaveBeenCalledTimes(3);
+  const pass1Msg = (h.chat.mock.calls[1]![0] as { messages: { content: string }[] }).messages.at(-1)!.content;
+  const pass2Call = h.chat.mock.calls[2]![0] as { reasoning?: boolean; messages: { content: string }[] };
+  expect(pass1Msg).toContain('<reasoning>');
+  expect(pass2Call.messages.at(-1)!.content).not.toContain('<reasoning>');
+  expect(pass2Call.messages.at(-1)!.content).toContain('cut off after 3,047 output tokens');
+  expect(pass2Call.reasoning).toBe(false);
   await h.runtime.dispose();
 });
 

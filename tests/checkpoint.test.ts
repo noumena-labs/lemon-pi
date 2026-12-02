@@ -55,28 +55,36 @@ it('writes the checkpoint of a loop of reads: each repeat marked, the next STUB 
     '[Warp file view, read from disk now]', 'store.py (3 lines)', '1: ITEMS = []',
     'STUB lines at 2, exactly as on disk (each is the whole oldText of an edit):', stub,
     'Next: fill the STUB lines in store.py with edit, a few per call, starting at line 2. A STUB line quoted above is its exact oldText; no read is needed.',
-    'Below is your last step with its result, as it happened. It is done: it is the last step listed, and the file view already includes it. Continue from its result.'].join('\n'));
-  // The last exchange stays as the model made it, so it sees what it just read; the checkpoint says so.
-  expect(checkpoint.firstKeptEntryId).toBe('d');
+    'Below are your last 3 steps with their results, as they happened. They are done: they are the last steps listed, and the file view already includes them. Continue from their results.'].join('\n'));
+  // Up to three recent investigation exchanges stay together when they leave room, so cross-section reads survive together.
+  expect(checkpoint.firstKeptEntryId).toBe('b');
   expect(checkpoint.details).toEqual({ readFiles: ['store.py'], modifiedFiles: ['store.py'] });
 
-  // A read of a sixth of the window that the model reasoned about for 1,000 characters was once dropped at the
-  // checkpoint after it, with 14 like it, over 71 turns of reads. A read stays whatever its size while the reply
-  // keeps its quarter of the window.
+  // A large read steps down gracefully: 3 exchanges, then 2 (leaving a third of the window), then 1 (leaving a quarter), then none.
   const large = (chars: number) => [...entries.slice(0, -1), result('d', 'read', 'x'.repeat(chars))];
-  expect(buildCheckpoint(cwd, large(2460), 6144, 2400).firstKeptEntryId).toBe('d');
-  expect(buildCheckpoint(cwd, large(4000), 6144, 2400).firstKeptEntryId).toBe('d');
+  expect(buildCheckpoint(cwd, large(2460), 6144, 2400).firstKeptEntryId).toBe('b');
+  expect(buildCheckpoint(cwd, large(4000), 6144, 2400).firstKeptEntryId).toBe('c');
+  expect(buildCheckpoint(cwd, large(5500), 6144, 2400).firstKeptEntryId).toBe('d');
   expect(buildCheckpoint(cwd, large(7000), 6144, 2400).firstKeptEntryId).toBeNull();
   expect(buildCheckpoint(cwd, large(7000), 6144, 2400).summary).not.toContain('Below is your last step');
   expect(buildCheckpoint(cwd, entries, 6144).firstKeptEntryId).toBeNull();
+
+  // A tiny-guard refusal ("already above") is kept WITH the read it refers to when both fit, and never kept alone
+  // without that read (preventing a checkpoint from telling the model lines are "above" right after evicting them).
+  const readThenRefused = [user('ask', 'Read store.py.'), ...exchange('r1', 'read', top, 'y'.repeat(1800)),
+    ...exchange('r2', 'read', top, '[Warp: lines 1–54 of store.py are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]', true)];
+  expect(buildCheckpoint(cwd, readThenRefused, 6144, 2400).firstKeptEntryId).toBe('r1');
+  const hugeReadThenRefused = [user('ask', 'Read store.py.'), ...exchange('r1', 'read', top, 'y'.repeat(6500)),
+    ...exchange('r2', 'read', top, '[Warp: lines 1–54 of store.py are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]', true)];
+  expect(buildCheckpoint(cwd, hugeReadThenRefused, 6144, 2400).firstKeptEntryId).toBeNull();
   // An exchange that only changed files stays within a fifth of the window: the view holds what it did, and the next
-  // edit needs the room. One Warp answered, or that failed, stays like a read.
+  // edit needs the room. One Warp answered, or that failed, stays together with its preceding reads when they fit.
   const edit = (chars: number, said = 'Successfully replaced 1 block(s) in store.py.\n[Warp check of store.py: 3 lines; 1 STUB line left, at 2.]', isError = false) =>
     buildCheckpoint(cwd, [...entries, ...exchange('e', 'edit', { path: 'store.py', edits: [{ oldText: 'x', newText: 'y'.repeat(chars) }] }, said, isError)], 6144, 2400).firstKeptEntryId;
   expect(edit(600)).toBe('e');
   expect(edit(3000)).toBeNull();
-  expect(edit(3000, 'Successfully replaced 1 block(s) in store.py.\n[Warp: applied only edits[0]. In store.py, edits[1] matched nothing exactly; the closest lines are 1–1:\nITEMS = []]')).toBe('e');
-  expect(edit(3000, 'Could not find the exact text in store.py.', true)).toBe('e');
+  expect(edit(3000, 'Successfully replaced 1 block(s) in store.py.\n[Warp: applied only edits[0]. In store.py, edits[1] matched nothing exactly; the closest lines are 1–1:\nITEMS = []]')).toBe('c');
+  expect(edit(3000, 'Could not find the exact text in store.py.', true)).toBe('c');
   // A final answer is not an exchange to keep.
   expect(buildCheckpoint(cwd, [...entries, entry('done', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done.' }], timestamp: 0 })], 6144, 2400).firstKeptEntryId).toBeNull();
 
@@ -95,7 +103,7 @@ it('writes the checkpoint of a loop of reads: each repeat marked, the next STUB 
   await writeFile(join(cwd, 'store.py'), 'ITEMS = []\ndef save(path, items):\n    dump(items)\n');
   const edited = buildCheckpoint(cwd, [...entries, ...exchange('e', 'edit', { path: 'store.py', edits: [{ oldText: stub, newText: 'def save(path, items):\n    dump(items)' }] }), ...exchange('f', 'read', top)], 6144, 2400);
   expect(edited.summary).toContain('6. edit store.py: replaced "def save(path, items):  # STUB: write the items…" (2 lines now)\n7. read store.py lines 1–54\n');
-  expect(edited.summary.endsWith('2: def save(path, items):\nBelow is your last step with its result, as it happened. It is done: it is the last step listed, and the file view already includes it. Continue from its result.')).toBe(true);
+  expect(edited.summary.endsWith('2–3: def save(path, items):\nBelow is your last step with its result, as it happened. It is done: it is the last step listed, and the file view already includes it. Continue from its result.')).toBe(true);
   // A failed edit changed nothing.
   const failed = buildCheckpoint(cwd, [...entries, ...exchange('e', 'edit', { path: 'store.py', edits: [{ oldText: 'nope', newText: 'x' }] }, 'Could not find the exact text in store.py.', true)], 6144, 2400);
   expect(failed.summary).toContain('6. edit store.py: replaced "nope" (1 line now) → failed: Could not find the exact text in store.py.');
@@ -127,6 +135,25 @@ it('keeps a checkpoint to its share: older steps and later requests give way, th
   expect(Number(first)).toBe(Number(earlier) + 1);
   expect(checkpoint).toContain('\n40. edit app.js: replaced part39 ');
   expect(checkpoint.endsWith('[Warp file view, read from disk now]\napp.js (300 lines): syntax OK\nNext: fill the STUB lines in app.js.')).toBe(true);
-  // With no room at all the latest three steps are still listed.
+  // With no room at all the latest three steps are still listed (with long step lines capped).
   expect(renderCheckpoint(parts, 100)).toMatch(/\(37 earlier steps not listed\)\n38\. [^\n]+\n39\. [^\n]+\n40\. /);
+});
+
+it('calibrates checkpointDue from measured Warp usage on dense code and keeps checkpoint length bounded with keptNote', async () => {
+  // Dense code tokenizes around 2.0 chars/token: 4,000 prior chars measured 2,060 tokens (2,000 after 60 slack).
+  const dense = [
+    { role: 'user', content: 'x'.repeat(2000), timestamp: 0 },
+    { role: 'assistant', content: [{ type: 'toolCall', id: 'c', name: 'read', arguments: { path: 'a.js' } }], usage: { input: 1060, cacheRead: 1000, output: 20 }, timestamp: 0 },
+    { role: 'toolResult', toolCallId: 'c', toolName: 'read', content: [{ type: 'text', text: 'y'.repeat(5300) }], isError: false, timestamp: 0 },
+  ] as never;
+  // At 2.4 chars/token (9,350 / 2.4 + 60 = 3,956) this would NOT trigger; calibrated at 2.0 (9,350 / 2.0 + 60 = 4,735) it DOES.
+  expect(checkpointDue(dense, 2000, 6144, 2.4)).toBe(false);
+  expect(checkpointDue(dense, 2000, 6144)).toBe(true);
+  const cwd = await mkdtemp(join(tmpdir(), 'warp-budget-'));
+  await writeFile(join(cwd, 'big.js'), Array.from({ length: 40 }, (_, i) => `function f${i}(a, b) {\n  return a + b + ${i};\n}`).join('\n') + '\n');
+  const entries = [user('ask', 'Build big.js cleanly.'), ...exchange('w', 'write', { path: 'big.js', content: 'x' }), ...exchange('r', 'read', { path: 'big.js', offset: 1, limit: 20 }, 'ok')];
+  const cp = buildCheckpoint(cwd, entries, 6144, 2400);
+  // Accounting for keptNote before sizing the view prevents the checkpoint from blowing past its fifth-of-window budget (~2,949 chars).
+  expect(cp.summary.length).toBeLessThanOrEqual(2949);
+  await rm(cwd, { recursive: true, force: true });
 });

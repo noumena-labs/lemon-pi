@@ -5,24 +5,25 @@ import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 
 /**
  * A small window cannot hold the file a task is working on, so Warp shows the model an outline of it: the lines that
- * define something, each with its number, and the lines still to fill. Every line is quoted from the file as it is on
- * disk, in any language; nothing is inferred from it, so nothing Warp says about a file can be false. A rule that
- * misses costs one line too many or too few (docs/CONTEXT_RECOVERY.md, "Outline").
+ * define something, each with its number (and span when multi-line), and the lines still to fill. Every line is quoted
+ * from the file as it is on disk, in any language; nothing is inferred from it, so nothing Warp says about a file can
+ * be false. A rule that misses costs one line too many or too few (docs/CONTEXT_RECOVERY.md, "Outline").
  */
 
 export interface Outline {
   lines: number;
-  /** Whether Warp compiled the file: only JavaScript it can be certain about. */
+  /** Whether Warp compiled or validated the file: JavaScript it can be certain about, or JSON. */
   checked: boolean;
   /** The first syntax error of a checked file, with the line it is on as that line is on disk. */
   syntax?: { line?: number; message: string; text?: string };
   /** The lines marked STUB, whole, as an edit's oldText needs them. */
   stubs: { line: number; text: string }[];
   /**
-   * The lines that define something. `value` marks a top-level name given a value; `whole` is such a value's literal
-   * on one line when it closes within a few lines, so the fields of a shared object show. `nested` marks an indented line.
+   * The lines that define something. `endLine` is the 1-based closing line of a multi-line definition when structurally
+   * clear. `value` marks a top-level name given a value; `whole` is such a value's literal on one line when it closes
+   * within a few lines, so the fields of a shared object show. `nested` marks an indented line.
    */
-  entries: { line: number; text: string; nested: boolean; value: boolean; whole?: string }[];
+  entries: { line: number; endLine?: number; text: string; nested: boolean; value: boolean; whole?: string }[];
 }
 
 /** The word that marks a line as still to fill. */
@@ -31,6 +32,8 @@ export const stubMark = /\bSTUB\b/;
 const outlineBytes = 400_000;
 /** Lines within which a top-level value's literal must close to be shown on one line. */
 const literalLines = 12;
+/** Single-line definitions longer than this collapse to their signature header up to `{` so inline bodies do not crowd the view. */
+const compactHeaderChars = 100;
 /** STUB lines a phrase names by their line, and characters of a quoted line. */
 const stubsNamed = 12, quotedChars = 160;
 
@@ -45,6 +48,17 @@ const assignment = /^(?:(?:export|declare|pub|public|private|static|final|const|
 const comment = /^(?:\/\/|\/\*|\*|#|--|<!--|"""|''')/;
 const markdown = /\.(?:md|mdx|markdown)$/i;
 
+/** Leading indentation width of `line`, counting a tab as four spaces. */
+function indentOf(line: string): number {
+  let width = 0;
+  for (const char of line) {
+    if (char === ' ') width++;
+    else if (char === '\t') width += 4;
+    else break;
+  }
+  return width;
+}
+
 /** How many more brackets `line` opens than it closes. */
 function opened(line: string): number {
   let depth = 0;
@@ -52,54 +66,158 @@ function opened(line: string): number {
   return depth;
 }
 
-/** The scripts of a file that Warp can compile as JavaScript and be right about, with the line each starts on. */
-function scripts(file: string, text: string): { code: string; line: number }[] {
-  if (/\.c?js$/i.test(file)) return /^\s*(?:import|export)\b/m.test(text) ? [] : [{ code: text, line: 1 }];
+/** Net `{` minus `}` on `line`, ignoring simple single/double/template strings and `//` line comments. */
+function braceDelta(line: string): { delta: number; hasOpen: boolean } {
+  let delta = 0, hasOpen = false, quote: string | undefined, escape = false;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (quote) {
+      if (escape) { escape = false; continue; }
+      if (ch === '\\') { escape = true; continue; }
+      if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === '/' && line[i + 1] === '/') break;
+    if (ch === '\'' || ch === '"' || ch === '`') { quote = ch; continue; }
+    if (ch === '{') { delta++; hasOpen = true; }
+    else if (ch === '}') delta--;
+  }
+  return { delta, hasOpen };
+}
+
+/** 1-based closing line of a multi-line definition starting at 0-based `start`, or undefined for single-line / ambiguous blocks. */
+function definitionEnd(lines: readonly string[], start: number): number | undefined {
+  const line = lines[start]!, body = line.trim();
+  const first = braceDelta(line);
+  if (first.hasOpen) {
+    if (first.delta <= 0) return undefined;
+    let depth = first.delta;
+    for (let at = start + 1; at < lines.length; at++) {
+      depth += braceDelta(lines[at]!).delta;
+      if (depth <= 0) return at + 1;
+    }
+    return undefined;
+  }
+  // Indentation-delimited block (e.g. Python `def ...:` / `class ...:`): strip trailing `#` comment before checking `:`.
+  if (!/:(?:\s*#.*)?$/.test(body)) return undefined;
+  const base = indentOf(line);
+  let last = start;
+  for (let at = start + 1; at < lines.length; at++) {
+    const trimmed = lines[at]!.trim();
+    if (!trimmed) continue;
+    if (indentOf(lines[at]!) <= base) break;
+    last = at;
+  }
+  return last > start ? last + 1 : undefined;
+}
+
+/** For a huge minified single-line definition (`> compactHeaderChars`), keep only its signature up to `{`. */
+function compactDefinition(body: string): string {
+  if (body.length <= compactHeaderChars) return body;
+  const brace = body.indexOf('{');
+  if (brace > 0 && brace < compactHeaderChars - 4) return `${body.slice(0, brace + 1)} …`;
+  return body;
+}
+
+interface ScriptPart { code: string; line: number; endLine: number; baseIndent: number }
+
+/** The scripts of a file that Warp can compile as JavaScript and be right about, with line span and base indentation. */
+function scripts(file: string, text: string): ScriptPart[] {
+  if (/\.c?js$/i.test(file)) {
+    if (/^\s*(?:import|export)\b/m.test(text)) return [];
+    return [{ code: text, line: 1, endLine: text.split('\n').length, baseIndent: 0 }];
+  }
   if (!/\.html?$/i.test(file)) return [];
   return [...text.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
     .filter(match => !/\bsrc\s*=/i.test(match[1]!) && (!/\btype\s*=/i.test(match[1]!) || /\btype\s*=\s*["']?(?:text|application)\/(?:java|ecma)script["']?/i.test(match[1]!)) && !/^\s*(?:import|export)\b/m.test(match[2]!))
-    .map(match => ({ code: match[2]!, line: text.slice(0, match.index! + match[0].indexOf('>') + 1).split('\n').length }));
+    .map(match => {
+      const code = match[2]!;
+      const start = text.slice(0, match.index! + match[0].indexOf('>') + 1).split('\n').length;
+      const codeLines = code.split('\n').map(l => l.replace(/\r$/, ''));
+      // Lines after the opening `<script>` tag determine the script's top-level indentation in an indented HTML file.
+      const indents = codeLines.slice(1).filter(l => l.trim() && !l.trim().startsWith('</script')).map(indentOf);
+      const baseIndent = indents.length ? Math.min(...indents) : 0;
+      return { code, line: start, endLine: start + codeLines.length - 1, baseIndent };
+    });
+}
+
+function compilePart(code: string, line: number): { line?: number; message: string } | undefined {
+  try { new vm.Script(code); return undefined; } catch (error) {
+    const message = (error as Error).message;
+    if (/await is only valid|Illegal return|Cannot use import|import\.meta|Unexpected token 'export'/.test(message)) return undefined;
+    const at = /:(\d+)\s*$/m.exec(String((error as Error).stack).split('\n')[0] ?? '');
+    return { ...(at ? { line: line + Number(at[1]) - 1 } : {}), message };
+  }
 }
 
 /** The first syntax error among `parts`. An error that only a module or a function body explains is not one. */
-function syntaxError(parts: readonly { code: string; line: number }[]): Outline['syntax'] {
+function syntaxError(parts: readonly ScriptPart[]): Outline['syntax'] {
   for (const { code, line } of parts) {
-    try { new vm.Script(code); } catch (error) {
-      const message = (error as Error).message;
-      if (/await is only valid|Illegal return|Cannot use import|import\.meta|Unexpected token 'export'/.test(message)) continue;
-      const at = /:(\d+)\s*$/m.exec(String((error as Error).stack).split('\n')[0] ?? '');
-      return { ...(at ? { line: line + Number(at[1]) - 1 } : {}), message };
+    const first = compilePart(code, line);
+    if (!first) continue;
+    // A bare (uncommented) STUB line fails parsing first and would otherwise hide a real syntax error later in the file.
+    if (first.line !== undefined) {
+      const codeLines = code.split('\n');
+      const local = codeLines[first.line - line];
+      if (local && stubMark.test(local) && !comment.test(local.trim())) {
+        const masked = codeLines.map(part => stubMark.test(part) && !comment.test(part.trim()) ? '/* STUB */' : part).join('\n');
+        const real = compilePart(masked, line);
+        if (real) return real;
+      }
     }
+    return first;
   }
   return undefined;
+}
+
+/** Validates JSON files with zero false positives. */
+function jsonSyntaxError(text: string): Outline['syntax'] {
+  try { JSON.parse(text); return undefined; } catch (error) {
+    const message = (error as Error).message;
+    const lineMatch = /\bline\s+(\d+)\b/i.exec(message);
+    if (lineMatch) return { line: Number(lineMatch[1]), message };
+    const posMatch = /\bposition\s+(\d+)\b/i.exec(message);
+    if (posMatch) return { line: text.slice(0, Number(posMatch[1])).split('\n').length, message };
+    return { message };
+  }
 }
 
 /** The outline of a file's text. */
 export function outline(file: string, text: string): Outline {
   const lines = text.split('\n').map(line => line.replace(/\r$/, ''));
   if (lines.at(-1) === '') lines.pop();
-  const parts = scripts(file, text), syntax = syntaxError(parts), at = syntax?.line ? lines[syntax.line - 1] : undefined;
-  const result: Outline = { lines: lines.length, checked: parts.length > 0, ...(syntax ? { syntax: { ...syntax, ...(at?.trim() ? { text: at } : {}) } } : {}), stubs: [], entries: [] };
+  const isJson = /\.json$/i.test(file);
+  const parts = isJson ? [] : scripts(file, text);
+  const syntax = isJson ? jsonSyntaxError(text) : syntaxError(parts);
+  const at = syntax?.line ? lines[syntax.line - 1] : undefined;
+  const result: Outline = { lines: lines.length, checked: isJson || parts.length > 0, ...(syntax ? { syntax: { ...syntax, ...(at?.trim() ? { text: at } : {}) } } : {}), stubs: [], entries: [] };
   const prose = markdown.test(file);
   let fenced = false, skipTo = 0;
   for (const [index, line] of lines.entries()) {
-    const body = line.trim(), nested = line.length > line.trimStart().length;
-    if (stubMark.test(line)) { result.stubs.push({ line: index + 1, text: line }); continue; }
+    const lineNo = index + 1;
+    const body = line.trim();
+    const script = parts.find(part => part.baseIndent > 0 && lineNo >= part.line && lineNo <= part.endLine);
+    const nested = indentOf(line) > (script?.baseIndent ?? 0);
+    if (stubMark.test(line)) { result.stubs.push({ line: lineNo, text: line }); continue; }
     if (!body || index < skipTo) continue;
     if (prose) {
       if (body.startsWith('```') || body.startsWith('~~~')) fenced = !fenced;
-      else if (!fenced && /^#{1,6}\s+\S/.test(body)) result.entries.push({ line: index + 1, text: body, nested: false, value: false });
+      else if (!fenced && /^#{1,6}\s+\S/.test(body)) result.entries.push({ line: lineNo, text: body, nested: false, value: false });
       continue;
     }
     if (comment.test(body)) continue;
-    if (definition.test(body) || (signature.test(body) && !control.has(signature.exec(body)![1]!))) { result.entries.push({ line: index + 1, text: body, nested, value: false }); continue; }
+    if (definition.test(body) || (signature.test(body) && !control.has(signature.exec(body)![1]!))) {
+      const endLine = definitionEnd(lines, index);
+      result.entries.push({ line: lineNo, ...(endLine ? { endLine } : {}), text: endLine ? body : compactDefinition(body), nested, value: false });
+      continue;
+    }
     if (nested || !assignment.test(body)) continue;
     // A literal that closes within a few lines is shown whole: the fields of a shared object are what parts written apart must agree on.
     let depth = opened(body), end = index;
     while (depth > 0 && end + 1 < lines.length && end - index < literalLines) depth += opened(lines[++end]!);
     const whole = end > index && depth <= 0 ? lines.slice(index, end + 1).map(part => part.trim()).join(' ') : undefined;
     if (whole) skipTo = end + 1;
-    result.entries.push({ line: index + 1, text: body, nested: false, value: true, ...(whole ? { whole } : {}) });
+    result.entries.push({ line: lineNo, text: body, nested: false, value: true, ...(whole ? { whole } : {}) });
   }
   return result;
 }
@@ -136,8 +254,19 @@ export function writtenStubs(entries: readonly SessionEntry[], also: readonly un
 /** The stubs of an outline that the session wrote. */
 export const stubsLeft = (found: Outline, written: ReadonlySet<string>) => found.stubs.filter(stub => written.has(stub.text.trim()));
 
-/** `text` within `chars`, ending in an ellipsis when it was cut. */
-export const capped = (text: string, chars: number) => text.length > chars ? `${text.slice(0, chars - 1)}…` : text;
+/**
+ * `text` within `chars`, ending in an ellipsis when it was cut. Never splits an identifier in half (which once turned
+ * `else` into `els…` and sent a model grepping for a nonexistent `els` object).
+ */
+export function capped(text: string, chars: number): string {
+  if (text.length <= chars) return text;
+  let cut = text.slice(0, chars - 1);
+  if (/[\w$]$/.test(cut) && /^[\w$]/.test(text.slice(chars - 1))) {
+    const trimmed = cut.replace(/[\w$]+$/, '');
+    if (trimmed.trim() && cut.length - trimmed.length <= 24) cut = trimmed;
+  }
+  return `${cut}…`;
+}
 
 /** How many stubs are left and where, naming the first `stubsNamed` by line. */
 export const stubsPhrase = (stubs: Outline['stubs']) => `${stubs.length} STUB line${stubs.length === 1 ? '' : 's'} left, at ${stubs.slice(0, stubsNamed).map(stub => stub.line).join(', ')}${stubs.length > stubsNamed ? ', …' : ''}`;

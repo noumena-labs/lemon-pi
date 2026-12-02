@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { fitOutput, linesThatFit, registerTinyGuards, sameRuns, turnChars } from '../src/provider/tiny-guard.js';
+import { fitOutput, linesThatFit, readChars, registerTinyGuards, sameRuns, turnChars } from '../src/provider/tiny-guard.js';
 import { model } from './fixtures.js';
 
 type Handler = (event: Record<string, unknown>, ctx: unknown) => { block?: boolean; reason?: string; content?: { type: string; text: string }[] } | undefined;
@@ -10,7 +10,7 @@ type Handler = (event: Record<string, unknown>, ctx: unknown) => { block?: boole
 /** The guards registered for a 6,144-token and a 65,536-token model, with the request's messages and the session's entries to set. */
 function guards(cwd: string) {
   const handlers = new Map<string, Handler>();
-  const models: Record<string, typeof model> = { tiny: { ...model, id: 'tiny', contextWindow: 6144 }, large: { ...model, id: 'large', contextWindow: 65536 } };
+  const models: Record<string, typeof model> = { tiny: { ...model, id: 'tiny', contextWindow: 6144 }, small: { ...model, id: 'small', contextWindow: 24576 }, large: { ...model, id: 'large', contextWindow: 65536 } };
   registerTinyGuards({ on: ((name: string, handler: Handler) => handlers.set(name, handler)) } as never, id => models[id]);
   const state = { messages: [] as unknown[], entries: [] as unknown[] };
   const ctx = (id = 'tiny', provider = 'warp') => ({ cwd, model: { provider, id }, sessionManager: { buildSessionProjection: () => ({ messages: state.messages }), getBranch: () => state.entries } });
@@ -37,32 +37,40 @@ it('counts the whole lines that fit and cuts other output to them', () => {
   expect(fitOutput(`${'x'.repeat(900)}\nFAILED (errors=1)`, 600)).toBe(`${'x'.repeat(300)}\n[Warp: part of this output left out here; this window holds no more of one step's output.]\nFAILED (errors=1)`);
 });
 
-it('returns the lines of a read that fit a sixth of a tiny window, across the reads of one turn', async () => {
+it('returns the lines of a read that fit an eighth of a tiny window, across the reads of one turn', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'warp-guard-'));
   await writeFile(join(cwd, 'big.js'), `${numbered(100).join('\r\n')}\r\n`);
   await writeFile(join(cwd, 'small.js'), 'const a = 1;\nconst b = 2;\n');
   const g = guards(cwd);
   expect(turnChars(6144)).toBe(2457);
-  // 61 characters a line: 40 lines fit, and Pi's read says where the rest starts.
+  expect(readChars(6144)).toBe(1843);
+  // 61 characters a line: 30 lines fit an eighth of the window so two reads fit together between checkpoints.
   const first: Record<string, unknown> = { path: 'big.js' };
   expect(g.call('read', first)).toBeUndefined();
-  expect(first).toEqual({ path: 'big.js', limit: 40 });
+  expect(first).toEqual({ path: 'big.js', limit: 30 });
   // A second read in the same turn has nothing left to fit in.
-  const second: Record<string, unknown> = { path: 'big.js', offset: 41 };
-  expect(g.call('read', second)).toEqual({ block: true, reason: '[Warp: this step\'s reads already fill what the window holds of one step. Read big.js from line 41 in your next step.]' });
+  const second: Record<string, unknown> = { path: 'big.js', offset: 31 };
+  expect(g.call('read', second)).toEqual({ block: true, reason: '[Warp: this step\'s reads already fill what the window holds of one step. Read big.js from line 31 in your next step.]' });
   g.turn();
   expect(g.call('read', second)).toBeUndefined();
-  expect(second).toEqual({ path: 'big.js', offset: 41, limit: 40 });
+  expect(second).toEqual({ path: 'big.js', offset: 31, limit: 30 });
   g.turn();
   // A read that asks for less, a whole short file and a missing file are left as asked.
   const few: Record<string, unknown> = { path: 'big.js', offset: 90, limit: 5 }, short: Record<string, unknown> = { path: 'small.js' }, missing: Record<string, unknown> = { path: 'none.js' };
   for (const input of [few, short, missing]) expect(g.call('read', input)).toBeUndefined();
   expect([few, short, missing]).toEqual([{ path: 'big.js', offset: 90, limit: 5 }, { path: 'small.js' }, { path: 'none.js' }]);
-  // Other models and providers are untouched.
+  // Other models (large, unescalated 16K–32K) and providers are untouched.
   g.turn();
-  const large: Record<string, unknown> = { path: 'big.js' }, other: Record<string, unknown> = { path: 'big.js' };
-  expect(g.call('read', large, 'large')).toBeUndefined(); expect(g.call('read', other, 'tiny', 'openai')).toBeUndefined();
-  expect([large, other]).toEqual([{ path: 'big.js' }, { path: 'big.js' }]);
+  const large: Record<string, unknown> = { path: 'big.js' }, small: Record<string, unknown> = { path: 'big.js' }, other: Record<string, unknown> = { path: 'big.js' };
+  expect(g.call('read', large, 'large')).toBeUndefined(); expect(g.call('read', small, 'small')).toBeUndefined(); expect(g.call('read', other, 'tiny', 'openai')).toBeUndefined();
+  expect([large, small, other]).toEqual([{ path: 'big.js' }, { path: 'big.js' }, { path: 'big.js' }]);
+  // Once a 16K–32K session escalates (e.g. after a length stop), guards activate scaled to its 24K window.
+  g.turn();
+  g.state.entries = [{ type: 'message', message: { role: 'user', content: 'go' } }, { type: 'message', message: { role: 'assistant', stopReason: 'length', content: [] } }];
+  await writeFile(join(cwd, 'huge.js'), `${numbered(200).join('\n')}\n`);
+  const escalated: Record<string, unknown> = { path: 'huge.js' };
+  expect(g.call('read', escalated, 'small')).toBeUndefined();
+  expect(escalated.limit).toBe(120);
   await rm(cwd, { recursive: true, force: true });
 });
 
@@ -70,7 +78,7 @@ it('refuses once a read of lines the request already holds, and lets it through 
   const cwd = await mkdtemp(join(tmpdir(), 'warp-guard-'));
   await writeFile(join(cwd, 'big.js'), `${numbered(100).join('\n')}\n`);
   const g = guards(cwd);
-  const earlier = `${numbered(40).join('\n')}\n\n[60 more lines in file. Use offset=41 to continue.]`;
+  const earlier = `${numbered(30).join('\n')}\n\n[70 more lines in file. Use offset=31 to continue.]`;
   const again = () => g.call('read', { path: 'big.js', offset: 1, limit: 54 });
   // The same text in some other result is no read of these lines: a command's output, or a read of another file.
   g.state.messages = [asked('big.js', 'b', 'bash'), read(earlier, 'b'), asked('copy.js', 'c'), read(earlier, 'c')];
@@ -80,10 +88,10 @@ it('refuses once a read of lines the request already holds, and lets it through 
   g.state.messages = [asked('big.js'), read(earlier)];
   expect(g.call('read', { path: 'big.js', offset: 1, limit: 2 })).toBeUndefined();
   g.turn();
-  expect(again()).toEqual({ block: true, reason: '[Warp: lines 1–40 of big.js are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]' });
+  expect(again()).toEqual({ block: true, reason: '[Warp: lines 1–30 of big.js are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]' });
   // Other lines pass; so does the same read asked a second time, since the model insists.
   g.turn();
-  expect(g.call('read', { path: 'big.js', offset: 41 })).toBeUndefined();
+  expect(g.call('read', { path: 'big.js', offset: 31 })).toBeUndefined();
   g.turn();
   expect(again()).toBeUndefined();
   // It is refused again the next time round, and not once the file differs from what was read.
@@ -112,6 +120,10 @@ it('cuts other tools\' output to the turn\'s share, and refuses code that copies
   expect(g.result('bash', output)!.content![0]!.text).toBe(cut);
   g.turn();
   for (const untouched of [g.result('bash', 'ok'), g.result('read', output), g.result('write', output), g.result('edit', output), g.result('bash', output, 'large')]) expect(untouched).toBeUndefined();
+  // A single huge minified line in a read (which `linesThatFit` cannot split by line count) IS bounded cleanly.
+  const minifiedRead = g.result('read', `function draw(){${'x'.repeat(3200)}}`)!.content![0]!.text;
+  expect(minifiedRead).toContain('a single line in this read is too long to fit this window');
+  expect(minifiedRead.length).toBeLessThan(2400);
 
   const refused = { block: true, reason: '[Warp: text starting [Warp is a note from Warp, not code. Write the real code.]' };
   expect(g.call('write', { path: 'game.js', content: '[Warp check of game.js: 5 lines; syntax OK.]' })).toEqual(refused);

@@ -7,7 +7,7 @@ import { namedEffort } from './uma.js';
 import { createClient, gpuInfo, loadSipp, memoryBreakdown, sessionFixes, warpRuntimeConfig, type GpuInfo, type SippNative } from './sipp.js';
 import { assertWeightsFit } from './fitting.js';
 import { diagnosticTrace } from '../telemetry/trace.js';
-import { charsPerToken, lostCall, reducedReasoning, smallWindow, tinyWindow } from '../provider/small-window.js';
+import { charsPerToken, lostCall, reducedReasoning, smallWindow, tinyCharsPerToken, tinyWindow } from '../provider/small-window.js';
 export type SippModule = Pick<SippNative, 'SippClient' | 'Endpoint' | 'getActiveBackend' | 'backendObservabilityJson' | 'warpDeviceBudget'>;
 /** What a runtime reports to its owner: the window a load fitted, for a configuration whose window was pending. */
 export interface WarpRuntimeHooks { onFitted?(contextWindow: number): void }
@@ -315,21 +315,33 @@ export class SippWarpRuntime implements WarpRuntime {
       // call the window cut off, which Sipp drops, runs again asking for a smaller part. Pi sees one response; its
       // usage is the last pass's, the context that pass ended with.
       const reduced = reducedReasoning(this.capabilities, request.thinking);
+      const reasoningChars = tinyWindow(window) ? tinyCharsPerToken : charsPerToken;
       for (let pass = 0; ; pass++) {
-        const base = pass === 0 || !reduced ? fitted : { ...this.chatInput({ ...request, thinking: reduced.level }), messages: fitted.messages };
+        const canStopReasoning = pass < smallWindowPasses - 1;
+        const replanning = carried.lostTokens !== undefined && carried.reasoning === undefined;
+        const base = pass === 0 || !reduced || (replanning && canStopReasoning)
+          ? fitted : { ...this.chatInput({ ...request, thinking: reduced.level }), messages: fitted.messages };
         if (pass > 0) room = Math.max(1, await measure(base));
-        const reasoningBudget = pass === 0 && reduced ? Math.floor(room / reasoningShare) : undefined;
+        const reasoningBudget = canStopReasoning && reduced
+          ? (pass === 0 ? Math.floor(room / reasoningShare) : replanning ? Math.floor(room / (reasoningShare * 2)) : undefined)
+          : undefined;
         const chat = withOutputLimit(base, room, window, carried);
         this.sent = { history: input.messages, chat };
-        const run = await this.complete(chat, limit(room), request.temperature, guard, onEvent, traceId, reasoningBudget);
+        const run = await this.complete(chat, limit(room), request.temperature, guard, onEvent, traceId, reasoningBudget, reasoningChars);
         if (pass === smallWindowPasses - 1 || (!run.reasoningStopped && !run.lostTokens)) {
           if (key) this.remember(key, run.calls);
           return run.result;
         }
-        if (run.thinking) carried.reasoning = (carried.reasoning ? `${carried.reasoning}\n` : '') + run.thinking;
-        if (run.lostTokens) { carried.lostTokens = run.lostTokens; carried.lost = (carried.lost ?? 0) + 1; }
+        if (run.lostTokens) {
+          // The prior plan led to an oversized call that did not fit; drop it so the retry reclaims room and plans smaller.
+          carried.reasoning = undefined;
+          carried.lostTokens = run.lostTokens;
+          carried.lost = (carried.lost ?? 0) + 1;
+        } else if (run.thinking) {
+          carried.reasoning = (carried.reasoning ? `${carried.reasoning}\n` : '') + run.thinking;
+        }
         onEvent({ type: 'thinking', delta: run.reasoningStopped
-          ? `\n\n[Warp: reasoning stopped at about ${count(reasoningBudget!)} tokens, a third of the room this ${count(window)}-token window leaves, so the answer fits.]\n`
+          ? `\n\n[Warp: reasoning stopped at about ${count(reasoningBudget!)} tokens, ${pass === 0 ? 'a third' : 'a sixth'} of the room this ${count(window)}-token window leaves, so the answer fits.]\n`
           : `\n\n[Warp: a tool call of about ${count(run.lostTokens)} tokens did not fit this ${count(window)}-token window and was lost; writing it again in a smaller part.]\n` });
       }
     } catch (error) {
@@ -365,7 +377,7 @@ export class SippWarpRuntime implements WarpRuntime {
    * answer is stopped there.
    */
   private async complete(input: ReturnType<SippWarpRuntime['chatInput']>, maxTokens: number, temperature: number | undefined, guard: () => void,
-    onEvent: Parameters<WarpRuntime['generate']>[1]['onEvent'], traceId: string | undefined, reasoningBudget?: number): Promise<Pass> {
+    onEvent: Parameters<WarpRuntime['generate']>[1]['onEvent'], traceId: string | undefined, reasoningBudget?: number, reasoningChars = charsPerToken): Promise<Pass> {
     const options = { emitTokens: true, maxTokens, temperature };
     diagnosticTrace('sipp-request', { configuration: this.configuration, request: { input, options } }, traceId);
     const run = this.client!.chat(input, { ...options, endpoint: this.endpoint });
@@ -379,7 +391,7 @@ export class SippWarpRuntime implements WarpRuntime {
       if (!batch.text) continue;
       if (batch.kind === 'thinking') { thinking += batch.text; onEvent({ type: 'thinking', delta: batch.text }); }
       else { text += batch.text; onEvent({ type: 'text', delta: batch.text }); }
-      if (reasoningBudget !== undefined && !text && thinking.length >= reasoningBudget * charsPerToken) { reasoningStopped = true; break; }
+      if (reasoningBudget !== undefined && !text && thinking.length >= reasoningBudget * reasoningChars) { reasoningStopped = true; break; }
     }
     if (reasoningStopped) {
       run.cancel('caller_cancelled');

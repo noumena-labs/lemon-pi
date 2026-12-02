@@ -3,7 +3,7 @@ import { basename, resolve } from 'node:path';
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import type { WarpModel } from '../runtime/types.js';
 import { capped, pathOutline, stubMark, stubsLeft, stubsPhrase, syntaxPhrase, syntaxQuote, writtenStubs } from './outline.js';
-import { smallWindow, tinyWindow } from './small-window.js';
+import { smallWindow, smallWindowEscalated } from './small-window.js';
 
 /**
  * In a small window a file is written in parts and edited from memory. After each write and edit Warp states what it
@@ -97,7 +97,8 @@ export function registerFileCheck(pi: Pick<ExtensionAPI, 'on'>, model: (id: stri
     if (event.toolName !== 'edit' || ctx.model?.provider !== 'warp') return;
     const configured = model(ctx.model.id), input = event.input as { path?: unknown; file_path?: unknown; edits?: unknown };
     const file = input.path ?? input.file_path;
-    if (!configured || !tinyWindow(configured.contextWindow) || typeof file !== 'string' || !Array.isArray(input.edits)) return;
+    const branch = ctx.sessionManager?.getBranch() ?? [];
+    if (!configured || !smallWindowEscalated(branch, configured.contextWindow) || typeof file !== 'string' || !Array.isArray(input.edits)) return;
     let text: string;
     try { text = readFileSync(resolve(ctx.cwd, file), 'utf8').replaceAll('\r\n', '\n'); } catch { return; }
     const edits = input.edits as { oldText?: unknown }[], flat = squashed(text), mended: string[] = [];

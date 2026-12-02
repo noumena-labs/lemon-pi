@@ -9,7 +9,7 @@ import { compactionSettings, keepRecentTokens, reserveCeiling, responseReserve }
 import { buildCheckpoint, requestChars } from './checkpoint.js';
 import { renderFileView, touchedFiles } from './file-view.js';
 import { writtenStubs } from './outline.js';
-import { charsPerToken, smallWindow, tinyWindow } from './small-window.js';
+import { charsPerToken, cutOffMarker, smallWindow, tinyWindow } from './small-window.js';
 
 class SummaryTokenLimit extends Error {}
 
@@ -62,8 +62,6 @@ export function consolidating(preparation: SessionBeforeCompactEvent['preparatio
     { role: 'compactionSummary', summary: previousSummary, tokensBefore: preparation.tokensBefore, timestamp: 0 },
     ...preparation.messagesToSummarize] };
 }
-
-const cutOffMarker = '[… the rest of this checkpoint was cut off at its output limit]';
 
 /**
  * A checkpoint the output limit cut off, ended at its last complete line: a small window's model writes past

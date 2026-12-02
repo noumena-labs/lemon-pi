@@ -96,6 +96,11 @@ it('applies the parts of a tiny window\'s edit that match, and says which were l
   expect((await called('tiny', [update, keys])).edits).toHaveLength(2);
   expect((await called('tiny', [update, { ...keys, oldText: 'keys: {l: false, r: false}' }])).edits).toHaveLength(2);
   expect((await called('small', [update, hud, keys])).edits).toHaveLength(3);
+  // Once a 16K–32K session escalates (e.g. after writing STUB lines), partial edit application activates automatically.
+  const escalatedInput = { path: 'game.js', edits: [update, hud, keys] };
+  await handlers.tool_call!({ type: 'tool_call', toolName: 'edit', toolCallId: 'call-esc', input: escalatedInput },
+    { cwd, model: { provider: 'warp', id: 'small' }, sessionManager: session(wrote('// STUB: fill\n')) });
+  expect(escalatedInput.edits).toEqual([update, keys]);
 });
 
 it('applies a tiny window\'s edit whose old text starts or ends with a line the file never had', async () => {

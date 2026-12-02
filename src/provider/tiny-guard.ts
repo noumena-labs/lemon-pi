@@ -2,21 +2,24 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ExtensionAPI, SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { WarpModel } from '../runtime/types.js';
-import { tinyCharsPerToken, tinyWindow } from './small-window.js';
+import { smallWindowEscalated, tinyCharsPerToken } from './small-window.js';
 
 /**
  * Everything a tiny window's history holds stays in it as it was made until the next checkpoint (checkpoint.ts), so
- * what enters it is bounded when it is made. The results of one turn share a sixth of the window: a read returns the
- * lines that fit, whole, and Pi says where to read on; other output keeps its first and last whole lines. A read whose
- * exact lines are already in the request is refused once, since the model then has them and reading them again was how
- * a run spent 23 turns in a row changing nothing (docs/CONTEXT_RECOVERY.md, "Tiny windows").
+ * what enters it is bounded when it is made. Reads share an eighth of the window per turn (so two reads fit in view
+ * together between checkpoints with KV-cache reuse); other tool output shares a sixth, keeping its first and last
+ * whole lines. A read whose exact lines are already in the request is refused once, since the model then has them and
+ * reading them again was how a run spent 23 turns in a row changing nothing. In 16K–32K windows these guards stay
+ * dormant until an output/truncation issue triggers escalation (docs/CONTEXT_RECOVERY.md).
  */
 
 /** What Warp's own notes start with; never code for the model to write. */
 export const warpMark = '[Warp:';
 const warpNote = /^\s*\[Warp(?::| check of | file view)/;
-/** The share of a tiny window the results of one turn may take: a sixth. */
+/** The share of a window non-read tool results of one turn may take: a sixth. */
 const turnShare = 6;
+/** The share of a window `read` results of one turn may take: an eighth, so two reads fit together without thrashing checkpoints. */
+const readShare = 8;
 /** Characters below which what is left of a turn's share is not worth a read. */
 const leastRead = 200;
 /** Lines from which a read of lines already in the request is refused. */
@@ -29,6 +32,7 @@ const quotedOutput = 600;
 const readOnly = new Set(['read', 'grep', 'find', 'ls']);
 
 export const turnChars = (contextWindow: number) => Math.floor(contextWindow / turnShare * tinyCharsPerToken);
+export const readChars = (contextWindow: number) => Math.floor(contextWindow / readShare * tinyCharsPerToken);
 
 /** The lines `[from, from + count)` of a text, 1-based, that fit `chars` whole; at least one. */
 export function linesThatFit(lines: readonly string[], from: number, count: number, chars: number): number {
@@ -97,21 +101,23 @@ export function sameRuns(entries: readonly SessionEntry[], name: string, input: 
 }
 
 /**
- * For tiny-window Warp models: bounds each turn's results, refuses a read of lines already in the request, refuses once
- * a call that has just returned the same output twice with nothing changed, and refuses code that copies a Warp note.
+ * For tiny-window (and escalated 16K–32K) Warp models: bounds each turn's results, refuses a read of lines already
+ * in the request, refuses once a call that has just returned the same output twice with nothing changed, and refuses
+ * code that copies a Warp note.
  */
 export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: string) => WarpModel | undefined): void {
-  const tiny = (ctx: { model?: { provider: string; id: string } }) => {
+  const guarded = (ctx: { model?: { provider: string; id: string }; sessionManager?: { getBranch(): SessionEntry[] } }) => {
     if (ctx.model?.provider !== 'warp') return undefined;
     const configured = model(ctx.model.id);
-    return configured && tinyWindow(configured.contextWindow) ? configured : undefined;
+    if (!configured) return undefined;
+    return smallWindowEscalated(ctx.sessionManager?.getBranch() ?? [], configured.contextWindow) ? configured : undefined;
   };
   // Characters this turn's results have taken, and the reads refused once, which pass when asked again.
   let spent = 0;
   const refused = new Set<string>();
   pi.on('turn_start', () => { spent = 0; });
   pi.on('tool_call', (event, ctx) => {
-    const configured = tiny(ctx);
+    const configured = guarded(ctx);
     if (!configured) return;
     if (event.toolName === 'write' || event.toolName === 'edit') {
       const input = event.input as { content?: unknown; newText?: unknown; edits?: unknown };
@@ -132,7 +138,7 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
     if (lines.at(-1) === '') lines.pop();
     const from = typeof input.offset === 'number' && input.offset > 0 ? Math.floor(input.offset) : 1;
     const asked = typeof input.limit === 'number' && input.limit > 0 ? Math.floor(input.limit) : lines.length;
-    const left = turnChars(configured.contextWindow) - spent;
+    const left = readChars(configured.contextWindow) - spent;
     if (left < leastRead) return { block: true, reason: `${warpMark} this step's reads already fill what the window holds of one step. Read ${input.path} from line ${from} in your next step.]` };
     const fit = linesThatFit(lines, from, asked, left);
     if (!fit) return;
@@ -149,15 +155,22 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
       return { block: true, reason: `${warpMark} lines ${from}–${from + fit - 1} of ${input.path} are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]` };
     }
     refused.delete(key);
-    spent += slice.length;
+    spent += Math.min(slice.length, readChars(configured.contextWindow));
     // Pi's read then says how many lines follow and the offset to continue from.
     if (from - 1 + fit < lines.length || typeof input.limit === 'number') input.limit = fit;
   });
   pi.on('tool_result', (event, ctx) => {
-    const configured = tiny(ctx);
-    if (!configured || event.toolName === 'write' || event.toolName === 'edit' || event.toolName === 'read') return;
-    const output = event.content.map(part => part.type === 'text' ? part.text : '').join('');
+    const configured = guarded(ctx);
+    if (!configured || event.toolName === 'write' || event.toolName === 'edit') return;
     if (event.content.some(part => part.type !== 'text')) return;
+    const output = event.content.map(part => part.type === 'text' ? part.text : '').join('');
+    if (event.toolName === 'read') {
+      // Multi-line reads are bounded by `limit` in tool_call. Only catch a single minified line wider than the read budget.
+      const limit = readChars(configured.contextWindow);
+      if (!output.split('\n').some(line => line.length > limit)) return;
+      const fitted = fitOutput(output, limit);
+      return fitted === output ? undefined : { content: [{ type: 'text', text: `${fitted}\n${warpMark} a single line in this read is too long to fit this window; use grep to inspect specific parts or format across multiple lines.]` }] };
+    }
     const fitted = fitOutput(output, Math.max(leastRead, turnChars(configured.contextWindow) - spent));
     spent += fitted.length;
     return fitted === output ? undefined : { content: [{ type: 'text', text: fitted }] };
