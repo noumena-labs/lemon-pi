@@ -390,7 +390,7 @@ function nextWork(cwd: string, files: readonly string[], written: ReadonlySet<st
     if (outlined.syntax) return `Next: fix in ${file}: ${syntaxPhrase(outlined.syntax)}.${outlined.syntax.text ? ' Its line is quoted above, exact; no read is needed.' : ''}`;
   for (const { file, outlined } of found) {
     const stub = stubsLeft(outlined, written)[0];
-    if (stub) return `Next: fill the STUB lines in ${file} with edit, a few per call, starting at line ${stub.line}. A STUB line quoted above is its exact oldText; no read is needed.`;
+    if (stub) return `Next: fill the STUB lines in ${file} with edit, a few per call, starting at line ${stub.line}. A STUB line quoted above is its exact oldText; check earlier helpers first if you need their exact fields or return values.`;
   }
   return undefined;
 }

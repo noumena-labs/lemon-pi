@@ -143,7 +143,7 @@ it('writes a tiny window\'s checkpoint itself when the reply would lack room, an
   expect(checkpoint).toContain('## Requests\\n- Write the ball functions in game.js.');
   expect(checkpoint).toContain('## Steps so far\\n1. write game.js: 12 lines\\n2. edit game.js: replaced \\"function spawn(dt) { /* STUB: spawn every ball …\\" (32 lines now)');
   expect(checkpoint).toContain('[Warp file view, read from disk now]\\ngame.js (');
-  expect(checkpoint).toMatch(/Next: fill the STUB lines in game\.js with edit, a few per call, starting at line \d+\. A STUB line quoted above is its exact oldText; no read is needed\.\\nBelow is your last step with its result, as it happened\. It is done:/);
+  expect(checkpoint).toMatch(/Next: fill the STUB lines in game\.js with edit, a few per call, starting at line \d+\. A STUB line quoted above is its exact oldText; check earlier helpers first if you need their exact fields or return values\.\\nBelow is your last step with its result, as it happened\. It is done:/);
   // What it kept is the latest edit, whole.
   expect(text(after[1])).toContain(`"id":"edit-${at - 1}"`);
   expect(text(after[1])).toContain('step 30 of thirty');
@@ -265,7 +265,7 @@ it.each([[0, 'the gate'], [3, 'Pi']] as const)('continues a cut-off run after %i
   // Either way the next request is a checkpoint that keeps nothing before it and says what happened.
   const after = requests[earlier + 2]!.messages;
   expect(after.map(message => message.role)).toEqual(by === 'the gate' ? ['user', 'user'] : ['user']);
-  expect(text(after[0])).toContain('A STUB line quoted above is its exact oldText; no read is needed.\\nYour last reply was cut off at the window\'s limit while writing a tool call of about 1,796 tokens, and the call was lost');
+  expect(text(after[0])).toContain('A STUB line quoted above is its exact oldText; check earlier helpers first if you need their exact fields or return values.\\nYour last reply was cut off at the window\'s limit while writing a tool call of about 1,796 tokens, and the call was lost');
   expect(await readFile(path.join(directory, 'app.js'), 'utf8')).not.toContain('STUB');
   expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop' });
 }, { enabled: true, ...compactionSettings(6144) }), 30_000);

@@ -55,7 +55,7 @@ it('writes the checkpoint of a loop of reads: each repeat marked, the next STUB 
     'Already read since last change: store.py lines 1–104.',
     '[Warp file view, read from disk now]', 'store.py (3 lines)', '1: ITEMS = []',
     'STUB lines at 2, exactly as on disk (each is the whole oldText of an edit):', stub,
-    'Next: fill the STUB lines in store.py with edit, a few per call, starting at line 2. A STUB line quoted above is its exact oldText; no read is needed.',
+    'Next: fill the STUB lines in store.py with edit, a few per call, starting at line 2. A STUB line quoted above is its exact oldText; check earlier helpers first if you need their exact fields or return values.',
     'Below are your last 3 steps with their results, as they happened. They are done: they are the last steps listed, and the file view already includes them. Continue from their results.'].join('\n'));
   // Up to three recent investigation exchanges stay together when they leave room, so cross-section reads survive together.
   expect(checkpoint.firstKeptEntryId).toBe('b');
@@ -105,9 +105,9 @@ it('writes the checkpoint of a loop of reads: each repeat marked, the next STUB 
   // says what happened, with the size of the call it lost when it was writing one, and keeps nothing before it.
   const cut = (diagnostics?: unknown) => entry('cut', { role: 'assistant', stopReason: 'length', content: [{ type: 'thinking', thinking: 'All of save() in one edit.' }], ...(diagnostics ? { diagnostics } : {}), timestamp: 0 });
   const lost = buildCheckpoint(cwd, [...entries, cut([{ type: 'warp_tool_call_lost', timestamp: 0, details: { outputTokens: 1796 } }])], 6144, 2400);
-  expect(lost.summary.endsWith('no read is needed.\nYour last reply was cut off at the window\'s limit while writing a tool call of about 1,796 tokens, and the call was lost: nothing of it was written, and it is not among the steps above. Write less in one call: one part now, and the rest left as STUB lines that say what is planned.')).toBe(true);
+  expect(lost.summary.endsWith('exact fields or return values.\nYour last reply was cut off at the window\'s limit while writing a tool call of about 1,796 tokens, and the call was lost: nothing of it was written, and it is not among the steps above. Write less in one call: one part now, and the rest left as STUB lines that say what is planned.')).toBe(true);
   expect(lost.firstKeptEntryId).toBeNull();
-  expect(buildCheckpoint(cwd, [...entries, cut()], 6144, 2400).summary.endsWith('no read is needed.\nYour last reply was cut off at the window\'s limit before it finished. Keep this one shorter.')).toBe(true);
+  expect(buildCheckpoint(cwd, [...entries, cut()], 6144, 2400).summary.endsWith('exact fields or return values.\nYour last reply was cut off at the window\'s limit before it finished. Keep this one shorter.')).toBe(true);
   // Once a step follows it, it is not said again.
   expect(buildCheckpoint(cwd, [...entries, cut(), ...exchange('e', 'read', top)], 6144, 2400).summary).not.toContain('cut off');
 

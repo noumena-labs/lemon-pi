@@ -306,9 +306,10 @@ and a line Warp names must be shown, or the model reads the file to find it.
 - **Lean prompt** (`src/provider/lean-prompt.ts`). Warp sets Pi's custom prompt to about 1,400
   characters. It names no language and no kind of program: the files on disk are the truth; the
   file view shows the lines that define something, with their numbers; a new file of more than
-  about `window / 100` lines is written as an outline with one-line STUB items that say what
-  each must do, then filled a few per edit; what is planned and not written goes into a STUB
-  line; `oldText` is copied exactly; a read returns what fits, and a search comes before reading a
+  about `window / 100` lines is written as an outline with shared constants/state (noting field names
+  in inline comments) and coarse section STUB items saying what each does, then filled a few per
+  edit; what is planned and not written goes into a STUB line; `oldText` is copied exactly, and
+  earlier helpers are read before guessing their fields or return values; a read returns what fits, and a search comes before reading a
   file through; a bug is fixed in the step that notices it; Warp checks only that JavaScript
   parses and that no STUB is left, and the rest is the model's to check with its tools. On Windows one more line says that `bash` is a Unix shell
   (`rm`, not `del`) and that scratch files belong in the working directory, not in `/tmp`: one
