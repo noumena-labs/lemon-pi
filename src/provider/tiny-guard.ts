@@ -8,9 +8,10 @@ import { smallWindowEscalated, tinyCharsPerToken } from './small-window.js';
  * Everything a tiny window's history holds stays in it as it was made until the next checkpoint (checkpoint.ts), so
  * what enters it is bounded when it is made. Reads share an eighth of the window per turn (so two reads fit in view
  * together between checkpoints with KV-cache reuse); other tool output shares a sixth, keeping its first and last
- * whole lines. A read whose exact lines are already in the request is refused once, and a read whose every line has
- * already been read twice since the file last changed (even with shifted offset/limit) is refused once. In 16K–32K
- * windows these guards stay dormant until an output/truncation issue triggers escalation (docs/CONTEXT_RECOVERY.md).
+ * whole lines. A read whose exact lines are already in the request is refused once, and a read where at least 80% of
+ * its lines have already been read twice on the unchanged file (even across shell calls or shifted offset/limit) is
+ * refused once. In 16K–32K windows these guards stay dormant until an output/truncation issue triggers escalation
+ * (docs/CONTEXT_RECOVERY.md).
  */
 
 /** What Warp's own notes start with; never code for the model to write. */
@@ -24,12 +25,16 @@ const readShare = 8;
 const leastRead = 200;
 /** Lines from which a read of lines already in the request (or already covered twice) is refused. */
 const repeatLines = 3;
-/** Runs of one call (or full coverage of a read range) with nothing changed after which it is not run again. */
+/** Runs of one call (or high-overlap coverage of a read range) with nothing changed after which it is not run again. */
 const sameOutputs = 2;
+/** Minimum fraction of requested lines already read `sameOutputs` times that triggers the repeat-read refusal. */
+const overlapThreshold = 0.8;
 /** Characters of that output a refusal quotes. */
 const quotedOutput = 600;
 /** Pi's tools that change nothing: one called between two runs of another call leaves the second as the first. */
 const readOnly = new Set(['read', 'grep', 'find', 'ls']);
+const isShell = (name: string) => name === 'bash' || name === 'powershell';
+const normPath = (value: unknown) => typeof value === 'string' ? value.replaceAll('\\', '/').replace(/^\.\//, '') : '';
 
 export const turnChars = (contextWindow: number) => Math.floor(contextWindow / turnShare * tinyCharsPerToken);
 export const readChars = (contextWindow: number) => Math.floor(contextWindow / readShare * tinyCharsPerToken);
@@ -48,13 +53,21 @@ export function actualReadRange(args: Record<string, unknown>, resultText?: stri
       const next = Number(cont[1]);
       if (next > from) return { from, to: next - 1 };
     }
-    const clean = resultText.replace(/\r/g, '').replace(/\n+\[(?:\d+ more lines|Warp:)[\s\S]*$/, '').replace(/\n$/, '');
+    const clean = resultText.replaceAll('\r', '').replace(/\n+\[(?:\d+ more lines|Warp:)[\s\S]*$/, '').replace(/\n$/, '');
     if (clean.includes('\n')) {
       const count = clean.split('\n').length;
       return { from, to: from + (asked ? Math.min(asked, count) : count) - 1 };
     }
   }
   return asked ? { from, to: from + asked - 1 } : undefined;
+}
+
+/** Whether an earlier `read` tool result still matches the current lines `[range.from, range.to]` of the file on disk. */
+export function readMatchesDisk(diskLines: readonly string[], range: { from: number; to: number }, resultText: string): boolean {
+  if (range.from < 1 || range.to < range.from || range.to > diskLines.length) return false;
+  const clean = resultText.replaceAll('\r', '').replace(/\n+\[(?:\d+ more lines|Warp:)[\s\S]*$/, '').replace(/\n+$/, '');
+  const diskSlice = diskLines.slice(range.from - 1, range.to).join('\n').replace(/\n+$/, '');
+  return clean === diskSlice;
 }
 
 /** The lines `[from, from + count)` of a text, 1-based, that fit `chars` whole; at least one. */
@@ -124,17 +137,20 @@ export function sameRuns(entries: readonly SessionEntry[], name: string, input: 
 }
 
 /**
- * Minimum number of times every line in `[from, to]` of `file` has already been read since the last user message,
- * successful file change, or non-read-only command. Closes the shifted-offset loophole where changing `offset` by a
- * few lines (`185+70` → `189+45`) bypassed exact-argument `sameRuns` and looped over the same code.
+ * Highest count `k` such that at least `overlapThreshold` (80%) of lines in `[from, to]` of `file` have already been
+ * read `k` times since the last user message or change to `file`. Ignores edits to unrelated files, and across shell
+ * commands (`bash`/`powershell`) verifies earlier reads against `diskLines` verbatim so read-only commands (`unittest`,
+ * `grep`) do not wipe the counter while destructive shell edits do. Closes both the shifted-offset loophole
+ * (`185+70` → `189+45`) and the shell-reset loophole.
  */
-export function readRepeatCount(entries: readonly SessionEntry[], file: string, from: number, to: number): { times: number; refused: boolean } {
+export function readRepeatCount(entries: readonly SessionEntry[], file: string, from: number, to: number, diskLines?: readonly string[]): { times: number; refused: boolean } {
   if (to < from || to - from + 1 < repeatLines) return { times: 0, refused: false };
   const results = new Map<string, { text: string; isError: boolean }>();
   for (const entry of entries) if (entry.type === 'message' && entry.message.role === 'toolResult')
     results.set(entry.message.toolCallId, { text: entry.message.content.map(part => part.type === 'text' ? part.text : '').join(''), isError: entry.message.isError });
+  const want = normPath(file);
   const ranges: { from: number; to: number }[] = [];
-  let refused: boolean | undefined;
+  let refused: boolean | undefined, sawShell = false;
   walk: for (let at = entries.length - 1; at >= 0; at--) {
     const entry = entries[at]!;
     if (entry.type !== 'message' || entry.message.role === 'toolResult') continue;
@@ -143,29 +159,44 @@ export function readRepeatCount(entries: readonly SessionEntry[], file: string, 
       const result = part.type === 'toolCall' ? results.get(part.id) : undefined;
       if (part.type !== 'toolCall' || !result) continue;
       const notRun = result.isError && result.text.startsWith(warpMark);
-      const target = part.arguments.path ?? part.arguments.file_path;
-      if (part.name === 'read' && target === file) {
+      const target = normPath(part.arguments.path ?? part.arguments.file_path);
+      if (part.name === 'read' && target === want) {
         if (notRun) {
-          if (refused === undefined && (result.text.includes('were already read') || result.text.includes('not run. This same call'))) refused = true;
+          if (refused === undefined && (result.text.includes('were already read') || result.text.includes('not run. This same call'))) {
+            const match = /Lines (\d+)–(\d+) of /.exec(result.text);
+            const rr = match ? { from: Number(match[1]), to: Number(match[2]) } : actualReadRange(part.arguments);
+            if (!rr || (rr.from <= to && rr.to >= from)) refused = true;
+          }
           continue;
         }
         if (result.isError) continue;
         const range = actualReadRange(part.arguments, result.text);
         if (!range) continue;
+        if (sawShell && (!diskLines || !readMatchesDisk(diskLines, range, result.text))) break walk;
         if (refused === undefined && range.from <= to && range.to >= from) refused = false;
         ranges.push(range);
-      } else if (!notRun && !readOnly.has(part.name) && !((part.name === 'write' || part.name === 'edit') && result.isError)) break walk;
+      } else if (!notRun) {
+        if (part.name === 'write' || part.name === 'edit') {
+          if (!result.isError && target === want) break walk;
+        } else if (isShell(part.name)) {
+          if (!diskLines) break walk;
+          sawShell = true;
+        } else if (!readOnly.has(part.name)) {
+          break walk;
+        }
+      }
     }
   }
   if (!ranges.length) return { times: 0, refused: refused ?? false };
-  let times = Infinity;
+  const counts: number[] = [];
   for (let line = from; line <= to; line++) {
     let count = 0;
     for (const range of ranges) if (line >= range.from && line <= range.to) count++;
-    if (count < times) times = count;
-    if (times === 0) break;
+    counts.push(count);
   }
-  return { times, refused: refused ?? false };
+  counts.sort((a, b) => a - b);
+  const cut = Math.max(0, counts.length - Math.ceil(counts.length * overlapThreshold));
+  return { times: counts[cut]!, refused: refused ?? false };
 }
 
 /**
@@ -224,7 +255,7 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
       refused.add(key);
       return { block: true, reason: `${warpMark} lines ${from}–${to} of ${input.path} are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]` };
     }
-    const repeat = readRepeatCount(branch, input.path, from, to);
+    const repeat = readRepeatCount(branch, input.path, from, to, lines);
     if (repeat.times >= sameOutputs && !repeat.refused) {
       return { block: true, reason: `${warpMark} not run. Lines ${from}–${to} of ${input.path} were already read ${repeat.times} times since the file last changed. Edit, search with grep, run a check, or finish — ask again if you need them once more.]` };
     }

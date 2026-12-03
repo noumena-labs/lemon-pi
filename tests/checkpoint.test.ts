@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { buildCheckpoint, checkpointDue, lastCommandNote, readCoverage, renderCheckpoint, requestTokens, stepLabel } from '../src/provider/checkpoint.js';
+import { buildCheckpoint, checkpointDue, compactCommandOutput, lastCommandNote, readCoverage, renderCheckpoint, requestTokens, stepLabel } from '../src/provider/checkpoint.js';
 
 const entry = (id: string, message: unknown) => ({ type: 'message', id, parentId: null, timestamp: '', message }) as never;
 const user = (id: string, content: string) => entry(id, { role: 'user', content, timestamp: 0 });
@@ -61,11 +61,11 @@ it('writes the checkpoint of a loop of reads: each repeat marked, the next STUB 
   expect(checkpoint.firstKeptEntryId).toBe('b');
   expect(checkpoint.details).toEqual({ readFiles: ['store.py'], modifiedFiles: ['store.py'] });
 
-  // A large read steps down gracefully: 3 exchanges (leaving a third of the window), then 2 (leaving a quarter), then 1 (leaving a quarter), then none.
+  // A large read steps down cleanly across tiered headroom floors: 3 exchanges (7/16 of window), 2 exchanges (3/8), 1 exchange (1/4), then none.
   const large = (chars: number) => [...entries.slice(0, -1), result('d', 'read', 'x'.repeat(chars))];
-  expect(buildCheckpoint(cwd, large(2460), 6144, 2400).firstKeptEntryId).toBe('b');
-  expect(buildCheckpoint(cwd, large(5500), 6144, 2400).firstKeptEntryId).toBe('c');
-  expect(buildCheckpoint(cwd, large(6000), 6144, 2400).firstKeptEntryId).toBe('d');
+  expect(buildCheckpoint(cwd, large(1200), 6144, 2400).firstKeptEntryId).toBe('b');
+  expect(buildCheckpoint(cwd, large(2600), 6144, 2400).firstKeptEntryId).toBe('c');
+  expect(buildCheckpoint(cwd, large(4200), 6144, 2400).firstKeptEntryId).toBe('d');
   expect(buildCheckpoint(cwd, large(7000), 6144, 2400).firstKeptEntryId).toBeNull();
   expect(buildCheckpoint(cwd, large(7000), 6144, 2400).summary).not.toContain('Below is your last step');
   expect(buildCheckpoint(cwd, entries, 6144).firstKeptEntryId).toBeNull();
@@ -84,8 +84,8 @@ it('writes the checkpoint of a loop of reads: each repeat marked, the next STUB 
     buildCheckpoint(cwd, [...entries, ...exchange('e', 'edit', { path: 'store.py', edits: [{ oldText: 'x', newText: 'y'.repeat(chars) }] }, said, isError)], 6144, 2400).firstKeptEntryId;
   expect(edit(600)).toBe('e');
   expect(edit(3000)).toBeNull();
-  expect(edit(3000, 'Successfully replaced 1 block(s) in store.py.\n[Warp: applied only edits[0]. In store.py, edits[1] matched nothing exactly; the closest lines are 1–1:\nITEMS = []]')).toBe('c');
-  expect(edit(3000, 'Could not find the exact text in store.py.', true)).toBe('c');
+  expect(edit(3000, 'Successfully replaced 1 block(s) in store.py.\n[Warp: applied only edits[0]. In store.py, edits[1] matched nothing exactly; the closest lines are 1–1:\nITEMS = []]')).toBe('d');
+  expect(edit(3000, 'Could not find the exact text in store.py.', true)).toBe('d');
   // A final answer is not an exchange to keep.
   expect(buildCheckpoint(cwd, [...entries, entry('done', { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: 'Done.' }], timestamp: 0 })], 6144, 2400).firstKeptEntryId).toBeNull();
 
@@ -197,5 +197,89 @@ it('records clamped read ranges, merges read coverage, preserves last-command ou
     ...exchange('e1', 'edit', { path: 'ledger.py', edits: [{ oldText: 'a', newText: 'b' }] }, 'Successfully replaced 1 block(s).'),
   ];
   expect(lastCommandNote(afterEdit, new Set(['e1']))).toBe('Note: step 1 (python test_sheet.py) failed before your later edit; re-run it to verify.');
+  await rm(cwd, { recursive: true, force: true });
+});
+
+it('caps listed steps at 8, verifies read coverage across shell calls, and preserves active multi-failure diagnostics', async () => {
+  // Even with abundant budget (5,000 chars), renderCheckpoint caps ## Steps so far at 8 steps instead of bloating with old reads.
+  const manyReads = renderCheckpoint({
+    requests: ['Fix dense_ledger.py.'],
+    steps: Array.from({ length: 25 }, (_, i) => `read dense_ledger.py lines ${i * 10 + 1}–${i * 10 + 10}`),
+  }, 5000);
+  expect(manyReads).toContain('(17 earlier steps not listed)\n18. read dense_ledger.py lines 171–180');
+  expect(manyReads).toContain('\n25. read dense_ledger.py lines 241–250');
+  expect(manyReads).not.toContain('\n17. ');
+
+  // readCoverage survives shell commands and unrelated edits when disk matches, and resets when disk changes.
+  const cwd = await mkdtemp(join(tmpdir(), 'warp-wave3-cp-'));
+  const fileLines = Array.from({ length: 20 }, (_, i) => `line_${i + 1} = ${i + 1}`);
+  await writeFile(join(cwd, 'ledger.py'), `${fileLines.join('\n')}\n`);
+  const r1Text = `${fileLines.slice(0, 10).join('\n')}\n\n[10 more lines in file. Use offset=11 to continue.]`;
+  const r2Text = fileLines.slice(10, 20).join('\n');
+  const covEntries = [
+    user('u1', 'Fix ledger.py.'),
+    ...exchange('r1', 'read', { path: 'ledger.py', offset: 1, limit: 10 }, r1Text),
+    ...exchange('b1', 'bash', { command: 'python -m unittest -q' }, 'FAILED (failures=1)', true),
+    ...exchange('eOther', 'edit', { path: 'notes.txt', edits: [{ oldText: 'a', newText: 'b' }] }, 'Successfully replaced 1 block(s).'),
+    ...exchange('r2', 'read', { path: 'ledger.py', offset: 11, limit: 10 }, r2Text),
+  ];
+  expect(readCoverage(covEntries, undefined, cwd)).toBe('Already read since last change: ledger.py lines 1–20.');
+  // Mutate line 2 on disk (simulating a destructive shell edit like sed -i): pre-shell read no longer matches disk.
+  await writeFile(join(cwd, 'ledger.py'), `${['line_1 = 1', 'MUTATED', ...fileLines.slice(2)].join('\n')}\n`);
+  expect(readCoverage(covEntries, undefined, cwd)).toBeUndefined();
+
+  // lastCommandNote keeps an unfixed failing command across later passing grep/inspection commands.
+  const workPath = 'C:\\Users\\dev\\project\\work\\dense-edit';
+  const multiFail = [
+    `  File "${workPath}\\test_dense_ledger.py", line 40, in test_fx`,
+    '    led.post(date(2026, 2, 1), "EUR", [...])',
+    '    ~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^',
+    `  File "${workPath}\\dense_ledger.py", line 143, in post`,
+    '    if abs(base_dr - base_cr) > 0.01: raise LedgerError("out of balance")',
+    '                                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^',
+    'dense_ledger.LedgerError: Entry out of balance in USD: debits=90.91, credits=110.00',
+    '======================================================================',
+    '[Warp: 8 of 41 lines left out here; this window holds no more of one step\'s output.]',
+    'dense_ledger.LedgerError: Entry out of balance in USD: debits=0.00, credits=3300.00',
+    '======================================================================',
+    'FAIL: test_revenue_normal_balance (test_dense_ledger.DenseLedgerTests)',
+    '----------------------------------------------------------------------',
+    'Traceback (most recent call last):',
+    `  File "${workPath}\\test_dense_ledger.py", line 28, in test_revenue_normal_balance`,
+    '    self.assertEqual(led.account_balance("4000"), 1200.00)',
+    '    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^',
+    'AssertionError: -1200.0 != 1200.0',
+    '----------------------------------------------------------------------',
+    'Ran 4 tests in 0.005s',
+    'FAILED (failures=1, errors=2)',
+  ].join('\n');
+  const compact = compactCommandOutput(multiFail, 700, workPath);
+  expect(compact.length).toBeLessThanOrEqual(700);
+  expect(compact).not.toContain('^^^^^^');
+  expect(compact).not.toContain(workPath);
+  expect(compact).toContain('debits=90.91, credits=110.00');
+  expect(compact).toContain('debits=0.00, credits=3300.00');
+  expect(compact).toContain('AssertionError: -1200.0 != 1200.0');
+  expect(compact).toContain('FAILED (failures=1, errors=2)');
+
+  // Keeps the failing test run even when a passing `grep` ran afterward with no edit in between.
+  const failThenGrep = [
+    user('u1', 'Fix sheet.py.'),
+    ...exchange('bFail', 'bash', { command: 'python test_sheet.py' }, `${'PASS formula evaluation check got=12345 want=12345\n'.repeat(20)}Traceback (most recent call last):\n  File "${workPath}\\test_sheet.py", line 69, in <module>\n    s2.set("B1", "=SUM(A1:A5)")\n  File "${workPath}\\sheet.py", line 154, in primary\n    raise ValueError("bad range end %r" % v2)\nValueError: bad range end '5'\nCommand exited with code 1`, true),
+    ...exchange('bGrep', 'bash', { command: 'grep -n ":" test_sheet.py' }, '69:s2.set("B1", "=SUM(A1:A5)")', false),
+  ];
+  const preserved = lastCommandNote(failThenGrep, new Set(['bGrep']), undefined, 700, workPath);
+  expect(preserved).toContain('Last command (step 1, failed): python test_sheet.py');
+  expect(preserved).toContain('File "test_sheet.py", line 69');
+  expect(preserved).toContain('s2.set("B1", "=SUM(A1:A5)")');
+  expect(preserved).toContain("ValueError: bad range end '5'");
+  expect(preserved).not.toContain('PASS formula');
+
+  // Re-running the exact same failing command and having it pass clears lastFailed.
+  const failThenPass = [
+    ...failThenGrep,
+    ...exchange('bPass', 'bash', { command: 'python test_sheet.py' }, 'ALL PASS', false),
+  ];
+  expect(lastCommandNote(failThenPass, new Set(), undefined, 700, workPath)).toBe('Last command (step 3): python test_sheet.py\nALL PASS');
   await rm(cwd, { recursive: true, force: true });
 });

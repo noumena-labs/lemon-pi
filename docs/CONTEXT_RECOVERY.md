@@ -337,25 +337,31 @@ and a line Warp names must be shown, or the model reads the file to find it.
   prefill and states nothing that is not in the session or on disk. It holds, within a fifth of
   the window (accounting for `keptNote` before sizing the file view):
   - the user's requests, verbatim;
-  - the steps taken, one line per call (`edit store.py: replaced "def save(path, items):" (12
-    lines now)`), using the actual clamped line range returned for `read` calls, with a merged
-    `Already read since last change:` coverage line whenever a file was read twice or more since
-    the last change;
-  - a compact, tail-biased verbatim quote (up to 460 characters) of the latest shell command's
-    output when no file changed after it and its exchange is not kept verbatim—or a one-line
-    reminder to re-run it if a failing command was followed by a later edit;
+  - the latest steps taken (capped at eight lines so old reads do not pad the checkpoint), one line
+    per call (`edit store.py: replaced "def save(path, items):" (12 lines now)`), using the actual
+    clamped line range returned for `read` calls, with a merged `Already read since last change:`
+    coverage line whenever a file was read twice or more since it last changed on disk (verified
+    against disk across shell calls);
+  - a compact verbatim excerpt (up to 700 characters, halved when STUBs remain) of the active shell
+    command's output when no file changed after it and its exchange is not kept verbatim—preferring
+    an unfixed failing command (`isError: true`) over later passing lookup commands such as `grep`,
+    stripping decorative underline/divider lines and repeated working-directory path prefixes, and
+    retaining diagnostic/error lines across multi-failure runs—or a one-line reminder to re-run it
+    if a failing command was followed by a later edit;
   - the file view (below), read from disk at that moment (modified files first, then up to three
     recently read files in any remaining budget, or the full budget when no file is modified yet);
   - the next piece of work, where Warp is certain of one: a file that does not parse, or the
     first STUB line left. It says the line is quoted in the view, so it needs no read.
 
-  Older steps give way first when it is over its share; the latest three always stay (capped if
-  over budget). Recent exchanges stay as the model made them when they fit: an exchange that only
-  changed files stays alone and only within a fifth of the window (the view holds what it did, and
-  the next edit needs the room). During investigation (reads, searches, commands, failed or
-  partial edits), up to three trailing non-change exchanges stay together (three exchanges when
-  they leave at least a third of the window, stepping down to two or one within a quarter), so
-  cross-section reads survive a checkpoint together instead of evicting one another. A tiny-guard
+  Older steps give way first beyond the latest eight (and whenever over share); the latest three
+  always stay (capped if over budget). Recent exchanges stay as the model made them when they leave
+  enough headroom for subsequent turns: an exchange that only changed files stays alone and only
+  within a fifth of the window (the view holds what it did, and the next edit needs the room).
+  During investigation (reads, searches, commands, failed or partial edits), up to three trailing
+  non-change exchanges stay together with tiered headroom floors—three exchanges require 7/16 of
+  the window, two require 3/8 (leaving room for another read or edit instead of immediately
+  re-compacting), and a single exchange (or a guard refusal paired with its referent) requires at
+  least a quarter—so cross-section reads survive together without thrashing checkpoints. A tiny-guard
   refusal ("lines X–Y are already above", "were already read", or "not run. This same call") is
   never kept alone without the exchange it refers to. The checkpoint says that the kept step(s) are done,
   that they are the last ones listed and that the view already includes them ("Your last step
@@ -391,12 +397,15 @@ and a line Warp names must be shown, or the model reads the file to find it.
   row, each with the same output and the same reasoning, while every checkpoint changed its
   context by one step line. A call other than `write` or `edit` that has just returned the very
   same output twice is not run a third time; the refusal says how often it ran and holds that
-  output. Likewise, a `read` of three lines or more whose every requested line was already read at
-  least twice since the file last changed—even with shifted `offset`/`limit`—is refused once
-  (`readRepeatCount()`). Only runs with nothing between them or since that could have changed the
-  result count: a request of the user's, a `write` or `edit` that worked, or any other call but
-  `read`, `grep`, `find` and `ls` ends the count, and so does a different output. Asked again
-  right after the refusal the call runs, since something outside the session may have changed.
+  output. Likewise, a `read` of three lines or more where at least 80% of the requested lines were
+  already read at least twice on the unchanged file—even with shifted `offset`/`limit`, edits to
+  unrelated files, or read-only shell commands (`unittest`, `grep`) in between—is refused once
+  (`readRepeatCount()`, verifying earlier reads before a shell command verbatim against the file
+  on disk via `readMatchesDisk()`). For `sameRuns()`, any user message, successful `write`/`edit`,
+  non-read-only call, or different output resets the count; for `readRepeatCount()`, a user
+  message, a successful `write`/`edit` of that file, or a disk mismatch after a shell call resets
+  it. Asked again right after the refusal (for an overlapping range on `readRepeatCount()`), the
+  call runs, since something outside the session may have changed.
 - **Edits** (`src/provider/file-check.ts`). Pi applies the parts of an `edit` all or none. A tiny
   window's model edits lines it last saw before a checkpoint, so one part of three often cannot
   match, and sending all three again once took seven turns. Here the parts that match exactly

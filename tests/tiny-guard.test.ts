@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { actualReadRange, fitOutput, linesThatFit, readChars, readRepeatCount, registerTinyGuards, sameRuns, turnChars } from '../src/provider/tiny-guard.js';
+import { actualReadRange, fitOutput, linesThatFit, readChars, readMatchesDisk, readRepeatCount, registerTinyGuards, sameRuns, turnChars } from '../src/provider/tiny-guard.js';
 import { model } from './fixtures.js';
 
 type Handler = (event: Record<string, unknown>, ctx: unknown) => { block?: boolean; reason?: string; content?: { type: string; text: string }[] } | undefined;
@@ -207,7 +207,38 @@ it('catches shifted-offset repeated reads of lines already read twice since the 
   g.turn();
   g.state.entries = [...twice, ...ran('read', { path: 'sheet.py', offset: 189, limit: 30 }, shifted!.reason!, true)];
   expect(g.call('read', { path: 'sheet.py', offset: 189, limit: 30 })).toBeUndefined();
-  // Editing resets the read count cleanly.
+  // Editing the same file resets the read count cleanly; editing an unrelated file does not.
+  expect(readRepeatCount([...twice, ...ran('edit', { path: 'other.py' }, 'Successfully replaced 1 block(s).')], 'sheet.py', 189, 218).times).toBe(2);
   expect(readRepeatCount([...twice, ...ran('edit', { path: 'sheet.py' }, 'Successfully replaced 1 block(s).')], 'sheet.py', 189, 218).times).toBe(0);
+
+  // High-overlap (>= 80%) catches 1-line offset shifts (184–223: 39/40 = 97.5% read twice), while ~55% overlap into unread lines passes.
+  const disk = numbered(260);
+  expect(readMatchesDisk(disk, { from: 185, to: 232 }, chunk185)).toBe(true);
+  expect(readMatchesDisk(disk.map((line, idx) => idx === 190 ? 'changed!' : line), { from: 185, to: 232 }, chunk185)).toBe(false);
+  expect(readRepeatCount(twice, 'sheet.py', 184, 223, disk)).toEqual({ times: 2, refused: false });
+  expect(readRepeatCount(twice, 'sheet.py', 210, 249, disk)).toEqual({ times: 0, refused: false });
+
+  // Shell commands (unittest, grep) do NOT reset the counter when disk lines still match, but DO reset when disk changed.
+  const afterTest = [...twice, ...ran('bash', { command: 'python -m unittest -q' }, 'FAILED (failures=1)', true)];
+  expect(readRepeatCount(afterTest, 'sheet.py', 189, 218, disk)).toEqual({ times: 2, refused: false });
+  const modifiedDisk = disk.map((line, idx) => idx === 190 ? 'mutated by sed' : line);
+  expect(readRepeatCount(afterTest, 'sheet.py', 189, 218, modifiedDisk)).toEqual({ times: 0, refused: false });
+
+  // Range-scoped escape hatch: a refusal for 189–218 lets a retry of 189–218 pass, but does NOT let a DIFFERENT
+  // already-read-twice range (1–30) skip its own refusal.
+  const chunk1 = `${numbered(30, 1).join('\n')}\n\n[230 more lines in file. Use offset=31 to continue.]`;
+  const bothRangesTwice = [
+    entry({ role: 'user', content: 'Fix sheet.py.' }),
+    ...ran('read', { path: 'sheet.py', offset: 1, limit: 30 }, chunk1),
+    ...ran('read', { path: 'sheet.py', offset: 1, limit: 30 }, chunk1),
+    ...ran('read', { path: 'sheet.py', offset: 185, limit: 70 }, chunk185),
+    ...ran('read', { path: 'sheet.py', offset: 185, limit: 70 }, chunk185),
+    ...ran('read', { path: 'sheet.py', offset: 189, limit: 30 }, shifted!.reason!, true),
+  ];
+  expect(readRepeatCount(bothRangesTwice, 'sheet.py', 189, 218, disk)).toEqual({ times: 2, refused: true });
+  expect(readRepeatCount(bothRangesTwice, 'sheet.py', 1, 30, disk)).toEqual({ times: 2, refused: false });
+  g.turn();
+  g.state.entries = bothRangesTwice;
+  expect(g.call('read', { path: 'sheet.py', offset: 1, limit: 30 })?.block).toBe(true);
   await rm(cwd, { recursive: true, force: true });
 });

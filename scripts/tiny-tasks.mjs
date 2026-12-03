@@ -132,8 +132,10 @@ const tasks = {
       }
       const probe = run(python, [path.join(seeds, 'check_sheet.py'), '-q'], dir);
       if (probe.status !== 0) {
-        const lines = `${probe.stderr}\n${probe.stdout}`.trim().split('\n').filter(Boolean);
-        return `${ownFail ? `${ownFail}; ` : ''}hidden checks failed: ${lines.slice(-3).join(' | ').slice(0, 180)}`;
+        const lines = `${probe.stderr ?? ''}\n${probe.stdout ?? ''}`.trim().split('\n').filter(Boolean);
+        const detail = lines.length ? lines.slice(-3).join(' | ').slice(0, 180)
+          : probe.error?.code === 'ETIMEDOUT' || probe.signal ? `timed out (${probe.signal || 'ETIMEDOUT'})` : `exit ${probe.status}`;
+        return `${ownFail ? `${ownFail}; ` : ''}hidden checks failed: ${detail}`;
       }
       return ownFail;
     },
@@ -215,7 +217,7 @@ function measure(sessionDirectory, contextWindow, dir) {
       for (const part of message.content) {
         const chunk = String(part.text ?? '');
         for (const note of chunk.match(/\[Warp check of [^\]]*\]/g) ?? []) result.warp.push(note);
-        if (chunk.includes('are already above') || chunk.includes('not run. This same call')) result.guardRefusals++;
+        if (chunk.includes('are already above') || chunk.includes('not run. This same call') || chunk.includes('were already read')) result.guardRefusals++;
       }
     }
     if (message.role !== 'assistant') continue;
