@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { actualReadRange, fitOutput, linesThatFit, readChars, readMatchesDisk, readRepeatCount, registerTinyGuards, sameRuns, turnChars } from '../src/provider/tiny-guard.js';
+import { actualReadRange, fitOutput, linesThatFit, readChars, readMatchesDisk, readRepeatCount, registerTinyGuards, sameRuns, shellReadRanges, turnChars } from '../src/provider/tiny-guard.js';
 import { model } from './fixtures.js';
 
 type Handler = (event: Record<string, unknown>, ctx: unknown) => { block?: boolean; reason?: string; content?: { type: string; text: string }[] } | undefined;
@@ -251,5 +251,33 @@ it('catches shifted-offset repeated reads of lines already read twice since the 
   g.turn();
   g.state.entries = bothRangesTwice;
   expect(g.call('read', { path: 'sheet.py', offset: 1, limit: 30 })?.block).toBe(true);
+
+  // Pure `sed -n 'A,Bp' file` shell commands are tracked as range reads too (closing the bash sed-n bypass),
+  // while real commands (`grep`, `sed -i`, pipes, `wc`) are untouched.
+  expect(shellReadRanges("sed -n '1,30p' sheet.py")).toEqual([{ path: 'sheet.py', from: 1, to: 30 }]);
+  expect(shellReadRanges("sed -n '1,30p' sheet.py; echo ----; sed -n '185,220p' sheet.py")).toEqual([
+    { path: 'sheet.py', from: 1, to: 30 }, { path: 'sheet.py', from: 185, to: 220 },
+  ]);
+  expect(shellReadRanges("sed -i 's/a/b/' sheet.py")).toEqual([]);
+  expect(shellReadRanges("sed -n '1,30p' sheet.py | grep foo")).toEqual([]);
+  expect(shellReadRanges("sed -n '1,30p' sheet.py; wc -l sheet.py")).toEqual([]);
+  // Refused `read(189-218)` lets an overlapping `sed -n '185,220p'` pass once (escape hatch), while a DIFFERENT
+  // already-read-twice range (`sed -n '1,30p'`) is blocked once and then passes on immediate retry.
+  g.turn();
+  expect(g.call('bash', { command: "sed -n '185,220p' sheet.py" })).toBeUndefined();
+  g.turn();
+  const sedBlocked = g.call('bash', { command: "sed -n '1,30p' sheet.py" });
+  expect(sedBlocked?.block).toBe(true);
+  expect(sedBlocked?.reason).toContain('Lines 1–30 of sheet.py were already read 2 times');
+  g.turn();
+  g.state.entries = [...bothRangesTwice, ...ran('bash', { command: "sed -n '1,30p' sheet.py" }, sedBlocked!.reason!, true)];
+  expect(g.call('bash', { command: "sed -n '1,30p' sheet.py" })).toBeUndefined();
+  // Two prior `sed -n` reads count toward readRepeatCount for a subsequent `read` or shifted `sed -n`.
+  const sedTwice = [
+    entry({ role: 'user', content: 'Inspect.' }),
+    ...ran('bash', { command: "sed -n '50,90p' sheet.py" }, numbered(41, 50).join('\n')),
+    ...ran('bash', { command: "sed -n '50,90p' sheet.py" }, numbered(41, 50).join('\n')),
+  ];
+  expect(readRepeatCount(sedTwice, 'sheet.py', 52, 88, disk)).toEqual({ times: 2, refused: false });
   await rm(cwd, { recursive: true, force: true });
 });

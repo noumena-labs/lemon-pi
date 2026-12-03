@@ -401,11 +401,11 @@ and a line Warp names must be shown, or the model reads the file to find it.
   row, each with the same output and the same reasoning, while every checkpoint changed its
   context by one step line. A call other than `write` or `edit` that has just returned the very
   same output twice is not run a third time; the refusal says how often it ran and holds that
-  output. Likewise, a `read` of three lines or more where at least 80% of the requested lines were
-  already read at least twice on the unchanged file—even with shifted `offset`/`limit`, edits to
-  unrelated files, or read-only shell commands (`unittest`, `grep`) in between—is refused once
-  (`readRepeatCount()`, verifying earlier reads before a shell command verbatim against the file
-  on disk via `readMatchesDisk()`). For `sameRuns()`, any user message, successful `write`/`edit`,
+  output. Likewise, a `read` (or pure `sed -n 'A,Bp' file` shell read) of three lines or more where
+  at least 80% of the requested lines were already read at least twice on the unchanged file—even
+  with shifted `offset`/`limit`, edits to unrelated files, or read-only shell commands (`unittest`,
+  `grep`) in between—is refused once (`readRepeatCount()`, verifying earlier reads before a shell
+  command verbatim against the file on disk via `readMatchesDisk()`). For `sameRuns()`, any user message, successful `write`/`edit`,
   non-read-only call, or different output resets the count; for `readRepeatCount()`, a user
   message, a successful `write`/`edit` of that file, or a disk mismatch after a shell call resets
   it. Asked again right after the refusal (for an overlapping range on `readRepeatCount()`), the

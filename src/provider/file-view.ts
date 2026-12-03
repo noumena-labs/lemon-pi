@@ -11,7 +11,7 @@ import { capped, onDisk, pathOutline, stubsLeft, syntaxPhrase, syntaxQuote, type
  */
 
 /** Characters of an outline line, of one cut short, and of a literal shown whole. */
-const entryChars = 100, shortChars = 60, wholeChars = 200;
+const entryChars = 100, shortChars = 60, wholeChars = 300;
 /**
  * Stubs a view over its budget still quotes exactly; it names the rest by line, then quotes as many more as its room
  * allows. A model fills several per edit: shown too few, it read the file for the others' lines.

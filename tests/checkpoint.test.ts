@@ -236,6 +236,13 @@ it('caps listed steps at 8, verifies read coverage across shell calls, and prese
     ...exchange('r2', 'read', { path: 'ledger.py', offset: 11, limit: 10 }, r2Text),
   ];
   expect(readCoverage(covEntries, undefined, cwd)).toBe('Already read since last change: ledger.py lines 1–20.');
+  // Pure `sed -n` shell reads also merge into readCoverage cleanly.
+  const sedCovEntries = [
+    user('u1', 'Fix ledger.py.'),
+    ...exchange('r1', 'read', { path: 'ledger.py', offset: 1, limit: 10 }, r1Text),
+    ...exchange('s1', 'bash', { command: "sed -n '11,20p' ledger.py" }, r2Text),
+  ];
+  expect(readCoverage(sedCovEntries, undefined, cwd)).toBe('Already read since last change: ledger.py lines 1–20.');
   // Mutate line 2 on disk (simulating a destructive shell edit like sed -i): pre-shell read no longer matches disk.
   await writeFile(join(cwd, 'ledger.py'), `${['line_1 = 1', 'MUTATED', ...fileLines.slice(2)].join('\n')}\n`);
   expect(readCoverage(covEntries, undefined, cwd)).toBeUndefined();

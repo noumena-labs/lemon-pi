@@ -7,7 +7,7 @@ import { readOnlyFiles, renderFileView, touchedFiles } from './file-view.js';
 import { leanTools } from './lean-prompt.js';
 import { capped, pathOutline, stubsLeft, syntaxPhrase, writtenStubs } from './outline.js';
 import { calibratedCharsPerToken, lostCallDiagnostic, replayedReasoning, tinyCharsPerToken, tinyWindow } from './small-window.js';
-import { actualReadRange, readMatchesDisk, warpMark } from './tiny-guard.js';
+import { actualReadRange, readMatchesDisk, shellReadRanges, warpMark } from './tiny-guard.js';
 
 /**
  * A tiny window holds two or three of the model's turns beside its prompt. The model keeps those turns exactly as it
@@ -225,8 +225,26 @@ export function readCoverage(entries: readonly SessionEntry[], results: Readonly
         if (changes(part.name)) {
           if (!result.isError && key) closed.add(key);
         } else if (isShell(part.name)) {
-          if (!cwd) break walk;
-          sawShell = true;
+          const sedRanges = !result.isError && typeof part.arguments.command === 'string' ? shellReadRanges(part.arguments.command) : [];
+          if (sedRanges.length) {
+            for (const sr of sedRanges) {
+              const sk = norm(sr.path);
+              if (closed.has(sk)) continue;
+              const disk = diskLinesOf(sr.path);
+              const end = disk ? Math.min(sr.to, disk.length) : sr.to;
+              if (end < sr.from) continue;
+              if (sawShell && (sedRanges.length !== 1 || !disk || result.text.includes(warpMark) || !readMatchesDisk(disk, { from: sr.from, to: end }, result.text))) {
+                closed.add(sk);
+                continue;
+              }
+              const slot = byFile.get(sk) ?? { name: sr.path, ranges: [] };
+              slot.ranges.push({ from: sr.from, to: end });
+              byFile.set(sk, slot);
+            }
+          } else {
+            if (!cwd) break walk;
+            sawShell = true;
+          }
         } else if (!readOnlyTools.has(part.name)) {
           break walk;
         }

@@ -70,6 +70,32 @@ export function readMatchesDisk(diskLines: readonly string[], range: { from: num
   return clean === diskSlice;
 }
 
+const sedPrint = /^sed\s+-n\s+['"]?(\d+)(?:,(\d+))?p['"]?\s+['"]?([^\s'"|;&><]+)['"]?$/;
+const echoDivider = /^echo(?:\s+['"]?[^|;&><]*['"]?)?$/;
+
+/**
+ * Extracts `{ path, from, to }` line ranges when a shell command consists solely of `sed -n 'A,Bp' file` range reads
+ * (optionally separated by plain `echo` dividers). Returns empty for any command containing pipes, redirections,
+ * `grep`, `wc`, `sed -i`, or scripts, so real searches and commands are untouched.
+ */
+export function shellReadRanges(command: string): { path: string; from: number; to: number }[] {
+  if (!command || /[|&><`]|\$\(/.test(command)) return [];
+  const segments = command.split(';').map(part => part.trim()).filter(Boolean);
+  if (!segments.length) return [];
+  const ranges: { path: string; from: number; to: number }[] = [];
+  for (const segment of segments) {
+    const match = sedPrint.exec(segment);
+    if (match) {
+      const from = Number(match[1]), to = match[2] ? Number(match[2]) : from;
+      if (from > 0 && to >= from) ranges.push({ path: match[3]!, from, to });
+      continue;
+    }
+    if (echoDivider.test(segment)) continue;
+    return [];
+  }
+  return ranges;
+}
+
 /** The lines `[from, from + count)` of a text, 1-based, that fit `chars` whole; at least one. */
 export function linesThatFit(lines: readonly string[], from: number, count: number, chars: number): number {
   let fit = 0, used = 0;
@@ -175,12 +201,36 @@ export function readRepeatCount(entries: readonly SessionEntry[], file: string, 
         if (sawShell && (!diskLines || !readMatchesDisk(diskLines, range, result.text))) break walk;
         if (refused === undefined && range.from <= to && range.to >= from) refused = false;
         ranges.push(range);
+      } else if (isShell(part.name)) {
+        if (notRun) {
+          if (refused === undefined && result.text.includes('were already read')) {
+            const match = /Lines (\d+)–(\d+) of (\S+) were already read/.exec(result.text);
+            if (match && normPath(match[3]) === want) {
+              const rr = { from: Number(match[1]), to: Number(match[2]) };
+              if (rr.from <= to && rr.to >= from) refused = true;
+            }
+          }
+          continue;
+        }
+        const sedRanges = !result.isError && typeof part.arguments.command === 'string' ? shellReadRanges(part.arguments.command) : [];
+        if (sedRanges.length) {
+          for (const sr of sedRanges) {
+            if (normPath(sr.path) !== want) continue;
+            const end = diskLines ? Math.min(sr.to, diskLines.length) : sr.to;
+            if (end < sr.from) continue;
+            if (sawShell) {
+              if (sedRanges.length !== 1 || !diskLines || result.text.includes(warpMark) || !readMatchesDisk(diskLines, { from: sr.from, to: end }, result.text)) break walk;
+            }
+            if (refused === undefined && sr.from <= to && end >= from) refused = false;
+            ranges.push({ from: sr.from, to: end });
+          }
+        } else {
+          if (!diskLines) break walk;
+          sawShell = true;
+        }
       } else if (!notRun) {
         if (part.name === 'write' || part.name === 'edit') {
           if (!result.isError && target === want) break walk;
-        } else if (isShell(part.name)) {
-          if (!diskLines) break walk;
-          sawShell = true;
         } else if (!readOnly.has(part.name)) {
           break walk;
         }
@@ -238,6 +288,29 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
     // that output. Asked again right after, it runs, since something outside the session may have changed.
     const runs = sameRuns(branch, event.toolName, event.input);
     if (runs.times >= sameOutputs && !runs.refused) return { block: true, reason: `${warpMark} not run. This same call ran ${runs.times} times and returned the same output each time, and no step of yours has changed anything in between or since. ${runs.output.trim() ? `The output:\n${fitOutput(runs.output, quotedOutput)}\nAct on it, or take a different step.]` : 'It printed nothing. Take a different step.]'}` };
+    // Pure `sed -n 'A,Bp' file` shell commands are range reads: enforce the same repeat-read guard so refused `read`
+    // loops cannot bypass it by switching to shifted `sed -n` slices of the same unchanged file.
+    if (isShell(event.toolName)) {
+      const cmd = (event.input as { command?: unknown }).command;
+      const sedRanges = typeof cmd === 'string' ? shellReadRanges(cmd) : [];
+      if (sedRanges.length) {
+        const checked: { path: string; from: number; to: number; times: number; refused: boolean }[] = [];
+        for (const sr of sedRanges) {
+          let disk: string[];
+          try { disk = readFileSync(resolve(ctx.cwd, sr.path), 'utf8').replaceAll('\r', '').split('\n'); } catch { checked.length = 0; break; }
+          if (disk.at(-1) === '') disk.pop();
+          const end = Math.min(sr.to, disk.length);
+          if (end < sr.from || end - sr.from + 1 < repeatLines) { checked.length = 0; break; }
+          const rep = readRepeatCount(branch, sr.path, sr.from, end, disk);
+          checked.push({ path: sr.path, from: sr.from, to: end, ...rep });
+        }
+        if (checked.length === sedRanges.length && checked.every(item => item.times >= sameOutputs && !item.refused)) {
+          const first = checked[0]!;
+          return { block: true, reason: `${warpMark} not run. Lines ${first.from}–${first.to} of ${first.path} were already read ${first.times} times since the file last changed. Edit, search with grep, run a check, or finish — ask again if you need them once more.]` };
+        }
+      }
+      return;
+    }
     if (event.toolName !== 'read') return;
     const input = event.input as { path?: unknown; offset?: unknown; limit?: unknown };
     if (typeof input.path !== 'string') return;
