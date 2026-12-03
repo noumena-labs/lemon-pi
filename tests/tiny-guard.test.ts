@@ -17,7 +17,7 @@ function guards(cwd: string) {
   return { state,
     turn: () => handlers.get('turn_start')!({}, ctx()),
     call: (toolName: string, input: Record<string, unknown>, id?: string, provider?: string) => handlers.get('tool_call')!({ toolName, input }, ctx(id, provider)),
-    result: (toolName: string, text: string, id?: string) => handlers.get('tool_result')!({ toolName, input: {}, content: [{ type: 'text', text }], isError: false }, ctx(id)) };
+    result: (toolName: string, text: string, id?: string, isError = false) => handlers.get('tool_result')!({ toolName, input: {}, content: [{ type: 'text', text }], isError }, ctx(id)) };
 }
 const numbered = (count: number, from = 1) => Array.from({ length: count }, (_, at) => `line ${String(from + at).padStart(3, '0')}: ${'const total = count(inventory);'.padEnd(50, ' ')}`);
 const read = (text: string, id = 'r') => ({ role: 'toolResult', toolCallId: id, toolName: 'read', content: [{ type: 'text', text }], isError: false });
@@ -94,7 +94,12 @@ it('refuses once a read of lines the request already holds, and lets it through 
   expect(g.call('read', { path: 'big.js', offset: 31 })).toBeUndefined();
   g.turn();
   expect(again()).toBeUndefined();
-  // It is refused again the next time round, and not once the file differs from what was read.
+  // It is refused again the next time round; nudging offset by +1 (overlapping range) passes immediately instead of looping.
+  g.turn();
+  expect(again()?.block).toBe(true);
+  g.turn();
+  expect(g.call('read', { path: 'big.js', offset: 2, limit: 29 })).toBeUndefined();
+  // Once consumed, another read of the same range is refused again until the file differs from what was read.
   g.turn();
   expect(again()?.block).toBe(true);
   await writeFile(join(cwd, 'big.js'), `${['// changed', ...numbered(99, 2)].join('\n')}\n`);
@@ -110,14 +115,20 @@ it('refuses once a read of lines the request already holds, and lets it through 
 it('cuts other tools\' output to the turn\'s share, and refuses code that copies a Warp note', async () => {
   const cwd = await mkdtemp(join(tmpdir(), 'warp-guard-'));
   const g = guards(cwd);
+  // Passing non-read tool output shares `readChars` (window / 8) so `sed`/`grep` loops don't trigger 1-turn compaction spirals.
   const output = numbered(300).join('\n');
   const cut = g.result('bash', output)!.content![0]!.text;
-  expect(cut.startsWith(`${numbered(20).join('\n')}\n[Warp: 260 of 300 lines left out here;`)).toBe(true);
-  expect(cut.endsWith(numbered(20, 281).join('\n'))).toBe(true);
+  expect(cut.startsWith(`${numbered(15).join('\n')}\n[Warp: 270 of 300 lines left out here;`)).toBe(true);
+  expect(cut.endsWith(numbered(15, 286).join('\n'))).toBe(true);
   // The next output of the same turn gets what is left, and a new turn the whole share again.
   expect(g.result('grep', output)!.content![0]!.text.startsWith(`${numbered(3).join('\n')}\n[Warp: 294 of 300 lines left out here;`)).toBe(true);
   g.turn();
   expect(g.result('bash', output)!.content![0]!.text).toBe(cut);
+  // Failing commands (`isError: true`) still keep the full `turnChars` (window / 6) for full test/compiler tracebacks.
+  g.turn();
+  const errCut = g.result('bash', output, undefined, true)!.content![0]!.text;
+  expect(errCut.startsWith(`${numbered(20).join('\n')}\n[Warp: 260 of 300 lines left out here;`)).toBe(true);
+  expect(errCut.endsWith(numbered(20, 281).join('\n'))).toBe(true);
   g.turn();
   for (const untouched of [g.result('bash', 'ok'), g.result('read', output), g.result('write', output), g.result('edit', output), g.result('bash', output, 'large')]) expect(untouched).toBeUndefined();
   // A single huge minified line in a read (which `linesThatFit` cannot split by line count) IS bounded cleanly.

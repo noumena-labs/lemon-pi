@@ -211,18 +211,26 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
     if (!configured) return undefined;
     return smallWindowEscalated(ctx.sessionManager?.getBranch() ?? [], configured.contextWindow) ? configured : undefined;
   };
-  // Characters this turn's results have taken, and the reads refused once, which pass when asked again.
+  // Characters this turn's results have taken, and the read ranges refused once ("already above"), which pass on retry.
   let spent = 0;
-  const refused = new Set<string>();
+  const refused: { path: string; from: number; to: number }[] = [];
+  const clearOverlaps = (path: string, from?: number, to?: number) => {
+    for (let i = refused.length - 1; i >= 0; i--) {
+      const r = refused[i]!;
+      if (r.path === path && (from === undefined || to === undefined || (r.from <= to && r.to >= from))) refused.splice(i, 1);
+    }
+  };
   pi.on('turn_start', () => { spent = 0; });
   pi.on('tool_call', (event, ctx) => {
     const configured = guarded(ctx);
     if (!configured) return;
     if (event.toolName === 'write' || event.toolName === 'edit') {
-      const input = event.input as { content?: unknown; newText?: unknown; edits?: unknown };
+      const input = event.input as { path?: unknown; file_path?: unknown; content?: unknown; newText?: unknown; edits?: unknown };
       const texts = [input.content, input.newText, ...(Array.isArray(input.edits) ? input.edits.map(edit => (edit as { newText?: unknown }).newText) : [])];
       if (texts.some(code => typeof code === 'string' && warpNote.test(code)))
         return { block: true, reason: `${warpMark} text starting [Warp is a note from Warp, not code. Write the real code.]` };
+      const changedPath = normPath(input.path ?? input.file_path);
+      if (changedPath) clearOverlaps(changedPath);
       return;
     }
     const branch = ctx.sessionManager.getBranch();
@@ -244,22 +252,24 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
     if (!fit) return;
     const to = from + fit - 1;
     const slice = lines.slice(from - 1, from - 1 + fit).join('\n');
-    const key = `${input.path}:${from}:${fit}`;
+    const keyPath = normPath(input.path);
+    const hadOverlapRefusal = refused.some(r => r.path === keyPath && r.from <= to && r.to >= from);
     // Only an earlier read of this file counts, and only for a few lines or more: one short line, such as a closing
-    // brace, is in many results that are no read of these lines.
-    const messages = fit >= repeatLines && !refused.has(key) ? ctx.sessionManager.buildSessionProjection().messages : [];
+    // brace, is in many results that are no read of these lines. Match prior refusals by overlapping range so nudging
+    // `offset` by +1 does not trap greedy decoding in a chain of repeated refusals.
+    const messages = fit >= repeatLines && !hadOverlapRefusal ? ctx.sessionManager.buildSessionProjection().messages : [];
     const reads = new Set(messages.flatMap(message => message.role !== 'assistant' ? [] : message.content.flatMap(part =>
-      part.type === 'toolCall' && part.name === 'read' && part.arguments.path === input.path ? [part.id] : [])));
+      part.type === 'toolCall' && part.name === 'read' && normPath(part.arguments.path ?? part.arguments.file_path) === keyPath ? [part.id] : [])));
     if (slice.trim() && messages.some(message => message.role === 'toolResult' && reads.has(message.toolCallId) && !message.isError
       && message.content.some(part => part.type === 'text' && part.text.replaceAll('\r', '').includes(slice)))) {
-      refused.add(key);
+      refused.push({ path: keyPath, from, to });
       return { block: true, reason: `${warpMark} lines ${from}–${to} of ${input.path} are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]` };
     }
     const repeat = readRepeatCount(branch, input.path, from, to, lines);
     if (repeat.times >= sameOutputs && !repeat.refused) {
       return { block: true, reason: `${warpMark} not run. Lines ${from}–${to} of ${input.path} were already read ${repeat.times} times since the file last changed. Edit, search with grep, run a check, or finish — ask again if you need them once more.]` };
     }
-    refused.delete(key);
+    clearOverlaps(keyPath, from, to);
     spent += Math.min(slice.length, readChars(configured.contextWindow));
     // Pi's read then says how many lines follow and the offset to continue from.
     if (from - 1 + fit < lines.length || typeof input.limit === 'number') input.limit = fit;
@@ -276,7 +286,10 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
       const fitted = fitOutput(output, limit);
       return fitted === output ? undefined : { content: [{ type: 'text', text: `${fitted}\n${warpMark} a single line in this read is too long to fit this window; use grep to inspect specific parts or format across multiple lines.]` }] };
     }
-    const fitted = fitOutput(output, Math.max(leastRead, turnChars(configured.contextWindow) - spent));
+    // Non-error shell/search output shares `readChars` (window / 8) so `sed`/`grep` loops do not trigger 1-turn
+    // compaction spirals; failing commands (`isError: true`) keep the full `turnChars` (window / 6) for tracebacks.
+    const budget = event.isError ? turnChars(configured.contextWindow) : readChars(configured.contextWindow);
+    const fitted = fitOutput(output, Math.max(leastRead, budget - spent));
     spent += fitted.length;
     return fitted === output ? undefined : { content: [{ type: 'text', text: fitted }] };
   });

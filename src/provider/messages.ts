@@ -3,6 +3,7 @@ import type { WarpCapabilities, WarpContent, WarpMessage, WarpRequest } from '..
 import { convertTools } from './tools.js';
 import { leanTools } from './lean-prompt.js';
 import { replayedReasoning } from './small-window.js';
+import { warpMark } from './tiny-guard.js';
 
 // Pi's own wording, so a Warp model reads an omitted image the way Pi's other text-only models do.
 const userImagePlaceholder = '(image omitted: model does not support images)';
@@ -34,6 +35,16 @@ function textOnly(content: readonly { type: string; text?: string }[], placehold
 export function convertMessages(context: TranscriptContext, capabilities: WarpCapabilities, model?: string, leanWindow?: number): WarpMessage[] {
   const conversation = context.messages.filter((message): message is Exclude<Message, SystemMessage> =>
     message.role !== 'system' && (message.role !== 'assistant' || (message.stopReason !== 'error' && message.stopReason !== 'aborted')));
+  // Tool calls answered only by a Warp guard refusal did no real work; omitting their reasoning breaks greedy echo loops.
+  const refusedCalls = new Set<string>();
+  if (leanWindow !== undefined) {
+    for (const message of conversation) {
+      if (message.role === 'toolResult' && message.isError
+        && message.content.some(part => part.type === 'text' && typeof part.text === 'string' && part.text.startsWith(warpMark))) {
+        refusedCalls.add(message.toolCallId);
+      }
+    }
+  }
   return conversation.map((message): WarpMessage => {
     if (message.role === 'user') {
       return { role: 'user', content: typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : textOnly(message.content, userImagePlaceholder) };
@@ -43,11 +54,13 @@ export function convertMessages(context: TranscriptContext, capabilities: WarpCa
       return { role: 'toolResult', toolCallId: message.toolCallId, toolName: message.toolName, content: textOnly(message.content, toolImagePlaceholder), isError: message.isError };
     }
     const reasons = capabilities.thinking && message.provider === 'warp' && message.model === model;
+    const callIds = message.content.flatMap(block => block.type === 'toolCall' ? [block.id] : []);
+    const onlyRefused = leanWindow !== undefined && callIds.length > 0 && callIds.every(id => refusedCalls.has(id));
     const changed = message.content.some(block => block.type === 'toolCall' && (block.name === 'write' || block.name === 'edit'));
     return { role: 'assistant', content: message.content.flatMap((block): WarpContent[] => {
       if (block.type === 'text') return [{ type: 'text', text: block.text }];
       if (block.type === 'thinking') {
-        if (block.redacted || !block.thinking?.trim()) return [];
+        if (block.redacted || !block.thinking?.trim() || onlyRefused) return [];
         const thinking = leanWindow === undefined ? block.thinking : replayedReasoning(block.thinking, changed, leanWindow);
         if (thinking === undefined) return [];
         return [reasons ? { type: 'thinking', thinking } : { type: 'text', text: thinking }];

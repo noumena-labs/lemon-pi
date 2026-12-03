@@ -62,6 +62,13 @@ describe('context conversion', () => {
     expect(kept.thinking.length).toBeLessThanOrEqual(1843); expect(kept.thinking.length).toBeGreaterThan(1780);
     // A larger window sends it all.
     expect(convertContext(transcript({ messages: [read] }), model.id, model.capabilities).messages[0]).toMatchObject({ content: [{ type: 'thinking', thinking: found }, { type: 'toolCall' }] });
+    // In a tiny window, a turn whose calls were all refused by a Warp guard drops its reasoning to break greedy echo loops.
+    const refusedTurn = { ...assistant(), content: [{ type: 'thinking' as const, thinking: 'Check lines 70-79 again.' }, { type: 'toolCall' as const, id: 'ref-1', name: 'read', arguments: { path: 'a' } }] };
+    const refusedResult = { role: 'toolResult' as const, toolCallId: 'ref-1', toolName: 'read', content: [{ type: 'text' as const, text: '[Warp: lines 70–79 of a are already above.]' }], isError: true, timestamp: 2 };
+    const convertedTiny = convertContext(transcript({ messages: [refusedTurn, refusedResult] }), model.id, model.capabilities, {}, 6144).messages;
+    expect(convertedTiny[0]).toEqual({ role: 'assistant', content: [{ type: 'toolCall', id: 'ref-1', name: 'read', arguments: { path: 'a' } }] });
+    const convertedLarge = convertContext(transcript({ messages: [refusedTurn, refusedResult] }), model.id, model.capabilities).messages;
+    expect(convertedLarge[0]!.content[0]).toEqual({ type: 'thinking', thinking: 'Check lines 70-79 again.' });
   });
   it('leaves aborted and failed turns out of the history', () => {
     const partial = { ...assistant(), stopReason: 'aborted' as const, content: [{ type: 'text' as const, text: 'Half an ans' }] };

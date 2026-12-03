@@ -80,7 +80,16 @@ export function stepLabel(name: string, args: Record<string, unknown>, resultTex
     return `read ${path}${from ? ` from line ${from}` : ''}`;
   }
   const target = typeof args.command === 'string' ? args.command : typeof args.pattern === 'string' ? `${args.pattern}${path ? ` in ${path}` : ''}` : path ?? JSON.stringify(args);
-  return `${name} ${capped(oneLine(target), 100)}`;
+  return `${name} ${capped(oneLine(target), 72)}`;
+}
+
+/** Tool call IDs whose results were Warp guard refusals (reasoning on those turns is not replayed; messages.ts). */
+function refusedCallIds(messages: readonly AgentMessage[]): Set<string> {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    if (message.role === 'toolResult' && message.isError && text(message).startsWith(warpMark)) ids.add(message.toolCallId);
+  }
+  return ids;
 }
 
 /** What a tiny window's request holds besides its messages: the system prompt and the tools as declared. */
@@ -92,23 +101,27 @@ export function requestChars(pi: Pick<ExtensionAPI, 'getActiveTools' | 'getAllTo
 }
 
 /** Characters of a message as a tiny window's request sends it: its text, its calls, and as much of its reasoning as is sent again. */
-function sentChars(message: AgentMessage, contextWindow: number): number {
+function sentChars(message: AgentMessage, contextWindow: number, refused?: ReadonlySet<string>): number {
   if (message.role === 'compactionSummary') return message.summary.length + summaryFrameChars;
   if (message.role !== 'assistant') return text(message).length;
+  const callIds = message.content.flatMap(part => part.type === 'toolCall' ? [part.id] : []);
+  const onlyRefused = refused !== undefined && callIds.length > 0 && callIds.every(id => refused.has(id));
   const changed = message.content.some(part => part.type === 'toolCall' && changes(part.name));
   return message.content.reduce((sum, part) => sum + (part.type === 'text' ? part.text.length : part.type === 'toolCall' ? part.name.length + JSON.stringify(part.arguments).length
-    : part.type === 'thinking' ? replayedReasoning(part.thinking, changed, contextWindow)?.length ?? 0 : 0), 0);
+    : part.type === 'thinking' ? (onlyRefused ? 0 : replayedReasoning(part.thinking, changed, contextWindow)?.length ?? 0) : 0), 0);
 }
 
 /** Calibrated chars/token for `messages` using the latest measured Warp usage, or `tinyCharsPerToken` when unavailable. */
 export function effectiveCharsPerToken(messages: readonly AgentMessage[], fixedChars: number, contextWindow: number): number {
-  return calibratedCharsPerToken(messages, fixedChars, requestSlack, message => sentChars(message, contextWindow));
+  const refused = refusedCallIds(messages);
+  return calibratedCharsPerToken(messages, fixedChars, requestSlack, message => sentChars(message, contextWindow, refused));
 }
 
 /** Tokens the request made of `messages` takes, about, with `fixedChars` of prompt and tools. */
 export function requestTokens(messages: readonly AgentMessage[], fixedChars: number, contextWindow: number, ratio?: number): number {
-  const perToken = ratio ?? effectiveCharsPerToken(messages, fixedChars, contextWindow);
-  return Math.ceil((fixedChars + messages.reduce((sum, message) => sum + sentChars(message, contextWindow), 0)) / perToken) + requestSlack;
+  const refused = refusedCallIds(messages);
+  const perToken = ratio ?? calibratedCharsPerToken(messages, fixedChars, requestSlack, message => sentChars(message, contextWindow, refused));
+  return Math.ceil((fixedChars + messages.reduce((sum, message) => sum + sentChars(message, contextWindow, refused), 0)) / perToken) + requestSlack;
 }
 
 /** Whether the request made of `messages` leaves a reply less than a quarter of the window. */
@@ -434,7 +447,11 @@ function trailingExchanges(entries: readonly SessionEntry[], max = maxKeptExchan
       if (onlyChanged(exchange.messages)) break;
     } else {
       if (onlyChanged(exchange.messages)) break;
+      // Never carry chains of consecutive guard refusals across checkpoints: keep at most one trailing refusal paired
+      // with the single non-refusal exchange it refers to (a chain of refusals drops cleanly to a fresh checkpoint).
+      if (isGuardRefusal(exchange.messages)) break;
       found.unshift(exchange);
+      if (isGuardRefusal(found.at(-1)!.messages)) break;
     }
     at--;
   }

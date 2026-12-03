@@ -75,9 +75,21 @@ it('writes the checkpoint of a loop of reads: each repeat marked, the next STUB 
   const readThenRefused = [user('ask', 'Read store.py.'), ...exchange('r1', 'read', top, 'y'.repeat(1800)),
     ...exchange('r2', 'read', top, '[Warp: lines 1–54 of store.py are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]', true)];
   expect(buildCheckpoint(cwd, readThenRefused, 6144, 2400).firstKeptEntryId).toBe('r1');
-  const hugeReadThenRefused = [user('ask', 'Read store.py.'), ...exchange('r1', 'read', top, 'y'.repeat(6500)),
+  const hugeReadThenRefused = [user('ask', 'Read store.py.'), ...exchange('r1', 'read', top, 'y'.repeat(7500)),
     ...exchange('r2', 'read', top, '[Warp: lines 1–54 of store.py are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]', true)];
   expect(buildCheckpoint(cwd, hugeReadThenRefused, 6144, 2400).firstKeptEntryId).toBeNull();
+  // A chain of consecutive guard refusals is dropped cleanly to a fresh checkpoint instead of echoing refusal loops.
+  const refusalChain = [
+    user('ask', 'Read store.py.'),
+    ...exchange('r1', 'read', top, 'y'.repeat(800)),
+    ...exchange('r2', 'read', top, '[Warp: lines 1–54 of store.py are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]', true),
+    ...exchange('r3', 'read', { path: 'store.py', offset: 2, limit: 53 }, '[Warp: lines 2–54 of store.py are already above, from your earlier read, and the file has not changed. Act on them now: edit, or read other lines.]', true),
+  ];
+  expect(buildCheckpoint(cwd, refusalChain, 6144, 2400).firstKeptEntryId).toBeNull();
+  // requestTokens omits reasoning on a Warp-refused turn (matching convertMessages).
+  const normalToks = requestTokens([...exchange('ok1', 'read', top, 'ok').map(e => (e as { message: unknown }).message)] as never, 0, 6144, 2.4);
+  const refusedToks = requestTokens([...exchange('rf1', 'read', top, '[Warp: not run. Lines 1–54 were already read.]', true).map(e => (e as { message: unknown }).message)] as never, 0, 6144, 2.4);
+  expect(refusedToks).toBeLessThan(normalToks - 300);
   // An exchange that only changed files stays within a fifth of the window: the view holds what it did, and the next
   // edit needs the room. One Warp answered, or that failed, stays together with its preceding reads when they fit.
   const edit = (chars: number, said = 'Successfully replaced 1 block(s) in store.py.\n[Warp check of store.py: 3 lines; 1 STUB line left, at 2.]', isError = false) =>

@@ -317,9 +317,11 @@ and a line Warp names must be shown, or the model reads the file to find it.
   it. Pi's built-in tools are declared with one-line descriptions and no parameter
   descriptions, for that request only, so the prompt and tools take about 1,000 tokens instead
   of 1,840.
-- **Reasoning** (`replayedReasoning` in `src/provider/small-window.ts`). A reply's reasoning is
-  sent again with it, whole, when it is at most an eighth of the window. Longer reasoning of a
-  reply that wrote or edited is left out: what it planned is on disk and in the file view.
+- **Reasoning** (`replayedReasoning` in `src/provider/small-window.ts`, `src/provider/messages.ts`).
+  A reply's reasoning is sent again with it, whole, when it is at most an eighth of the window.
+  Longer reasoning of a reply that wrote or edited is left out: what it planned is on disk and in
+  the file view. Reasoning of a reply whose calls were all refused by a Warp guard is also left out,
+  so greedy decoding does not verbatim-echo a refusal's reasoning across consecutive turns.
   Longer reasoning of a reply that only read or ran something is sent as its end, an eighth of
   the window from a line or sentence start, since what it found is nowhere else and its
   conclusion comes last. Left out whole, one reply's 1,852 characters (9 over the limit) held
@@ -381,16 +383,18 @@ and a line Warp names must be shown, or the model reads the file to find it.
   or a syntax error. Room left at the level that fits goes to quoting more stubs: a model fills
   several per edit, and shown four it read the file for the others.
 - **Bounded results** (`src/provider/tiny-guard.ts`). What enters the history stays in it until the
-  next checkpoint, so it is bounded when it is made. A turn's `read` calls share an eighth of the
-  window (`readChars()`, ~770 tokens at 6,144), so two reads fit in view together between
-  checkpoints with KV-cache reuse; a single minified line wider than that budget is also bounded
-  in `tool_result`. Other tool output shares a sixth of the window and keeps its first and its
-  last whole lines, with a count of what was left out between them: a command says what it ran at
-  the start, and a test run or a compiler puts what failed at the end.
+  next checkpoint, so it is bounded when it is made. A turn's `read` calls and passing (`isError:
+  false`) shell/search outputs share an eighth of the window (`readChars()`, ~770 tokens at 6,144),
+  so two reads or `sed`/`grep` inspections fit in view together between checkpoints with KV-cache
+  reuse; a single minified line wider than that budget is also bounded in `tool_result`. Failing
+  commands (`isError: true`) keep the full sixth of the window (`turnChars()`) and keep their first
+  and last whole lines, with a count of what was left out between them: a command says what it ran
+  at the start, and a test run or a compiler puts what failed at the end.
 - **Redundant reads** (`src/provider/tiny-guard.ts`). A `read` of three lines or more whose exact
   lines are already in an earlier read of the same file is refused once, with a note that the
-  lines are above and unchanged. Other lines, a file that changed, the same text in some other
-  tool's output, and the same read asked a second time all pass.
+  lines are above and unchanged. Prior refusals are tracked by overlapping range (so nudging
+  `offset` by `+1` passes on retry instead of triggering a refusal loop). Other lines, a file that
+  changed, the same text in some other tool's output, and an overlapping retry all pass.
 - **Repeated calls and overlapping reads** (`sameRuns` and `readRepeatCount` in
   `src/provider/tiny-guard.ts`). Decoding is greedy, so a model that reaches a call from some
   output reaches it again from the same output: one run made the same shell command 27 times in a
