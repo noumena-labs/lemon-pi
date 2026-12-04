@@ -297,7 +297,7 @@ describe('a tiny window', () => {
       '2. edit game.js: replaced "draw()" (1 line now) → failed: Could not find edits[0] in game.js.',
       '[Warp file view, read from disk now]', 'game.js (3 lines): syntax OK', '1: function draw() { burst(); }',
       'STUB lines at 2, exactly as on disk (each is the whole oldText of an edit):', 'function update(dt) { /* STUB: move the balls */ }',
-      'Next: fill the STUB lines in game.js with edit, a few per call, starting at line 2. A STUB line quoted above is its exact oldText; no read is needed.',
+      'Next: fill the STUB lines in game.js with edit, a few per call, starting at line 2. A STUB line quoted above is its exact oldText; check earlier helpers first if you need their exact fields or return values.',
       'Below is your last step with its result, as it happened. It is done: it is the last step listed, and the file view already includes it. Continue from its result.'].join('\n'));
     // The last exchange stays as the model made it; nothing of the reasoning or the written code is in the checkpoint.
     expect(result.firstKeptEntryId).toBe('edit');
