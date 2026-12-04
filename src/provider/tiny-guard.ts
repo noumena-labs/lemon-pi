@@ -2,24 +2,25 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { ExtensionAPI, SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { WarpModel } from '../runtime/types.js';
+import { writtenTexts } from './outline.js';
 import { smallWindowEscalated, tinyCharsPerToken } from './small-window.js';
 
 /**
  * Everything a tiny window's history holds stays in it as it was made until the next checkpoint (checkpoint.ts), so
- * what enters it is bounded when it is made. Reads share an eighth of the window per turn (so two reads fit in view
- * together between checkpoints with KV-cache reuse); other tool output shares a sixth, keeping its first and last
- * whole lines. A read whose exact lines are already in the request is refused once, and a read where at least 80% of
- * its lines have already been read twice on the unchanged file (even across shell calls or shifted offset/limit) is
- * refused once. In 16K–32K windows these guards stay dormant until an output/truncation issue triggers escalation
- * (docs/CONTEXT_RECOVERY.md).
+ * what enters it is bounded when it is made. Reads and passing tool output share an eighth of the window per turn (so
+ * inspections fit in view together between checkpoints with KV-cache reuse); failing command output keeps a sixth,
+ * keeping its first and last whole lines. A read whose exact lines are already in the request is refused once, and a
+ * read where at least 80% of its lines have already been read twice on the unchanged file (even across shell calls or
+ * shifted offset/limit) is refused once. In 16K–32K windows these guards stay dormant until an output/truncation
+ * issue triggers escalation (docs/CONTEXT_RECOVERY.md).
  */
 
 /** What Warp's own notes start with; never code for the model to write. */
 export const warpMark = '[Warp:';
 const warpNote = /^\s*\[Warp(?::| check of | file view)/;
-/** The share of a window non-read tool results of one turn may take: a sixth. */
+/** The share of a window failing command output of one turn may take: a sixth. */
 const turnShare = 6;
-/** The share of a window `read` results of one turn may take: an eighth, so two reads fit together without thrashing checkpoints. */
+/** The share of a window reads and passing tool output of one turn may take: an eighth. */
 const readShare = 8;
 /** Characters below which what is left of a turn's share is not worth a read. */
 const leastRead = 200;
@@ -32,9 +33,47 @@ const overlapThreshold = 0.8;
 /** Characters of that output a refusal quotes. */
 const quotedOutput = 600;
 /** Pi's tools that change nothing: one called between two runs of another call leaves the second as the first. */
-const readOnly = new Set(['read', 'grep', 'find', 'ls']);
-const isShell = (name: string) => name === 'bash' || name === 'powershell';
-const normPath = (value: unknown) => typeof value === 'string' ? value.replaceAll('\\', '/').replace(/^\.\//, '') : '';
+export const readOnlyTools = new Set(['read', 'grep', 'find', 'ls']);
+export const isShell = (name: string) => name === 'bash' || name === 'powershell';
+export const normPath = (value: unknown) => typeof value === 'string' ? value.replaceAll('\\', '/').replace(/^\.\//, '') : '';
+/** Whether a tool error text is one of Warp's repeat/redundant-read guard refusals. */
+export const isGuardRefusalText = (value: string) => value.includes('are already above') || value.includes('not run. This same call') || value.includes('were already read');
+
+/** Reads a text file as LF-normalized lines (without a trailing empty element), or undefined if unreadable. */
+export function readDiskLines(cwd: string, file: string): string[] | undefined {
+  try {
+    const lines = readFileSync(resolve(cwd, file), 'utf8').replaceAll('\r', '').split('\n');
+    if (lines.at(-1) === '') lines.pop();
+    return lines;
+  } catch { return undefined; }
+}
+
+/** Builds a lookup map of toolCallId -> result for all toolResult entries on the branch. */
+export function toolResultsMap(entries: readonly SessionEntry[]): Map<string, { isError: boolean; text: string }> {
+  const results = new Map<string, { isError: boolean; text: string }>();
+  for (const entry of entries) if (entry.type === 'message' && entry.message.role === 'toolResult')
+    results.set(entry.message.toolCallId, { isError: entry.message.isError, text: entry.message.content.map(part => part.type === 'text' ? part.text : '').join('') });
+  return results;
+}
+
+/** Tool call IDs whose results were Warp guard refusals (reasoning on those turns is not replayed; messages.ts, checkpoint.ts). */
+export function refusedCallIds(messages: readonly { role: string; isError?: boolean; toolCallId?: string; content?: unknown }[]): Set<string> {
+  const ids = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== 'toolResult' || !message.isError || typeof message.toolCallId !== 'string') continue;
+    const content = message.content;
+    if (typeof content === 'string' ? content.startsWith(warpMark)
+      : Array.isArray(content) && content.some(part => part?.type === 'text' && typeof part.text === 'string' && part.text.startsWith(warpMark))) {
+      ids.add(message.toolCallId);
+    }
+  }
+  return ids;
+}
+
+/** Whether a single-range `sed -n` output still matches the current lines on disk verbatim (untruncated). */
+export function sedRangeMatchesDisk(disk: readonly string[] | undefined, range: { from: number; to: number }, resultText: string, rangeCount: number): boolean {
+  return rangeCount === 1 && disk !== undefined && !resultText.includes(warpMark) && readMatchesDisk(disk, range, resultText);
+}
 
 export const turnChars = (contextWindow: number) => Math.floor(contextWindow / turnShare * tinyCharsPerToken);
 export const readChars = (contextWindow: number) => Math.floor(contextWindow / readShare * tinyCharsPerToken);
@@ -138,9 +177,7 @@ export function fitOutput(text: string, chars: number): string {
  * between changed its context by one more step line (docs/CONTEXT_RECOVERY.md, "Tiny windows").
  */
 export function sameRuns(entries: readonly SessionEntry[], name: string, input: unknown): { times: number; output: string; refused: boolean } {
-  const results = new Map<string, { text: string; isError: boolean }>();
-  for (const entry of entries) if (entry.type === 'message' && entry.message.role === 'toolResult')
-    results.set(entry.message.toolCallId, { text: entry.message.content.map(part => part.type === 'text' ? part.text : '').join(''), isError: entry.message.isError });
+  const results = toolResultsMap(entries);
   const key = JSON.stringify(input), outputs: { text: string; isError: boolean }[] = [];
   let refused: boolean | undefined;
   walk: for (let at = entries.length - 1; at >= 0; at--) {
@@ -156,7 +193,7 @@ export function sameRuns(entries: readonly SessionEntry[], name: string, input: 
         if (notRun) continue;
         if (outputs.length && (outputs[0]!.text !== result.text || outputs[0]!.isError !== result.isError)) break walk;
         outputs.push(result);
-      } else if (!notRun && !readOnly.has(part.name) && !((part.name === 'write' || part.name === 'edit') && result.isError)) break walk;
+      } else if (!notRun && !readOnlyTools.has(part.name) && !((part.name === 'write' || part.name === 'edit') && result.isError)) break walk;
     }
   }
   return { times: outputs.length, output: outputs[0]?.text ?? '', refused: refused ?? false };
@@ -171,9 +208,7 @@ export function sameRuns(entries: readonly SessionEntry[], name: string, input: 
  */
 export function readRepeatCount(entries: readonly SessionEntry[], file: string, from: number, to: number, diskLines?: readonly string[]): { times: number; refused: boolean } {
   if (to < from || to - from + 1 < repeatLines) return { times: 0, refused: false };
-  const results = new Map<string, { text: string; isError: boolean }>();
-  for (const entry of entries) if (entry.type === 'message' && entry.message.role === 'toolResult')
-    results.set(entry.message.toolCallId, { text: entry.message.content.map(part => part.type === 'text' ? part.text : '').join(''), isError: entry.message.isError });
+  const results = toolResultsMap(entries);
   const want = normPath(file);
   const ranges: { from: number; to: number }[] = [];
   let refused: boolean | undefined, sawShell = false;
@@ -218,9 +253,7 @@ export function readRepeatCount(entries: readonly SessionEntry[], file: string, 
             if (normPath(sr.path) !== want) continue;
             const end = diskLines ? Math.min(sr.to, diskLines.length) : sr.to;
             if (end < sr.from) continue;
-            if (sawShell) {
-              if (sedRanges.length !== 1 || !diskLines || result.text.includes(warpMark) || !readMatchesDisk(diskLines, { from: sr.from, to: end }, result.text)) break walk;
-            }
+            if (sawShell && !sedRangeMatchesDisk(diskLines, { from: sr.from, to: end }, result.text, sedRanges.length)) break walk;
             if (refused === undefined && sr.from <= to && end >= from) refused = false;
             ranges.push({ from: sr.from, to: end });
           }
@@ -231,7 +264,7 @@ export function readRepeatCount(entries: readonly SessionEntry[], file: string, 
       } else if (!notRun) {
         if (part.name === 'write' || part.name === 'edit') {
           if (!result.isError && target === want) break walk;
-        } else if (!readOnly.has(part.name)) {
+        } else if (!readOnlyTools.has(part.name)) {
           break walk;
         }
       }
@@ -270,14 +303,14 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
       if (r.path === path && (from === undefined || to === undefined || (r.from <= to && r.to >= from))) refused.splice(i, 1);
     }
   };
+  pi.on('session_start', () => { spent = 0; refused.length = 0; });
   pi.on('turn_start', () => { spent = 0; });
   pi.on('tool_call', (event, ctx) => {
     const configured = guarded(ctx);
     if (!configured) return;
     if (event.toolName === 'write' || event.toolName === 'edit') {
-      const input = event.input as { path?: unknown; file_path?: unknown; content?: unknown; newText?: unknown; edits?: unknown };
-      const texts = [input.content, input.newText, ...(Array.isArray(input.edits) ? input.edits.map(edit => (edit as { newText?: unknown }).newText) : [])];
-      if (texts.some(code => typeof code === 'string' && warpNote.test(code)))
+      const input = event.input as Record<string, unknown>;
+      if (writtenTexts(input).some(code => warpNote.test(code)))
         return { block: true, reason: `${warpMark} text starting [Warp is a note from Warp, not code. Write the real code.]` };
       const changedPath = normPath(input.path ?? input.file_path);
       if (changedPath) clearOverlaps(changedPath);
@@ -296,9 +329,8 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
       if (sedRanges.length) {
         const checked: { path: string; from: number; to: number; times: number; refused: boolean }[] = [];
         for (const sr of sedRanges) {
-          let disk: string[];
-          try { disk = readFileSync(resolve(ctx.cwd, sr.path), 'utf8').replaceAll('\r', '').split('\n'); } catch { checked.length = 0; break; }
-          if (disk.at(-1) === '') disk.pop();
+          const disk = readDiskLines(ctx.cwd, sr.path);
+          if (!disk) { checked.length = 0; break; }
           const end = Math.min(sr.to, disk.length);
           if (end < sr.from || end - sr.from + 1 < repeatLines) { checked.length = 0; break; }
           const rep = readRepeatCount(branch, sr.path, sr.from, end, disk);
@@ -314,9 +346,8 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
     if (event.toolName !== 'read') return;
     const input = event.input as { path?: unknown; offset?: unknown; limit?: unknown };
     if (typeof input.path !== 'string') return;
-    let lines: string[];
-    try { lines = readFileSync(resolve(ctx.cwd, input.path), 'utf8').replaceAll('\r', '').split('\n'); } catch { return; }
-    if (lines.at(-1) === '') lines.pop();
+    const lines = readDiskLines(ctx.cwd, input.path);
+    if (!lines) return;
     const from = typeof input.offset === 'number' && input.offset > 0 ? Math.floor(input.offset) : 1;
     const asked = typeof input.limit === 'number' && input.limit > 0 ? Math.floor(input.limit) : lines.length;
     const left = readChars(configured.contextWindow) - spent;

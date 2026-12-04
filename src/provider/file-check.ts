@@ -93,6 +93,7 @@ export function registerFileCheck(pi: Pick<ExtensionAPI, 'on'>, model: (id: stri
   // first or last lines are nowhere in the file is matched without them; its newText goes in whole, since it holds
   // what the model meant to stand there.
   const partial = new Map<string, { edits: { oldText?: unknown }[]; applied: number[]; mended: string[]; text: string }>();
+  pi.on('session_start', () => { partial.clear(); });
   pi.on('tool_call', (event, ctx) => {
     if (event.toolName !== 'edit' || ctx.model?.provider !== 'warp') return;
     const configured = model(ctx.model.id), input = event.input as { path?: unknown; file_path?: unknown; edits?: unknown };

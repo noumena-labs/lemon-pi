@@ -135,10 +135,7 @@ function fileState(cwd: string, entries: readonly SessionEntry[], fileOps: Sessi
   const modified = [...new Set([...touchedFiles(entries), ...fileOps.written, ...fileOps.edited])];
   const read = [...new Set([...readOnlyFiles(entries, modified), ...[...fileOps.read].filter(file => !modified.includes(file))])];
   const view = renderFileView(cwd, modified, chars, writtenStubs(entries), read);
-  return view ? `
-
-## File State
-${view}` : '';
+  return view ? `\n\n## File State\n${view}` : '';
 }
 
 /** Pi owns boundaries and persistence; this hook owns only Warp's summary policy. */

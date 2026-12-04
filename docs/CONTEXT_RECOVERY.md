@@ -241,9 +241,8 @@ In compaction (`src/provider/compaction.ts`), above 16K tokens:
   kept to its last complete line, with a note, rather than failing and stopping the task.
 
 A call cut off at the limit cannot be recovered: Sipp does not return its text. When every pass
-of a response loses its call and the history since the last checkpoint is that one response,
-Pi still has nothing to compact and ends the run with "Response was truncated before completion."
-In a tiny window Warp continues the run itself (see "Cut-off replies" under Tiny windows). Above
+of a response loses its call and Pi's one compact-and-retry has nothing to compact or is skipped,
+Warp continues the run from a fresh checkpoint (see "Cut-off replies" under Tiny windows). Above
 16K (`16K–32K`), Warp leaves sessions on stock Pi until an objective output/truncation trigger
 occurs on the current request (`smallWindowEscalated()` in `src/provider/small-window.ts`): a
 `length` stop, a cut-off summary (`cutOffMarker`), or a session-written `STUB` line. Once
@@ -261,7 +260,7 @@ What Warp does there rests on three rules.
   itself and at once, from the session and from disk.
 - **Warp quotes; it does not interpret.** What it shows of a file is lines of that file with
   their numbers. It asks the model to fix only what it is certain of: a STUB line the session
-  wrote that is still there, and JavaScript that does not parse.
+  wrote that is still there, and JavaScript or JSON that does not parse.
 - **Correctness is the model's to check.** It has a shell: it can run the code, its tests or a
   compiler. Warp does not stand in for those.
 
@@ -310,7 +309,7 @@ and a line Warp names must be shown, or the model reads the file to find it.
   in inline comments) and coarse section STUB items saying what each does, then filled a few per
   edit; what is planned and not written goes into a STUB line; `oldText` is copied exactly, and
   earlier helpers are read before guessing their fields or return values; a read returns what fits, and a search comes before reading a
-  file through; a bug is fixed in the step that notices it; Warp checks only that JavaScript
+  file through; a bug is fixed in the step that notices it; Warp checks only that JavaScript or JSON
   parses and that no STUB is left, and the rest is the model's to check with its tools. On Windows one more line says that `bash` is a Unix shell
   (`rm`, not `del`) and that scratch files belong in the working directory, not in `/tmp`: one
   run spent six turns on those two. Pi then leaves out its own tools, rules and documentation
@@ -353,8 +352,10 @@ and a line Warp names must be shown, or the model reads the file to find it.
     if a failing command was followed by a later edit;
   - the file view (below), read from disk at that moment (modified files first, then up to three
     recently read files in any remaining budget, or the full budget when no file is modified yet);
-  - the next piece of work, where Warp is certain of one: a file that does not parse, or the
-    first STUB line left. It says the line is quoted in the view, so it needs no read.
+  - the next piece of work, where Warp is certain of one: a file that does not parse (saying the
+    line is quoted above so no read is needed), or the first STUB line left (saying it is quoted
+    as exact `oldText` and to check earlier helpers if their exact fields or return values are
+    needed).
 
   Older steps give way first beyond the latest eight (and whenever over share); the latest three
   always stay (capped if over budget). Recent exchanges stay as the model made them when they leave
@@ -446,8 +447,8 @@ and a line Warp names must be shown, or the model reads the file to find it.
   written, and to write less in one call. A reply cut off in plain text with nothing unfinished on
   disk is left as the answer.
 
-At 6,144 tokens the prompt and tools take about 1,000 tokens, a checkpoint up to 1,228 and one
-turn's read up to 768 (other output up to 1,024), so two to three targeted reads fit between
+At 6,144 tokens the prompt and tools take about 1,000 tokens, a checkpoint up to 1,228, and one
+turn's read or passing command up to 768 (failing command output up to 1,024), so two to three targeted reads fit between
 checkpoints and survive a checkpoint together. Each turn between checkpoints begins with the
 previous turn's whole prompt, so only what follows is prefilled.
 

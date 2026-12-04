@@ -397,7 +397,7 @@ export class SippWarpRuntime implements WarpRuntime {
       run.cancel('caller_cancelled');
       const stopped = await response.catch(() => undefined); guard();
       diagnosticTrace('sipp-response', { ...stopped, endpoint: undefined, reasoningStopped }, traceId);
-      // Only a first pass stops its reasoning, and the next pass's result is the one Pi sees.
+      // A pass that stops its reasoning is always followed by another pass, whose result is the one Pi sees.
       return { result: { stopReason: 'length', usage: {} }, calls: [], thinking, reasoningStopped, lostTokens: 0 };
     }
     const final = await response; guard();

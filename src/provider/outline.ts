@@ -135,7 +135,7 @@ function scripts(file: string, text: string): ScriptPart[] {
       const start = text.slice(0, match.index! + match[0].indexOf('>') + 1).split('\n').length;
       const codeLines = code.split('\n').map(l => l.replace(/\r$/, ''));
       // Lines after the opening `<script>` tag determine the script's top-level indentation in an indented HTML file.
-      const indents = codeLines.slice(1).filter(l => l.trim() && !l.trim().startsWith('</script')).map(indentOf);
+      const indents = codeLines.slice(1).filter(l => l.trim()).map(indentOf);
       const baseIndent = indents.length ? Math.min(...indents) : 0;
       return { code, line: start, endLine: start + codeLines.length - 1, baseIndent };
     });
@@ -235,14 +235,21 @@ export function onDisk(cwd: string, file: string): boolean {
   try { return existsSync(resolve(cwd, file)); } catch { return false; }
 }
 
+/** Text payloads written or inserted by a `write` or `edit` tool call (`content`, `newText`, and `edits[].newText`). */
+export function writtenTexts(args: Record<string, unknown>): string[] {
+  const raw = [args.content, args.newText, ...(Array.isArray(args.edits) ? args.edits.map(edit => (edit as { newText?: unknown })?.newText) : [])];
+  return raw.filter((value): value is string => typeof value === 'string');
+}
+
 /**
  * The STUB lines the session itself wrote, trimmed. Only these are asked for: a STUB comment that was in a repository
  * before the session is not the model's to fill.
  */
 export function writtenStubs(entries: readonly SessionEntry[], also: readonly unknown[] = []): Set<string> {
   const found = new Set<string>();
-  const take = (text: unknown) => { if (typeof text === 'string') for (const line of text.split('\n')) if (stubMark.test(line)) found.add(line.trim()); };
-  const call = (args: Record<string, unknown>) => { take(args.content); take(args.newText); if (Array.isArray(args.edits)) for (const edit of args.edits) take((edit as { newText?: unknown })?.newText); };
+  const call = (args: Record<string, unknown>) => {
+    for (const text of writtenTexts(args)) for (const line of text.split('\n')) if (stubMark.test(line)) found.add(line.trim());
+  };
   for (const entry of entries) {
     if (entry.type !== 'message' || entry.message.role !== 'assistant') continue;
     for (const part of entry.message.content) if (part.type === 'toolCall' && (part.name === 'write' || part.name === 'edit')) call(part.arguments);

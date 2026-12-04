@@ -1,5 +1,3 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { CompactionEntryDraft, ExtensionAPI, SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { WarpModel } from '../runtime/types.js';
@@ -7,7 +5,7 @@ import { readOnlyFiles, renderFileView, touchedFiles } from './file-view.js';
 import { leanTools } from './lean-prompt.js';
 import { capped, pathOutline, stubsLeft, syntaxPhrase, writtenStubs } from './outline.js';
 import { calibratedCharsPerToken, lostCallDiagnostic, replayedReasoning, tinyCharsPerToken, tinyWindow } from './small-window.js';
-import { actualReadRange, readMatchesDisk, shellReadRanges, warpMark } from './tiny-guard.js';
+import { actualReadRange, isGuardRefusalText, isShell, normPath, readDiskLines, readMatchesDisk, readOnlyTools, refusedCallIds, sedRangeMatchesDisk, shellReadRanges, toolResultsMap, warpMark } from './tiny-guard.js';
 
 /**
  * A tiny window holds two or three of the model's turns beside its prompt. The model keeps those turns exactly as it
@@ -20,7 +18,7 @@ import { actualReadRange, readMatchesDisk, shellReadRanges, warpMark } from './t
  * "Tiny windows").
  */
 
-export interface CheckpointDetails {
+interface CheckpointDetails {
   readFiles: string[];
   modifiedFiles: string[];
 }
@@ -56,8 +54,6 @@ const plural = (count: number, word: string) => `${count.toLocaleString('en-US')
 const text = (message: AgentMessage) => !('content' in message) ? '' : typeof message.content === 'string' ? message.content
   : (message.content as readonly { type: string; text?: string }[]).map(part => part.type === 'text' ? part.text ?? '' : '').join('');
 const changes = (name: string) => name === 'write' || name === 'edit';
-const isShell = (name: string) => name === 'bash' || name === 'powershell';
-const readOnlyTools = new Set(['read', 'grep', 'find', 'ls']);
 
 /** What an edit replaced: the first line of its old text, quoted, in any language. */
 const replaced = (oldText: unknown) => `"${capped(typeof oldText === 'string' ? oldText.trim().split('\n')[0]!.trim() : '', 48)}"`;
@@ -83,15 +79,6 @@ export function stepLabel(name: string, args: Record<string, unknown>, resultTex
   return `${name} ${capped(oneLine(target), 72)}`;
 }
 
-/** Tool call IDs whose results were Warp guard refusals (reasoning on those turns is not replayed; messages.ts). */
-function refusedCallIds(messages: readonly AgentMessage[]): Set<string> {
-  const ids = new Set<string>();
-  for (const message of messages) {
-    if (message.role === 'toolResult' && message.isError && text(message).startsWith(warpMark)) ids.add(message.toolCallId);
-  }
-  return ids;
-}
-
 /** What a tiny window's request holds besides its messages: the system prompt and the tools as declared. */
 export function requestChars(pi: Pick<ExtensionAPI, 'getActiveTools' | 'getAllTools'>, ctx: { getSystemPrompt(): string }): number {
   const active = new Set(pi.getActiveTools());
@@ -112,7 +99,7 @@ function sentChars(message: AgentMessage, contextWindow: number, refused?: Reado
 }
 
 /** Calibrated chars/token for `messages` using the latest measured Warp usage, or `tinyCharsPerToken` when unavailable. */
-export function effectiveCharsPerToken(messages: readonly AgentMessage[], fixedChars: number, contextWindow: number): number {
+function effectiveCharsPerToken(messages: readonly AgentMessage[], fixedChars: number, contextWindow: number): number {
   const refused = refusedCallIds(messages);
   return calibratedCharsPerToken(messages, fixedChars, requestSlack, message => sentChars(message, contextWindow, refused));
 }
@@ -132,14 +119,6 @@ export function checkpointDue(messages: readonly AgentMessage[], fixedChars: num
 /** The requests the user made on the branch, in order. */
 function requestsOf(entries: readonly SessionEntry[]): string[] {
   return entries.flatMap(entry => entry.type === 'message' && entry.message.role === 'user' && text(entry.message).trim() ? [text(entry.message).trim()] : []);
-}
-
-/** Builds a lookup map of toolCallId -> result for all toolResult entries on the branch. */
-function toolResultsMap(entries: readonly SessionEntry[]): Map<string, { isError: boolean; text: string }> {
-  const results = new Map<string, { isError: boolean; text: string }>();
-  for (const entry of entries) if (entry.type === 'message' && entry.message.role === 'toolResult')
-    results.set(entry.message.toolCallId, { isError: entry.message.isError, text: text(entry.message) });
-  return results;
 }
 
 /** One line per tool call on the branch with how it ended. A call made before with no file changed in between is marked, so a loop shows as one. */
@@ -185,18 +164,11 @@ export function readCoverage(entries: readonly SessionEntry[], results: Readonly
   const byFile = new Map<string, { name: string; ranges: { from: number; to: number }[] }>();
   const closed = new Set<string>();
   const diskCache = new Map<string, string[] | undefined>();
-  const norm = (value: string) => value.replaceAll('\\', '/').replace(/^\.\//, '');
   const diskLinesOf = (file: string): string[] | undefined => {
     if (!cwd) return undefined;
-    const key = norm(file);
-    if (diskCache.has(key)) return diskCache.get(key);
-    let lines: string[] | undefined;
-    try {
-      lines = readFileSync(resolve(cwd, file), 'utf8').replaceAll('\r', '').split('\n');
-      if (lines.at(-1) === '') lines.pop();
-    } catch { lines = undefined; }
-    diskCache.set(key, lines);
-    return lines;
+    const key = normPath(file);
+    if (!diskCache.has(key)) diskCache.set(key, readDiskLines(cwd, file));
+    return diskCache.get(key);
   };
   let sawShell = false;
   walk: for (let at = entries.length - 1; at >= 0; at--) {
@@ -209,7 +181,7 @@ export function readCoverage(entries: readonly SessionEntry[], results: Readonly
       if (!result) continue;
       const notRun = result.isError && result.text.startsWith(warpMark);
       const target = typeof part.arguments.path === 'string' ? part.arguments.path : typeof part.arguments.file_path === 'string' ? part.arguments.file_path : undefined;
-      const key = target ? norm(target) : '';
+      const key = normPath(target);
       if (part.name === 'read') {
         if (result.isError || !target || closed.has(key)) continue;
         const range = actualReadRange(part.arguments, result.text);
@@ -228,12 +200,12 @@ export function readCoverage(entries: readonly SessionEntry[], results: Readonly
           const sedRanges = !result.isError && typeof part.arguments.command === 'string' ? shellReadRanges(part.arguments.command) : [];
           if (sedRanges.length) {
             for (const sr of sedRanges) {
-              const sk = norm(sr.path);
+              const sk = normPath(sr.path);
               if (closed.has(sk)) continue;
               const disk = diskLinesOf(sr.path);
               const end = disk ? Math.min(sr.to, disk.length) : sr.to;
               if (end < sr.from) continue;
-              if (sawShell && (sedRanges.length !== 1 || !disk || result.text.includes(warpMark) || !readMatchesDisk(disk, { from: sr.from, to: end }, result.text))) {
+              if (sawShell && !sedRangeMatchesDisk(disk, { from: sr.from, to: end }, result.text, sedRanges.length)) {
                 closed.add(sk);
                 continue;
               }
@@ -299,32 +271,22 @@ export function compactCommandOutput(output: string, chars: number, cwd?: string
   const cleaned = rawLines.join('\n');
   if (cleaned.length <= chars) return cleaned;
 
-  const diagIdx: number[] = [];
-  for (let i = 0; i < rawLines.length; i++) if (diagnosticLine.test(rawLines[i]!.trim())) diagIdx.push(i);
+  const diagIdx = rawLines.flatMap((line, i) => diagnosticLine.test(line.trim()) ? [i] : []);
   if (!diagIdx.length) return tailBiasedOutput(cleaned, chars);
 
-  const joinIdx = (indices: readonly number[]) => indices.map(i => rawLines[i]!).join('\n');
-  const withContext = new Set<number>(diagIdx);
-  for (const i of diagIdx) {
-    if (frameLine.test(rawLines[i]!) && i + 1 < rawLines.length && !withContext.has(i + 1)) withContext.add(i + 1);
-  }
-  const full = joinIdx([...withContext].sort((a, b) => a - b));
-  if (full.length <= chars) return full;
-
-  const frameIndices = diagIdx.filter(i => frameLine.test(rawLines[i]!));
-  const keyContext = new Set<number>(diagIdx);
-  for (const i of [frameIndices[0], frameIndices.at(-1)]) {
-    if (i !== undefined && i + 1 < rawLines.length) keyContext.add(i + 1);
-  }
-  const trimmedContext = joinIdx([...keyContext].sort((a, b) => a - b));
-  if (trimmedContext.length <= chars) return trimmedContext;
-
-  const coreOnly = joinIdx(diagIdx);
-  if (coreOnly.length <= chars) return coreOnly;
-
-  const kept = diagIdx.filter((i, pos) => !frameLine.test(rawLines[i]!) || pos === 0 || pos === diagIdx.length - 1 || i === frameIndices[0] || i === frameIndices.at(-1));
-  const compact = joinIdx(kept);
-  return compact.length <= chars ? compact : tailBiasedOutput(compact, chars);
+  const frameIdx = diagIdx.filter(i => frameLine.test(rawLines[i]!));
+  const withNext = (base: readonly number[], frames: readonly (number | undefined)[]) => {
+    const set = new Set<number>(base);
+    for (const i of frames) if (i !== undefined && i + 1 < rawLines.length) set.add(i + 1);
+    return [...set].sort((a, b) => a - b);
+  };
+  const candidates = [
+    withNext(diagIdx, frameIdx),
+    withNext(diagIdx, [frameIdx[0], frameIdx.at(-1)]),
+    diagIdx,
+    diagIdx.filter((i, pos) => !frameLine.test(rawLines[i]!) || pos === 0 || pos === diagIdx.length - 1 || i === frameIdx[0] || i === frameIdx.at(-1)),
+  ].map(indices => indices.map(i => rawLines[i]!).join('\n'));
+  return candidates.find(candidate => candidate.length <= chars) ?? tailBiasedOutput(candidates.at(-1)!, chars);
 }
 
 /**
@@ -435,8 +397,7 @@ function onlyChanged([reply, ...results]: readonly AgentMessage[]): boolean {
 
 /** Whether an exchange contains a tiny-guard refusal that refers to earlier reads or calls above it. */
 function isGuardRefusal(messages: readonly AgentMessage[]): boolean {
-  return messages.some(message => message.role === 'toolResult' && message.isError
-    && (text(message).includes('are already above') || text(message).includes('not run. This same call') || text(message).includes('were already read')));
+  return messages.some(message => message.role === 'toolResult' && message.isError && isGuardRefusalText(text(message)));
 }
 
 /**
@@ -512,11 +473,11 @@ export function buildCheckpoint(cwd: string, entries: readonly SessionEntry[], c
   const cut = cutOffReply(entries);
   const next = [nextWork(cwd, files, written), ...(cut ? [cutOffNote(cut.lost)] : [])].filter(Boolean).join('\n') || undefined;
   const noteAllowance = fixedChars === undefined ? 0 : keptNote(true, 2).length + 1;
-  const renderWith = (keptIds: ReadonlySet<string>, after?: string) => {
+  const renderWith = (keptIds: ReadonlySet<string>, keptCount = 0) => {
     const command = lastCommandNote(entries, keptIds, results, next?.includes('STUB') ? Math.floor(lastCommandChars / 2) : lastCommandChars, cwd);
     const taken = renderCheckpoint({ requests, steps: [], ...(coverage ? { coverage } : {}), ...(command ? { command } : {}), ...(next ? { next } : {}) }, chars).length + noteAllowance;
     const view = renderFileView(cwd, files, Math.max(leastViewChars, chars - taken - leastStepsChars), written, alsoRead);
-    const note = after ? keptNote(view !== undefined, Number(after)) : undefined;
+    const note = keptCount > 0 ? keptNote(view !== undefined, keptCount) : undefined;
     return renderCheckpoint({ requests, steps, ...(coverage ? { coverage } : {}), ...(command ? { command } : {}), ...(view ? { view } : {}), ...(next || note ? { next: [next, note].filter(Boolean).join('\n') } : {}) }, chars);
   };
 
@@ -530,7 +491,7 @@ export function buildCheckpoint(cwd: string, entries: readonly SessionEntry[], c
       if (suffix.length === 1 && isGuardRefusal(suffix[0]!.messages)) continue;
       if (suffix.length === 1 && onlyChanged(msgs) && requestTokens(msgs, 0, contextWindow, ratio) > Math.floor(contextWindow / keptShare)) continue;
       const keptIds = new Set(suffix.map(ex => ex.id));
-      const kept = renderWith(keptIds, String(suffix.length));
+      const kept = renderWith(keptIds, suffix.length);
       const tokens = requestTokens([{ role: 'compactionSummary', summary: kept, tokensBefore: 0, timestamp: 0 }, ...msgs], fixedChars, contextWindow, ratio);
       const minRoom = suffix.length >= 3
         ? threeExchangeRoom(contextWindow)
@@ -545,13 +506,7 @@ export function buildCheckpoint(cwd: string, entries: readonly SessionEntry[], c
   }
 
   const summary = chosen ? chosen.summary : renderWith(new Set());
-  const read = new Set<string>();
-  for (const entry of entries) {
-    if (entry.type === 'compaction') for (const file of (entry.details as { readFiles?: unknown } | undefined)?.readFiles as unknown[] ?? []) if (typeof file === 'string') read.add(file);
-    if (entry.type === 'message' && entry.message.role === 'assistant') for (const part of entry.message.content)
-      if (part.type === 'toolCall' && part.name === 'read' && typeof part.arguments.path === 'string') read.add(part.arguments.path);
-  }
-  return { summary, firstKeptEntryId: chosen ? chosen.id : null, details: { readFiles: [...read], modifiedFiles: files } };
+  return { summary, firstKeptEntryId: chosen ? chosen.id : null, details: { readFiles: readOnlyFiles(entries), modifiedFiles: files } };
 }
 
 /** Writes a tiny-window Warp model's checkpoint at the end of the turn after which a reply would lack its room. */

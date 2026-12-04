@@ -2,7 +2,7 @@ import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { WarpCapabilities } from '../runtime/types.js';
 import { namedEffort } from '../runtime/uma.js';
-import { stubMark } from './outline.js';
+import { stubMark, writtenTexts } from './outline.js';
 
 /**
  * Windows at or below this are small enough that one reply can use up the whole window, so Warp works the
@@ -29,7 +29,7 @@ export function tinyWindow(contextWindow: number): boolean {
 export const cutOffMarker = '[… the rest of this checkpoint was cut off at its output limit]';
 
 /** Objective signals that a 16K–32K session hit output/truncation pressure and should engage Warp's guards and gate. */
-export type EscalationReason = 'length' | 'summary-cutoff' | 'stub';
+type EscalationReason = 'length' | 'summary-cutoff' | 'stub';
 
 /**
  * Why a 16K–32K (`smallWindow && !tinyWindow`) session has auto-escalated on the current user request, derived
@@ -49,9 +49,7 @@ export function escalationReason(entries: readonly SessionEntry[], contextWindow
       if (entry.message.stopReason === 'length') return 'length';
       for (const part of entry.message.content) {
         if (part.type !== 'toolCall' || (part.name !== 'write' && part.name !== 'edit')) continue;
-        const args = part.arguments as { content?: unknown; newText?: unknown; edits?: unknown };
-        const texts = [args.content, args.newText, ...(Array.isArray(args.edits) ? args.edits.map(e => (e as { newText?: unknown })?.newText) : [])];
-        if (texts.some(value => typeof value === 'string' && stubMark.test(value))) return 'stub';
+        if (writtenTexts(part.arguments).some(value => stubMark.test(value))) return 'stub';
       }
     }
     if (entry.message.role === 'user') break;

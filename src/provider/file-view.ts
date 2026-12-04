@@ -22,22 +22,7 @@ const maxReadOnlyFiles = 3, minReadOnlyBudget = 240;
 /** Marks a line the view may drop to fit its budget; removed before the view is sent. */
 const droppable = '\u0000';
 
-/** The files the session wrote or edited, most recent first: from its write and edit calls, and earlier checkpoints. */
-export function touchedFiles(entries: readonly SessionEntry[]): string[] {
-  const files: string[] = [];
-  const touch = (file: unknown) => { if (typeof file === 'string' && file) { const at = files.indexOf(file); if (at >= 0) files.splice(at, 1); files.push(file); } };
-  for (const entry of entries) {
-    if (entry.type === 'compaction') for (const file of (entry.details as { modifiedFiles?: unknown } | undefined)?.modifiedFiles as unknown[] ?? []) touch(file);
-    if (entry.type !== 'message' || entry.message.role !== 'assistant') continue;
-    for (const part of entry.message.content)
-      if (part.type === 'toolCall' && (part.name === 'write' || part.name === 'edit')) touch(part.arguments.path ?? part.arguments.file_path);
-  }
-  return files.reverse();
-}
-
-/** Files the session read that are not in `modified`, most recent first: from its read calls and earlier checkpoints. */
-export function readOnlyFiles(entries: readonly SessionEntry[], modified: readonly string[] = []): string[] {
-  const excluded = new Set(modified);
+function sessionFiles(entries: readonly SessionEntry[], detailKey: 'modifiedFiles' | 'readFiles', matchTool: (name: string) => boolean, excluded: ReadonlySet<string> = new Set()): string[] {
   const files: string[] = [];
   const touch = (file: unknown) => {
     if (typeof file !== 'string' || !file || excluded.has(file)) return;
@@ -46,12 +31,22 @@ export function readOnlyFiles(entries: readonly SessionEntry[], modified: readon
     files.push(file);
   };
   for (const entry of entries) {
-    if (entry.type === 'compaction') for (const file of (entry.details as { readFiles?: unknown } | undefined)?.readFiles as unknown[] ?? []) touch(file);
+    if (entry.type === 'compaction') for (const file of (entry.details as Record<string, unknown> | undefined)?.[detailKey] as unknown[] ?? []) touch(file);
     if (entry.type !== 'message' || entry.message.role !== 'assistant') continue;
     for (const part of entry.message.content)
-      if (part.type === 'toolCall' && part.name === 'read') touch(part.arguments.path ?? part.arguments.file_path);
+      if (part.type === 'toolCall' && matchTool(part.name)) touch(part.arguments.path ?? part.arguments.file_path);
   }
   return files.reverse();
+}
+
+/** The files the session wrote or edited, most recent first: from its write and edit calls, and earlier checkpoints. */
+export function touchedFiles(entries: readonly SessionEntry[]): string[] {
+  return sessionFiles(entries, 'modifiedFiles', name => name === 'write' || name === 'edit');
+}
+
+/** Files the session read that are not in `modified`, most recent first: from its read calls and earlier checkpoints. */
+export function readOnlyFiles(entries: readonly SessionEntry[], modified: readonly string[] = []): string[] {
+  return sessionFiles(entries, 'readFiles', name => name === 'read', new Set(modified));
 }
 
 /** How much of an outline a view shows: each level drops the least needed part. */

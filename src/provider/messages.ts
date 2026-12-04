@@ -3,7 +3,7 @@ import type { WarpCapabilities, WarpContent, WarpMessage, WarpRequest } from '..
 import { convertTools } from './tools.js';
 import { leanTools } from './lean-prompt.js';
 import { replayedReasoning } from './small-window.js';
-import { warpMark } from './tiny-guard.js';
+import { refusedCallIds } from './tiny-guard.js';
 
 // Pi's own wording, so a Warp model reads an omitted image the way Pi's other text-only models do.
 const userImagePlaceholder = '(image omitted: model does not support images)';
@@ -36,15 +36,7 @@ export function convertMessages(context: TranscriptContext, capabilities: WarpCa
   const conversation = context.messages.filter((message): message is Exclude<Message, SystemMessage> =>
     message.role !== 'system' && (message.role !== 'assistant' || (message.stopReason !== 'error' && message.stopReason !== 'aborted')));
   // Tool calls answered only by a Warp guard refusal did no real work; omitting their reasoning breaks greedy echo loops.
-  const refusedCalls = new Set<string>();
-  if (leanWindow !== undefined) {
-    for (const message of conversation) {
-      if (message.role === 'toolResult' && message.isError
-        && message.content.some(part => part.type === 'text' && typeof part.text === 'string' && part.text.startsWith(warpMark))) {
-        refusedCalls.add(message.toolCallId);
-      }
-    }
-  }
+  const refusedCalls = leanWindow !== undefined ? refusedCallIds(conversation) : undefined;
   return conversation.map((message): WarpMessage => {
     if (message.role === 'user') {
       return { role: 'user', content: typeof message.content === 'string' ? [{ type: 'text', text: message.content }] : textOnly(message.content, userImagePlaceholder) };
@@ -55,7 +47,7 @@ export function convertMessages(context: TranscriptContext, capabilities: WarpCa
     }
     const reasons = capabilities.thinking && message.provider === 'warp' && message.model === model;
     const callIds = message.content.flatMap(block => block.type === 'toolCall' ? [block.id] : []);
-    const onlyRefused = leanWindow !== undefined && callIds.length > 0 && callIds.every(id => refusedCalls.has(id));
+    const onlyRefused = refusedCalls !== undefined && callIds.length > 0 && callIds.every(id => refusedCalls.has(id));
     const changed = message.content.some(block => block.type === 'toolCall' && (block.name === 'write' || block.name === 'edit'));
     return { role: 'assistant', content: message.content.flatMap((block): WarpContent[] => {
       if (block.type === 'text') return [{ type: 'text', text: block.text }];

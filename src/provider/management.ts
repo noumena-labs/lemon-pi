@@ -67,13 +67,14 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
   const integration = createWarpProvider(runtime, () => catalog.configurations.map(config => config.model));
   const publish = () => pi.registerProvider(integration.provider);
   publish();
-  registerWarpCompaction(pi, id => runtime.modelFor(id), integration);
-  registerFileCheck(pi, id => runtime.modelFor(id));
-  // Windows of 16K tokens or less work from disk (docs/CONTEXT_RECOVERY.md, "Tiny windows").
-  registerLeanPrompt(pi, id => runtime.modelFor(id));
-  registerCheckpoint(pi, id => runtime.modelFor(id));
-  registerTinyGuards(pi, id => runtime.modelFor(id));
-  registerCompletionGate(pi, id => runtime.modelFor(id));
+  const modelFor = (id: string) => runtime.modelFor(id);
+  registerWarpCompaction(pi, modelFor, integration);
+  registerFileCheck(pi, modelFor);
+  // Tiny windows (<= 16K) always work from disk; 16K–32K auto-escalates guards and gate on truncation (docs/CONTEXT_RECOVERY.md).
+  registerLeanPrompt(pi, modelFor);
+  registerCheckpoint(pi, modelFor);
+  registerTinyGuards(pi, modelFor);
+  registerCompletionGate(pi, modelFor);
 
   // A replaced session's context is stale; its status line and notices are best-effort.
   const setStatus = (ctx: ExtensionContext, text: string | undefined, key = 'warp') => { try { ctx.ui.setStatus(key, text); } catch { /* Session replaced. */ } };

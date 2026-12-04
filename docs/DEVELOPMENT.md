@@ -12,7 +12,7 @@ scripts/warp-cli.mjs    the lemon-pi shell command (shipped)
 scripts/native.mjs      opt-in CUDA acceptance suites
 scripts/bench.mjs       Sipp throughput benchmark and Forge comparison
 scripts/watchdog.mjs    RAM/VRAM/time guard for native runs
-scripts/tiny-tasks.mjs  opt-in: five different tasks at a tiny context window, one table
+scripts/tiny-tasks.mjs  opt-in: seven different tasks at a tiny/small context window, one table
 scripts/session-diff.mjs the first entry at which two Pi sessions differ
 scripts/vendor-sipp.mjs replace vendor/sipp from ../Sipp-Internal
 scripts/pi-opening.mjs  write Pi's opening (tools + shared system prompt) for a Forge baked prompt
