@@ -134,7 +134,7 @@ export interface WarpLoadOptions extends WarpLoadSettings {
  *
  * The prefix-state pool is off by default: the full f16 KV window already occupies nearly all of a 24 GiB
  * card, and a settled-state pool cut short-prompt decode from ~75 to 15-40 tok/s in the 124,928-context
- * comparison. Live continuation still reuses the resident prefix without it.
+ * comparison. A request that extends the last prompt still continues the live state without it.
  */
 export function warpRuntimeConfig(options: WarpLoadOptions): NativeRuntimeConfig {
   const kvCacheBytes = options.kvCacheBytes ?? 0;

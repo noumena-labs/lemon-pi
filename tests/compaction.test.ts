@@ -1,7 +1,10 @@
-import { expect, it, vi } from 'vitest';
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
 import { compact } from '@earendil-works/pi-coding-agent';
 import type { ExtensionContext, SessionBeforeCompactEvent } from '@earendil-works/pi-coding-agent';
-import { preparationForModel, registerWarpCompaction } from '../src/provider/compaction.js';
+import { checkpointChars, fitCheckpoint, preparationForModel, registerWarpCompaction } from '../src/provider/compaction.js';
 import { createWarpProvider } from '../src/provider/provider.js';
 import { FakeRuntime } from './fake-runtime.js';
 import { context, model as fixtureModel } from './fixtures.js';
@@ -15,15 +18,15 @@ const preparation = (): Parameters<typeof compact>[0] => ({
   settings: { enabled: true, reserveTokens: 8960, keepRecentTokens: 4864 },
 });
 
-function harness(runtime = new FakeRuntime([{ type: 'text', delta: 'Complete checkpoint.' }]), switchable = true) {
-  const configured = { ...model, capabilities: { ...model.capabilities, thinkingSwitchable: switchable } };
+function harness(runtime = new FakeRuntime([{ type: 'text', delta: 'Complete checkpoint.' }]), switchable = true, base: typeof model = model) {
+  const configured = { ...base, capabilities: { ...base.capabilities, thinkingSwitchable: switchable } };
   const integration = createWarpProvider(runtime, configured);
   const piModel = integration.provider.getModels()[0]!;
   type Handler = (event: SessionBeforeCompactEvent, ctx: ExtensionContext) => Promise<{ compaction?: Awaited<ReturnType<typeof compact>>; cancel?: boolean } | void>;
   const handlers = new Map<string, Handler>();
-  registerWarpCompaction({ on: ((name: string, handler: Handler) => handlers.set(name, handler)) } as never, configured, integration);
+  registerWarpCompaction({ on: ((name: string, handler: Handler) => handlers.set(name, handler)), getActiveTools: () => [], getAllTools: () => [] } as never, configured, integration);
   const abort = vi.fn(), notify = vi.fn();
-  const ctx = { model: piModel, thinkingLevel: 'high', abort, ui: { notify } } as unknown as ExtensionContext;
+  const ctx = { model: piModel, thinkingLevel: 'high', abort, ui: { notify }, getSystemPrompt: () => 'x'.repeat(1000) } as unknown as ExtensionContext;
   const event: SessionBeforeCompactEvent = { type: 'session_before_compact', preparation: preparation(), branchEntries: [], reason: 'threshold', willRetry: false, signal: new AbortController().signal };
   return { runtime, integration, piModel, event, ctx, abort, notify,
     run: () => handlers.get('session_before_compact')!(event, ctx),
@@ -102,12 +105,92 @@ it('rewrites rather than extends the previous checkpoint when an update reaches 
   expect(rewrite).toContain('Audit the source files.');
 });
 
+it('trims a small window\'s checkpoint to an eighth of the window, oldest completed items and decisions first', () => {
+  const items = (name: string, n: number) => Array.from({ length: n }, (_, i) => `- ${name} ${String(i + 1).padStart(2, '0')}: ${'detail '.repeat(13)}`);
+  const checkpoint = ['## Goal', 'Build wordfreq.html in parts.', '', '## Constraints & Preferences', ...items('constraint', 4), '', '## Progress', '### Done', ...items('done', 12),
+    '', '### In Progress', '- [ ] Part 3: update loop.', '', '### Blocked', '- None.', '', '## Key Decisions', ...items('decision', 8), '', '## Next Steps', '1. Replace //__PART3__ with Part 3.', '',
+    '## Critical Context', ...items('fact', 9), '- fact 10: markers', '  - //__PART3__ ends the file'].join('\n');
+  const fitted = fitCheckpoint(checkpoint, checkpointChars(6144), 6144);
+  expect(fitted.length).toBeLessThanOrEqual(checkpointChars(6144));
+  // The newest completed item stays; the oldest decisions go next; the rest is whole.
+  expect(fitted).toContain('### Done\n- [… 11 items cut to fit the 6,144-token window]\n- done 12');
+  expect(fitted).toMatch(/## Key Decisions\n- \[… \d items cut to fit the 6,144-token window\]\n/);
+  expect(fitted).toContain('- decision 08');
+  expect(fitted).not.toContain('- decision 01');
+  for (const kept of ['## Goal\nBuild wordfreq.html in parts.', '### In Progress\n- [ ] Part 3: update loop.', '### Blocked\n- None.', '## Next Steps\n1. Replace //__PART3__ with Part 3.', '- constraint 04', '- fact 10: markers\n  - //__PART3__ ends the file'])
+    expect(fitted).toContain(kept);
+  // A checkpoint within its share, or not in Pi's format, is left as it is.
+  expect(fitCheckpoint(checkpoint, checkpoint.length, 6144)).toBe(checkpoint);
+  expect(fitCheckpoint('x'.repeat(5000), 2304, 6144)).toBe('x'.repeat(5000));
+  // Past the decisions, the last facts go, then the last constraints, keeping a few of each.
+  const tight = fitCheckpoint(checkpoint, 1200, 6144);
+  expect(tight).not.toContain('decision');
+  expect(tight).toContain('- fact 04');
+  expect(tight).not.toContain('- fact 10');
+  expect(tight).toContain('### In Progress\n- [ ] Part 3: update loop.');
+});
+
+it('trims a small window\'s summary before Pi saves it', async () => {
+  const long = ['## Goal', 'Build it.', '## Progress', '### Done', ...Array.from({ length: 600 }, (_, i) => `- [x] Step ${i}.`), '### In Progress', '- [ ] Next part.'].join('\n');
+  const h = harness(new FakeRuntime([{ type: 'text', delta: long }]));
+  const summary = (await h.run())?.compaction?.summary ?? '';
+  expect(long.length).toBeGreaterThan(checkpointChars(model.contextWindow));
+  expect(summary).toContain('- [x] Step 599.');
+  expect(summary).not.toContain('- [x] Step 0.');
+  expect(summary).toContain('### In Progress\n- [ ] Next part.');
+  expect(h.runtime.requests[0]?.systemPrompt).toContain('list only the latest 3 items under Done');
+  // A large window keeps the whole summary.
+  const large = harness(new FakeRuntime([{ type: 'text', delta: long }]), true, { ...model, contextWindow: 65536 });
+  expect((await large.run())?.compaction?.summary).toContain('- [x] Step 0.');
+  expect(large.runtime.requests[0]?.systemPrompt).not.toContain('latest 3 items');
+});
+
+it('states what a small window\'s written files hold on disk in the checkpoint, within its share', async () => {
+  const cwd = await mkdtemp(join(tmpdir(), 'warp-state-'));
+  await writeFile(join(cwd, 'game.js'), 'function draw() { burst(); }\nfunction update(dt) { /* STUB: move the balls */ }\n');
+  const long = ['## Goal', 'Build it.', '## Progress', '### Done', ...Array.from({ length: 600 }, (_, i) => `- [x] Step ${i}.`), '### In Progress', '- [ ] Part 2.'].join('\n');
+  const h = harness(new FakeRuntime([{ type: 'text', delta: long }]));
+  (h.ctx as { cwd: string }).cwd = cwd;
+  // The write is in the history Pi keeps, which its file lists leave out.
+  h.event.branchEntries = [{ type: 'message', id: 'write', parentId: null, timestamp: new Date().toISOString(),
+    message: { role: 'assistant', content: [{ type: 'toolCall', id: 'call-1', name: 'write', arguments: { path: 'game.js', content: 'function draw() { burst(); }\nfunction update(dt) { /* STUB: move the balls */ }\n' } }] } } as never];
+  const summary = (await h.run())?.compaction?.summary ?? '';
+  expect(summary.slice(summary.indexOf('\n\n## File State'))).toBe('\n\n## File State\n[Warp file view, read from disk now]\ngame.js (2 lines): syntax OK\n1: function draw() { burst(); }\n'
+    + 'STUB lines at 2, exactly as on disk (each is the whole oldText of an edit):\nfunction update(dt) { /* STUB: move the balls */ }');
+  // The summary gives up the room the file state takes; Pi's file lists come on top.
+  const prose = summary.slice(0, summary.indexOf('\n\n<read-files>'));
+  const state = summary.slice(summary.indexOf('\n\n## File State'));
+  expect(prose.length + state.length).toBeLessThanOrEqual(checkpointChars(model.contextWindow));
+  expect(h.runtime.requests[0]?.systemPrompt).toContain('Under In Progress, list the parts of each file still to write or fill.');
+  // A large window states nothing.
+  const large = harness(new FakeRuntime([{ type: 'text', delta: 'Checkpoint.' }]), true, { ...model, contextWindow: 65536 });
+  (large.ctx as { cwd: string }).cwd = cwd;
+  large.event.preparation.fileOps.written.add('game.js');
+  expect((await large.run())?.compaction?.summary).not.toContain('File State');
+});
+
+it('keeps a small window\'s cut-off checkpoint to its last complete line when the shorter retry is cut off too', async () => {
+  const checkpoint = '## Goal\nBuild wordfreq.html.\n\n## Next Steps\n1. Write part 7.\n- `slow` is a seconds timer; `freeze';
+  const runtime = new FakeRuntime([{ type: 'text', delta: checkpoint }], { stopReason: 'length' });
+  const h = harness(runtime);
+  const summary = (await h.run())?.compaction?.summary;
+  expect(runtime.requests).toHaveLength(2);
+  expect(summary).toContain('## Goal\nBuild wordfreq.html.\n\n## Next Steps\n1. Write part 7.\n\n[… the rest of this checkpoint was cut off at its output limit]');
+  expect(summary).not.toContain('`freeze');
+  expect(h.abort).not.toHaveBeenCalled();
+  expect(h.notify).not.toHaveBeenCalled();
+  // A cut-off attempt with no complete line still fails.
+  runtime.steps = [{ type: 'text', delta: 'Partial checkpoint' }];
+  expect(await harness(runtime).run()).toEqual({ cancel: true });
+});
+
 it.each(['length', 'empty', 'error', 'tool'] as const)('stops after %s failure, gates normal generation, and allows manual recovery', async failure => {
   const runtime = new FakeRuntime(failure === 'error' ? [{ type: 'error', message: 'native failed' }] : failure === 'tool'
     ? [{ type: 'tool-call', id: 'call', name: 'read', arguments: { path: 'x' } }]
     : [{ type: 'text', delta: failure === 'empty' ? '' : 'Partial checkpoint' }],
   { stopReason: failure === 'length' ? 'length' : failure === 'tool' ? 'toolUse' : 'stop' });
-  const h = harness(runtime);
+  // A small window keeps a cut-off checkpoint instead; a large one fails as Pi would.
+  const h = harness(runtime, true, failure === 'length' ? { ...model, contextWindow: 65536 } : model);
   expect(await h.run()).toEqual({ cancel: true });
   const attempts = failure === 'length' ? 2 : 1;
   expect(runtime.requests).toHaveLength(attempts);
@@ -185,4 +268,58 @@ it('summary and normal requests share the native generation lease', async () => 
   expect((await h.normal()).errorMessage).toContain('already running');
   expect((await summary)?.compaction).toBeDefined();
   expect(h.runtime.requests).toHaveLength(1);
+});
+
+describe('a tiny window', () => {
+  const tiny = { ...model, contextWindow: 6144 };
+  const entry = (id: string, message: unknown) => ({ type: 'message', id, parentId: null, timestamp: new Date().toISOString(), message }) as never;
+  const setUp = async (reason: SessionBeforeCompactEvent['reason']) => {
+    const cwd = await mkdtemp(join(tmpdir(), 'warp-tiny-'));
+    await writeFile(join(cwd, 'game.js'), 'function draw() { burst(); }\nfunction update(dt) { /* STUB: move the balls */ }\ndraw(); update(0);\n');
+    const h = harness(new FakeRuntime([{ type: 'text', delta: 'A summary nobody asked for.' }]), true, tiny);
+    (h.ctx as { cwd: string }).cwd = cwd;
+    h.event.reason = reason;
+    h.event.branchEntries = [
+      entry('ask', { role: 'user', content: 'Build wordfreq in game.js.', timestamp: 1 }),
+      entry('write', { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'thinking', thinking: 'Plan the parser and the tokens.' }, { type: 'text', text: 'Writing it.' },
+        { type: 'toolCall', id: 'call-1', name: 'write', arguments: { path: 'game.js', content: 'function draw() {\n  burst();\n}\nfunction update(dt) { /* STUB: move the balls */ }' } }], timestamp: 2 }),
+      entry('wrote', { role: 'toolResult', toolCallId: 'call-1', toolName: 'write', content: [{ type: 'text', text: 'Successfully wrote to game.js' }], isError: false, timestamp: 3 }),
+      entry('edit', { role: 'assistant', stopReason: 'toolUse', content: [{ type: 'toolCall', id: 'call-2', name: 'edit', arguments: { path: 'game.js', edits: [{ oldText: 'draw()', newText: 'paint()' }] } }], timestamp: 4 }),
+      entry('missed', { role: 'toolResult', toolCallId: 'call-2', toolName: 'edit', content: [{ type: 'text', text: 'Could not find edits[0] in game.js.' }], isError: true, timestamp: 5 })];
+    return h;
+  };
+
+  it('writes its checkpoint itself from the session and the files, with no request to the model', async () => {
+    const h = await setUp('threshold');
+    const result = (await h.run())?.compaction as { summary: string; firstKeptEntryId: string | null; tokensBefore: number; details: Record<string, unknown> };
+    expect(h.runtime.requests).toHaveLength(0);
+    expect(result.summary).toBe(['## Requests', '- Build wordfreq in game.js.', '## Steps so far', '1. write game.js: 4 lines',
+      '2. edit game.js: replaced "draw()" (1 line now) → failed: Could not find edits[0] in game.js.',
+      '[Warp file view, read from disk now]', 'game.js (3 lines): syntax OK', '1: function draw() { burst(); }',
+      'STUB lines at 2, exactly as on disk (each is the whole oldText of an edit):', 'function update(dt) { /* STUB: move the balls */ }',
+      'Next: fill the STUB lines in game.js with edit, a few per call, starting at line 2. A STUB line quoted above is its exact oldText; check earlier helpers first if you need their exact fields or return values.',
+      'Below is your last step with its result, as it happened. It is done: it is the last step listed, and the file view already includes it. Continue from its result.'].join('\n'));
+    // The last exchange stays as the model made it; nothing of the reasoning or the written code is in the checkpoint.
+    expect(result.firstKeptEntryId).toBe('edit');
+    expect(result.tokensBefore).toBe(11032);
+    expect(result.details).toEqual({ readFiles: [], modifiedFiles: ['game.js'] });
+    expect(h.notify).not.toHaveBeenCalled(); expect(h.abort).not.toHaveBeenCalled();
+  });
+
+  it('says once when Pi asks on limits older than the ones Warp set', async () => {
+    const h = await setUp('threshold');
+    // Warp reserves an eighth of a tiny window, so Pi should not ask before 5,376 of 6,144 tokens.
+    h.event.preparation = { ...h.event.preparation, tokensBefore: 4034 };
+    await h.run(); await h.run();
+    expect(h.notify).toHaveBeenCalledTimes(1);
+    expect(h.notify).toHaveBeenCalledWith(expect.stringContaining('Run /reload to apply the new limits.'), 'warning');
+  });
+
+  it.each(['overflow', 'manual'] as const)('keeps nothing before a checkpoint Pi asks for after an %s', async reason => {
+    const h = await setUp(reason);
+    const result = (await h.run())?.compaction as { summary: string; firstKeptEntryId: string | null };
+    expect(result.firstKeptEntryId).toBeNull();
+    expect(result.summary).toContain('## Steps so far\n1. write game.js: 4 lines');
+    expect(h.runtime.requests).toHaveLength(0);
+  });
 });

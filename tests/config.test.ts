@@ -134,15 +134,18 @@ it('keeps room for a response long enough to reason and write a file, within a q
 it('scales Pi compaction settings to the local window and reserves room for a response with some to spare', () => {
   expect(compactionSettings(131072)).toEqual({ reserveTokens: 20480, keepRecentTokens: 16384 });
   expect(compactionSettings(32768)).toEqual({ reserveTokens: 12288, keepRecentTokens: 4096 });
-  expect(compactionSettings(8192)).toEqual({ reserveTokens: 3072, keepRecentTokens: 1024 });
-  expect(compactionSettings(4096)).toEqual({ reserveTokens: 1536, keepRecentTokens: 512 });
+  // A tiny window reserves an eighth: Warp writes its checkpoint itself, and Pi's count is the backstop.
+  expect(compactionSettings(16385)).toEqual({ reserveTokens: 6144, keepRecentTokens: 2048 });
+  expect(compactionSettings(16384)).toEqual({ reserveTokens: 2048, keepRecentTokens: 2048 });
+  expect(compactionSettings(8192)).toEqual({ reserveTokens: 1024, keepRecentTokens: 1024 });
+  expect(compactionSettings(4096)).toEqual({ reserveTokens: 512, keepRecentTokens: 512 });
 });
 
 it('leaves a small window room after a compaction for what the compaction keeps', () => {
-  // A fitted 9,216-token window: Pi's system prompt and four tools measured 1,597 tokens. Reserving 5,760 made
-  // compaction due at 3,456, below what one leaves behind, so it ran before every turn.
-  const { reserveTokens, keepRecentTokens } = compactionSettings(9216);
-  expect({ reserveTokens, keepRecentTokens }).toEqual({ reserveTokens: 3456, keepRecentTokens: 1152 });
+  // A fitted 18,432-token window: Pi's system prompt and four tools measured 1,597 tokens. Reserving five eighths
+  // made compaction due below what one leaves behind, so it ran before every turn.
+  const { reserveTokens, keepRecentTokens } = compactionSettings(18432);
+  expect({ reserveTokens, keepRecentTokens }).toEqual({ reserveTokens: 6912, keepRecentTokens: 2304 });
   const checkpoint = Math.floor(0.8 * reserveTokens);
-  expect(9216 - reserveTokens).toBeGreaterThan(1597 + checkpoint + keepRecentTokens);
+  expect(18432 - reserveTokens).toBeGreaterThan(1597 + checkpoint + keepRecentTokens);
 });

@@ -42,6 +42,8 @@ export interface WarpRequest {
   temperature?: number;
   thinking?: string;
   toolChoice?: 'auto' | 'none' | 'required' | { name: string };
+  /** Pi's session, which scopes what a small window remembers of earlier requests. */
+  sessionId?: string;
 }
 
 export interface WarpUsage {
@@ -75,6 +77,8 @@ export interface WarpResult {
   stopReason: 'stop' | 'length' | 'toolUse';
   usage?: WarpUsage;
   nativeStats?: WarpNativeStats;
+  /** Output tokens of a reply the limit cut off while it wrote a tool call: the call is lost whole. */
+  lostTokens?: number;
 }
 
 export interface WarpRuntime {
