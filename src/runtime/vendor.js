@@ -2,8 +2,6 @@ import { readFile, lstat, open, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 export const nativeFile = 'sipp-server-win32-x64-msvc/native/sipp_node_cuda.win32-x64-msvc.node';
-// router.js requires gateway-profile.js at import, so a copy without it is incomplete.
-const wrapperFiles = ['router.js', 'gateway-profile.js', 'index.d.ts', 'router.d.ts', 'LICENSE', 'package.json'];
 const targets = {
   'sipp-server-win32-x64-msvc': { backend: 'cuda', platform: 'win32-x64-msvc', os: 'win32', cpu: 'x64' },
   'sipp-server-darwin-arm64': { backend: 'metal', platform: 'darwin-arm64', os: 'darwin', cpu: 'arm64' },
@@ -32,8 +30,13 @@ export function nativePath(name) {
 export async function verifyVendor(directory, installedRoot) {
   const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
   const names = packageDirectories(manifest), packages = installedRoot ?? directory;
-  for (const required of [...wrapperFiles.map(file => `sipp-server/${file}`), ...vendorTargets(manifest).flatMap(name => [`${name}/LICENSE`, `${name}/package.json`, nativePath(name)])]) {
-    if (!(await stat(path.join(packages, required)).catch(() => undefined))?.isFile()) throw new Error(`Incomplete Sipp build: ${required}${installedRoot ? '. Run npm run setup to refresh installed copies.' : '. Restore the vendored build or run npm run vendor:sipp.'}`);
+  const incomplete = file => new Error(`Incomplete Sipp build: ${file}${installedRoot ? '. Run npm run setup to refresh installed copies.' : '. Restore the vendored build or run npm run vendor:sipp.'}`);
+  // The wrapper lists the files its router needs; router.js requires some of them at import.
+  const wrapper = await readFile(path.join(packages, 'sipp-server/package.json'), 'utf8')
+    .then(text => JSON.parse(text), () => { throw incomplete('sipp-server/package.json'); });
+  if (!Array.isArray(wrapper.files) || !wrapper.files.length) throw new Error('Invalid vendored Sipp wrapper: it lists no files');
+  for (const required of [...wrapper.files.map(file => `sipp-server/${file}`), ...vendorTargets(manifest).flatMap(name => [`${name}/LICENSE`, `${name}/package.json`, nativePath(name)])]) {
+    if (!(await stat(path.join(packages, required)).catch(() => undefined))?.isFile()) throw incomplete(required);
   }
   for (const name of vendorTargets(manifest)) {
     const handle = await open(path.join(packages, nativePath(name)), 'r');
@@ -45,7 +48,6 @@ export async function verifyVendor(directory, installedRoot) {
   for (const name of names) {
     if ((await lstat(path.join(packages, name))).isSymbolicLink()) throw new Error(`Sipp must be installed as a copy: ${name}`);
   }
-  const wrapper = JSON.parse(await readFile(path.join(packages, 'sipp-server/package.json'), 'utf8'));
   if (wrapper.name !== '@sipphq/sipp-server' || !wrapper.version || (manifest.schema === 2 && Object.keys(wrapper.dependencies ?? {}).length)) throw new Error('Invalid vendored Sipp wrapper');
   const dependencies = manifest.schema === 1 ? wrapper.dependencies : wrapper.optionalDependencies;
   if (Object.keys(dependencies ?? {}).sort().join(',') !== vendorTargets(manifest).map(name => `@sipphq/${name}`).sort().join(',')) throw new Error('Sipp wrapper target dependencies do not match the manifest');
