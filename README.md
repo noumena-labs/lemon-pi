@@ -37,7 +37,8 @@ npm downloads only the runtime for your platform. To install for the current pro
 3. lemon-pi reads the model's details (a few MB, not the weights) and shows whether it fits your GPU.
    Confirm to download. The download runs in the background with progress in Pi's footer; you can keep
    working.
-4. When the download finishes, lemon-pi sets the model up and switches Pi to it. It loads in the
+4. When the download finishes, lemon-pi sets the model up and, if Pi is idle, switches to it. (If a
+   turn is still running, pick the model afterward with `/model` or `/warp models`.) It loads in the
    background, fitting the context window to your GPU on this first load; the footer shows
    `Warp · <model> · loaded` when it is ready.
 5. Chat.
@@ -57,7 +58,7 @@ changing anything, and Tab completes names as you type.
 | --- | --- |
 | `/warp models` | List your models and their state; pick one to use it (Pi's `/model` lists them too) |
 | `/warp hub` | Browse `.uma` models on Hugging Face |
-| `/warp hub <org/repo>` | Download a model (`/warp hub cancel` stops it; run it again to resume) |
+| `/warp hub <org/repo>[/<file.uma>] [--revision R]` | Download a model, from the `main` revision unless you name another (`/warp hub cancel` stops it; run it again to resume) |
 | `/warp config` | Settings: the model in use (context window, KV format, presets) and global ones |
 | `/warp config load` / `unload` | Load the model now, or free its GPU memory |
 | `/warp config default` | Make it the model Pi starts with |
@@ -89,8 +90,10 @@ are most likely to change:
 - **`prefix-pool`** (default 0): Warp's pool of saved prompt state. Warp always continues a request
   that extends the last prompt; a pool keeps other branches too, but a large one slows decoding.
 - **`gpu`**: which CUDA GPU to use.
-- **`config tune`**: tries each decode window the model offers on your GPU, and keeps the fastest
-  one that writes the same text. The first run on a large model takes several minutes per load.
+- **`config tune`**: loads the model once for each decode window worth trying (the model's default
+  and the powers of two it allows) and times the same reply at each. It keeps the fastest window that
+  writes the same text and is at least 3% faster than the default. The first run on a large model
+  takes several minutes per load.
 - **`config preset speed | context | default`**: `speed` uses no pool, f16 KV and the tuned decode
   window; `context` uses all the memory Warp may use, plus q8_0 KV where the model offers it.
 
@@ -142,15 +145,17 @@ remove the models folder yourself.
   *CUDA - Sysmem Fallback Policy* to *Prefer No Sysmem Fallback*, so running out of GPU memory fails
   fast instead of moving it to system RAM.
 - **`artifact_build_id ... does not match the sealed content identity ...`**: the `.uma` file itself is
-  inconsistent and must be rebuilt; changing settings cannot repair it.
+  inconsistent; changing settings cannot repair it. Rebake it with a Forge CLI built from the same
+  Sipp source as lemon-pi's runtime.
 - **Hugging Face rate limits or a mirror**: set `HF_ENDPOINT` to the mirror's URL.
 
 `/warp info` shows anything that blocks loading.
 
 ## Development
 
-See [development](docs/DEVELOPMENT.md) to build and test lemon-pi from source, and
-[design](docs/DESIGN.md) for how it works.
+See [development](https://github.com/noumena-labs/lemon-pi/blob/main/docs/DEVELOPMENT.md) to build
+and test lemon-pi from source, and [design](https://github.com/noumena-labs/lemon-pi/blob/main/docs/DESIGN.md)
+for how it works.
 
 ## License
 

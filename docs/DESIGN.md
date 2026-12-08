@@ -42,11 +42,9 @@ endpoint. Loaded resources are reused between requests.
 
 ## Repository-vendored runtime
 
-`vendor:sipp` invokes the upstream staging script, never a compiler. It copies complete packages into
-temporary repository-local staging, rewrites platform dependencies to relative file paths, validates,
-and replaces the old vendor directory with rollback on swap failure. The manifest records source
-revision/dirty status, import time, versions and targets. LFS handles native binaries; model weights
-are never included.
+`vendor/sipp` holds complete Sipp packages and a manifest of the import (source revision and dirty
+status, import time, versions and targets); [development](DEVELOPMENT.md#updating-sipp) describes
+how `vendor:sipp` replaces it. LFS handles native binaries; model weights are never included.
 
 npm installs copies using relative file dependencies. The installed copy keeps the manifest of the
 import it came from; setup/dev compare it with the vendored manifest and atomically replace the owned
