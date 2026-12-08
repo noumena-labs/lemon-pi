@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { checkNode, paths, root, exists, readJson, writeJson, absoluteArtifactPaths, ensureDependencies, dependenciesPresent, build, library, runNode, launchArguments, piEnvironment } from './lib/env.mjs';
 import { ensureSippInstalled } from './lib/sipp-install.mjs';
 import { PiRpc } from './lib/pi-rpc.mjs';
-import { sippSource, vendorSipp } from './vendor-sipp.mjs';
+import { sippSource, vendorSipp } from './maintainer/vendor-sipp.mjs';
 
 export function parseArgs(argv) {
   const [command, ...args] = argv;

@@ -1,4 +1,4 @@
-// Zero-dependency headless Chrome/Edge CDP smoke check for HTML game tasks in scripts/tiny-tasks.mjs.
+// Zero-dependency headless Chrome/Edge CDP smoke check for HTML game tasks in scripts/eval/tiny-tasks.mjs.
 // Test tooling only — never imported by Warp's runtime or provider extension.
 import { spawn } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';

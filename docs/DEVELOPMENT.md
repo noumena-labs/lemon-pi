@@ -50,14 +50,18 @@ src/telemetry/          last-request metrics and opt-in traces
 scripts/dev.mjs         npm run setup | dev | doctor
 scripts/warp-cli.mjs    the lemon-pi shell command (shipped)
 scripts/native.mjs      GPU acceptance suites
-scripts/bench.mjs       throughput benchmark and Forge comparison
 scripts/watchdog.mjs    RAM/VRAM/time guard for GPU runs
-scripts/tiny-tasks.mjs  seven tasks at a small context window, one table
-scripts/session-diff.mjs the first entry at which two Pi sessions differ
-scripts/vendor-sipp.mjs replace vendor/sipp from ../Sipp-Internal
-scripts/pi-opening.mjs  write Pi's opening for a Forge baked prompt
 scripts/release-*.mjs   stage and smoke-test the npm packages
 scripts/lib/            shared helpers (env, Pi RPC client, Sipp install)
+scripts/eval/           evaluation tools:
+  bench.mjs             throughput benchmark and Forge comparison
+  tiny-tasks.mjs        seven tasks at a small context window, one table
+  tiny-tasks/           the tasks' seed files
+  browser-check.mjs     headless browser check of the game task
+  session-diff.mjs      the first entry at which two Pi sessions differ
+scripts/maintainer/     maintainer tools:
+  vendor-sipp.mjs       replace vendor/sipp from ../Sipp-Internal
+  pi-opening.mjs        write Pi's opening for a Forge baked prompt
 ```
 
 Pi loads `extensions/warp.ts` from source, so `dev` does not build. The scripts and the `lemon-pi`
@@ -95,14 +99,14 @@ Reports and sessions stay under `.pi-warp/` and contain conversation and file co
 ## Small-window evaluation
 
 ```sh
-node scripts/tiny-tasks.mjs                  # seven tasks at the configured tiny window
-node scripts/tiny-tasks.mjs --window 24576   # a 24K window, for the 16K–32K behavior
-node scripts/session-diff.mjs <session A> <session B>
+node scripts/eval/tiny-tasks.mjs                  # seven tasks at the configured tiny window
+node scripts/eval/tiny-tasks.mjs --window 24576   # a 24K window, for the 16K–32K behavior
+node scripts/eval/session-diff.mjs <session A> <session B>
 ```
 
 The tasks are a Python tool with tests, a bug in a module larger than the window, a three-file Node
 command, a long Markdown guide, a one-file HTML game (checked in headless Chrome or Edge by
-`scripts/lib/browser-check.mjs`), a Python spreadsheet engine with hidden tests, and a dense
+`scripts/eval/browser-check.mjs`), a Python spreadsheet engine with hidden tests, and a dense
 multi-bug Python edit. The table shows, for each: finished, turns, checkpoints, reads, cache hit
 rate, lost calls, minimum reply room, minutes, and whether its check passes; `report.json` in the
 run folder holds every measure.
@@ -140,7 +144,7 @@ Every Pi session with the stock prompt and tools starts with the same tokens: th
 prompt (about 1,250 tokens for Qwen3.8). A Forge package can carry the state those tokens leave:
 
 ```sh
-node scripts/pi-opening.mjs <package>/serving/pi-opening.json [request.json]
+node scripts/maintainer/pi-opening.mjs <package>/serving/pi-opening.json [request.json]
 ```
 
 The package declares `[serving.prefix] opening = "serving/pi-opening.json"`, and `forge bake` saves

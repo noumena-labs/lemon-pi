@@ -4,7 +4,7 @@
 // shares (the preamble, tools and rules sections). A Forge package bakes the state of that opening
 // into its artifact (`[serving.prefix] opening = "…"`), so a first turn does not prefill it.
 //
-//   node scripts/pi-opening.mjs <opening.json> [<request.json>]
+//   node scripts/maintainer/pi-opening.mjs <opening.json> [<request.json>]
 //
 // The second file is one complete first turn as lemon-pi sends it — the rest of Pi's system prompt
 // for this checkout and a user message after the opening — for checking that a real request opens
@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const [openingPath, requestPath] = process.argv.slice(2);
 if (!openingPath) {
-  console.error('usage: node scripts/pi-opening.mjs <opening.json> [<request.json>]');
+  console.error('usage: node scripts/maintainer/pi-opening.mjs <opening.json> [<request.json>]');
   process.exit(2);
 }
 // Pi exports its tool definitions but not its prompt builder, so both are read from the package's
