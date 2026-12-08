@@ -6,7 +6,7 @@ import { stubMark, writtenTexts } from './outline.js';
 
 /**
  * Windows at or below this are small enough that one reply can use up the whole window, so Warp works the
- * response in passes, cuts what earlier turns replay, and caps the checkpoint (docs/CONTEXT_RECOVERY.md).
+ * response in passes, cuts what earlier turns replay, and caps the checkpoint (docs/DESIGN.md).
  */
 const smallWindowTokens = 32768;
 
@@ -17,7 +17,7 @@ export function smallWindow(contextWindow: number): boolean {
 /**
  * Windows at or below this are too small to hold the code a task has written, so Warp works them from disk instead:
  * a lean prompt, the model's last turns as it made them, a checkpoint Warp writes from the files when the reply
- * runs out of room, and a check before the model finishes (docs/CONTEXT_RECOVERY.md, "Tiny windows").
+ * runs out of room, and a check before the model finishes (docs/DESIGN.md, "Tiny windows").
  */
 const tinyWindowTokens = 16384;
 

@@ -7,7 +7,7 @@ import type { SessionEntry } from '@earendil-works/pi-coding-agent';
  * A small window cannot hold the file a task is working on, so Warp shows the model an outline of it: the lines that
  * define something, each with its number (and span when multi-line), and the lines still to fill. Every line is quoted
  * from the file as it is on disk, in any language; nothing is inferred from it, so nothing Warp says about a file can
- * be false. A rule that misses costs one line too many or too few (docs/CONTEXT_RECOVERY.md, "Outline").
+ * be false. A rule that misses costs one line too many or too few (docs/DESIGN.md, "Outline").
  */
 
 export interface Outline {

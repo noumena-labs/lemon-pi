@@ -80,7 +80,7 @@ export async function stageRelease() {
     await writeFile(path.join(lemon, 'scripts', script), outputText);
   }
   await cp(path.join(root, 'LICENSE'), path.join(lemon, 'LICENSE'));
-  await cp(path.join(root, 'release/README.md'), path.join(lemon, 'README.md'));
+  await cp(path.join(root, 'README.md'), path.join(lemon, 'README.md'));
   // The router loads `<its package name>-<platform>`, so its own package.json names lemon-pi; it is CommonJS
   // inside an ES module package. lemon-pi's readiness check and /warp info read the Sipp build it came from.
   for (const file of routerFiles) await cp(path.join(vendor, 'sipp-server', file), path.join(lemon, 'sipp', file));

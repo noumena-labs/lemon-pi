@@ -1,5 +1,54 @@
 # Development
 
+For how lemon-pi works, see [design](DESIGN.md). For using it, see the [README](../README.md).
+
+## Start here
+
+```sh
+git lfs pull --include="vendor/sipp/**"
+npm run setup -- --artifact /path/to/model.uma   # or: npm run setup, then /warp hub in Pi
+npm run dev
+```
+
+Requires Node >=22.19.0. Setup installs locked dependencies and verified copies of the vendored Sipp
+build, builds, registers this checkout as a Pi Package, and runs static checks. It never loads a
+model: a model's context window is fitted to the GPU the first time Pi loads it. State, configuration
+and sessions live under the ignored `.pi-warp/`; your normal Pi configuration is untouched.
+Interactive setup also offers to import the latest staged Sipp build from
+`../Sipp-Internal/.build/artifacts/npm/` (default No; `--update-sipp` for automation).
+
+`dev` opens stock Pi on this repository with its normal tools, skills and extensions, using the
+dedicated `.pi-warp/agent` directory. The selected model starts loading in the background as soon as
+Pi opens; a prompt sent meanwhile waits for that load. The loaded model stays resident across
+prompts, `/new`, `/resume` and `/fork`, and is released at quit, `/reload`, or when you switch to a
+non-Warp model.
+
+| Command | Purpose |
+| --- | --- |
+| `npm run dev` | Open Pi with its saved default or resumed session model |
+| `npm run dev -- --model <id>` | Start with a specific Warp model |
+| `npm run dev -- --project "D:\path"` | Use another working directory; add `--continue` to resume |
+| `npm run dev -- --safe-mode` | Offline text chat; tools and resource discovery disabled |
+| `npm run warp -- <command>` | The `/warp` commands from the shell, against `.pi-warp/agent` |
+| `npm run doctor` | Read-only package, catalog, vendor and Pi registration checks |
+| `npm test` | Unit and stock-Pi integration tests (no GPU) |
+| `npm run test:native` | Opt-in CUDA acceptance through Pi, under the watchdog |
+| `npm run bench` | Sipp throughput benchmark, under the watchdog |
+| `npm run vendor:sipp` | Maintainer: replace the vendored runtime from a local Sipp build |
+
+Development observability (`pi-token-speed` for tok/s and a context inspector, pinned in
+`scripts/dev-observability.json`) is synchronized into `.pi-warp/agent/settings.json` by setup and
+`dev`. Pi downloads them on first launch. They are development tools, not provider dependencies;
+`/tps` configures the speed display. Its tok/s is a 1 s sliding window while Pi streams, then the
+agent run's average, and it leaves out the first prefill and most tool time. `/warp info` separates
+the first token and decode rate Pi observes from Sipp's native measurements.
+
+Doctor checks package discovery with an isolated copy of the Pi settings and sends no inference
+prompt. Safe mode also disables startup networking, loads only the provider, and disables telemetry.
+
+**LFS pointer errors** mean the native binaries were not downloaded: run the `git lfs pull` command
+above.
+
 ## Layout
 
 ```text
@@ -16,13 +65,23 @@ scripts/tiny-tasks.mjs  opt-in: seven different tasks at a tiny/small context wi
 scripts/session-diff.mjs the first entry at which two Pi sessions differ
 scripts/vendor-sipp.mjs replace vendor/sipp from ../Sipp-Internal
 scripts/pi-opening.mjs  write Pi's opening (tools + shared system prompt) for a Forge baked prompt
-scripts/release-*.mjs   stage and smoke-test the npm release packages (see README, Releasing)
+scripts/release-*.mjs   stage and smoke-test the npm release packages (see Releasing)
 scripts/lib/            shared script helpers (env, Pi RPC client, Sipp install)
 ```
 
 Pi loads `extensions/warp.ts` from TypeScript source, so `npm run dev` does not build. The scripts and
 the `lemon-pi` CLI use the compiled `dist/`; `npm run setup`, `npm run warp` and the native suites
 build it first.
+
+## The shell command
+
+The `/warp` grammar also runs as `lemon-pi` (`npm run warp -- <command>` in this checkout, against
+`.pi-warp/agent`). It targets `PI_CODING_AGENT_DIR` or Pi's default agent directory;
+`--agent-dir <dir>` selects another. Without a running Pi, "the selected model" is Pi's startup
+model: `lemon-pi models <model>` sets it and `lemon-pi config …` changes its settings. Loading and
+unloading need Pi; a shell download runs in the foreground (Ctrl+C stops it and keeps the partial
+file) and needs `/<file.uma>` when a repository has several variants. Shell GPU fitting refuses while
+a Pi process is active for that agent.
 
 ## Tests
 
@@ -68,10 +127,33 @@ npm run test:native -- --suite tools --catalog path/to/warp.json   # another cat
 Reports, fixtures and sessions stay under `.pi-warp/native-acceptance/` and
 `.pi-warp/repository-acceptance/`; they contain conversation and file content.
 
-Status on an RTX 3090: native read, edit, readback and skill loops pass through Pi (LFM2.5 F16).
-Unchanged repository questions and separated thinking output remain unverified; the LFM artifact
-declares thinking markers but has not emitted a thinking block for the arithmetic prompt the tools
-suite uses.
+## Small-window evaluation
+
+```sh
+node scripts/tiny-tasks.mjs                  # opt-in, on the GPU: seven tasks at the configured tiny window
+node scripts/tiny-tasks.mjs --window 24576   # stage a 24K config to test 16K–32K
+node scripts/session-diff.mjs <session A> <session B>
+```
+
+`scripts/tiny-tasks.mjs` runs seven tasks of different kinds through stock Pi: a Python tool with
+tests, a bug in a module larger than the window, a Node CLI in three files, a long Markdown guide, a
+game in one HTML file, a multi-checkpoint Python spreadsheet engine with a hidden test suite, and a
+dense-line multi-bug Python edit. It prints the same measures for each: whether it finished, turns,
+checkpoints, reads, cache hit rate, longest stretch without a file change, failed edits, lost calls,
+guard refusals, minimum reply room, longest line, and whether the result passes the task's functional
+check. The `game` check opens the page in headless Chrome or Edge (`scripts/lib/browser-check.mjs`)
+and requires no uncaught exceptions, a running animation loop, and a canvas that changes on input.
+
+Judge a change across all tasks. A failure seen in one task alone is not a reason for a new
+mechanism.
+
+Decoding is greedy, so a run repeats token for token as long as every text the model is sent
+repeats. Each task works in the same folder every run (`.pi-warp/tiny-tasks/work/<task>`), with one
+fixed time on the folder and its seed files, because Pi puts the working directory in the prompt and
+a listing shows modification times. What still varies is the clock in a command's own output, such
+as `ls -la` or a test run's duration, and one changed line can change a run's turn count a great
+deal. So compare runs entry by entry where they repeat; `session-diff.mjs` prints the first entry at
+which two sessions differ. Otherwise judge on whether the check passes.
 
 ## Benchmark
 
@@ -124,12 +206,24 @@ Qwen3.8 DFlash2 on an M4: first token 6.2–6.8 s instead of about 25 s, same ou
 runtime must include Warp's baked prompts (`serving.baked_prompts`) and reasoning levels
 (`warpFeatures()` includes `reasoning-effort`).
 
-## Vendoring Sipp
+## Updating Sipp
 
-`npm run vendor:sipp` expects an already-built `../Sipp-Internal` (build CUDA last:
-`cargo xtask build node --backend cuda`). It records the source revision and whether the checkout
-was dirty; that describes the source at staging time, not proven binary provenance. Re-vendor from
-a clean checkout when the build is meant to be reproducible.
+```sh
+npm run vendor:sipp
+npm run setup -- --refit
+```
+
+`vendor:sipp` expects an already-built `../Sipp-Internal` (build CUDA last:
+`cargo xtask build node --backend cuda`). It runs Sipp's Node packaging script (never a compiler),
+merges the staged wrapper and native packages with existing vendored targets, rewrites their platform
+dependencies to relative paths, validates, and swaps in the replacement with rollback.
+`--staged --in-place` copies already staged packages when Windows denies the directory rename. The
+manifest records the source revision and whether the checkout was dirty; that describes the source
+at staging time, not proven binary provenance. Re-vendor from a clean checkout when the build is
+meant to be reproducible. Native binaries use Git LFS; `.uma` files stay outside Git.
+
+`--refit` drops every fitted window, because a new Sipp may budget GPU memory differently; each model
+fits its window again at its next load. Setup itself loads nothing.
 
 Before merging a vendor PR, check that the manifest's `sourceRevision` is the Sipp commit you expect and that it pins the intended Warp revision (0.1.5 shipped
 an SDK 27 build from before the M5 Metal fix) and that the darwin binary comes from the newest Xcode:
@@ -137,3 +231,38 @@ an SDK 27 build from before the M5 Metal fix) and that the darwin binary comes f
 ```bash
 vtool -show-build vendor/sipp/sipp-server-darwin-arm64/native/sipp_node_metal.darwin-arm64.node | grep sdk
 ```
+
+## Releasing
+
+Users install one package, `@sipphq/lemon-pi`. A release publishes it together with one package per
+platform, staged from this checkout without compiling anything:
+
+| Package | Contents |
+| --- | --- |
+| `@sipphq/lemon-pi` | The Pi package: the extension, runtime and CLI as compiled JavaScript, and Sipp's router (`sipp/`); the repository's README is its README |
+| `@sipphq/lemon-pi-<platform>` | One vendored native binary; npm installs only the one matching the machine, as an optional dependency of lemon-pi |
+
+All of them take `version` from package.json. The repository package itself is `private` and is never
+published. `vendor/sipp` keeps the layout the Sipp vendor PRs write; only the staged copies
+are renamed.
+
+```sh
+npm run build && npm run release:stage   # .build/release/packages and tarballs, in publish order
+npm run release:smoke                    # install them like Pi does and check this platform
+```
+
+To release:
+
+1. Bump `version` in package.json.
+2. Merge to `main` and wait for **CI** to pass.
+3. Run the **Release lemon-pi** workflow (Actions → Release lemon-pi) with `dry_run` on. It stages the
+   packages, runs `npm publish --dry-run`, and smoke-tests the install on Windows, Linux and macOS runners.
+4. Run it again with `dry_run` off. It publishes the platform packages, then lemon-pi (skipping versions
+   already on npm), tags `lemon-pi-v<version>` and creates a GitHub release.
+
+One-time setup: add an **`NPM_TOKEN`** repository secret (Settings → Secrets and variables → Actions)
+holding an npm automation or granular access token that can publish to the `@sipphq` scope. Git LFS
+must be enabled for the repository; only the release workflow downloads the binaries.
+
+The published package's postinstall downloads NVIDIA's CUDA 13 libraries when none is installed
+(`src/runtime/cuda.ts`); the files come from the "Publish CUDA bundle" workflow.
