@@ -151,8 +151,7 @@ The package declares `[serving.prefix] opening = "serving/pi-opening.json"`, and
 the state. lemon-pi still sends the whole prompt; Warp skips the baked part when a request starts
 with it. `/warp config details` shows the baked length. The optional `request.json` is a first turn
 for checking the hit on the device. On an M4, Qwen3.8 reached its first token in about 6.5 s instead
-of 25 s. The vendored runtime must include Warp's baked prompts and reasoning levels
-(`warpFeatures()` lists `reasoning-effort`).
+of 25 s. The vendored runtime must include Warp's baked prompts and reasoning levels.
 
 ## Updating Sipp
 

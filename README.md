@@ -1,8 +1,10 @@
 # lemon-pi
 
-Run local `.uma` models in [Pi](https://github.com/earendil-works/pi) on your own GPU. lemon-pi adds a
-**Warp** model provider and a `/warp` command that finds, downloads and runs models from Hugging Face.
-Models run on your GPU: no API key is needed, and your conversations stay on your machine.
+Run local `.uma` models in [Pi](https://github.com/earendil-works/pi) on your own GPU.
+
+- **Local:** models run on your GPU. No API key is needed, and your conversations stay on your machine.
+- **One command:** `/warp` finds models on Hugging Face, downloads them and runs them.
+- **Fitted to your GPU:** the first load picks the largest context window that your GPU holds.
 
 ## Requirements
 
@@ -12,11 +14,12 @@ Models run on your GPU: no API key is needed, and your conversations stay on you
 | Linux x64 (glibc) | NVIDIA, driver 580 or newer |
 | macOS, Apple Silicon | Built in (Metal) |
 
-On Windows and Linux, the install downloads NVIDIA's CUDA 13 libraries (about 400 MB, once) into
-`~/.sipp/cuda`, unless a CUDA 13 toolkit is installed. CUDA 12 or older does not work.
+You also need:
 
-You also need Pi 1.x on Node.js 22.19 or newer, and disk space for models (about 12.5 GB for the
-current Qwen build).
+- Pi 1.x on Node.js 22.19 or newer.
+- Disk space for models: about 12.5 GB for the current Qwen build.
+- On Windows and Linux, the CUDA 13 libraries. The install downloads them once (about 400 MB) into
+  `~/.sipp/cuda`, unless a CUDA 13 toolkit is installed. CUDA 12 or older does not work.
 
 ## Install
 
@@ -24,68 +27,62 @@ current Qwen build).
 pi install npm:@sipphq/lemon-pi
 ```
 
-Add `-l` to install for the current project only, or run `pi -e npm:@sipphq/lemon-pi` to try it for
-one session.
+To install for the current project only, add `-l`. To try it for one session, run
+`pi -e npm:@sipphq/lemon-pi`.
 
-## Your first model
+## Quick start
 
 1. In Pi, run `/warp hub`. Pick a repository, then the variant for your machine: `cuda` or `metal`.
-2. lemon-pi reads the model's metadata (a few MB) and shows whether it fits your GPU. Confirm to
-   download. The download runs in the background, with progress in Pi's footer.
-3. When it finishes, lemon-pi sets the model up and switches to it if Pi is idle. Otherwise, pick it
-   with `/model`. The first load fits the context window to your GPU; the footer then shows
-   `Warp · <model> · loaded`.
+2. lemon-pi shows whether the model fits your GPU. Confirm to download it. Pi's footer shows the
+   progress.
+3. When the download finishes, lemon-pi switches to the model if Pi is idle. Otherwise, pick it with
+   `/model`.
 
-Downloads resume after an interruption. Each file is checked for its size, and for its sha256 when
-the repository publishes one. Only public
-Hugging Face repositories are supported.
+The footer shows `Warp · <model> · loaded` when the model is ready. Downloads resume after an
+interruption. Only public Hugging Face repositories are supported.
 
 ## Commands
 
-`/warp` opens a menu, and Tab completes names.
+Run `/warp` for a menu. Tab completes names, and `/warp help` lists every command.
 
 | Command | What it does |
 | --- | --- |
-| `/warp models` | List your models and pick one (Pi's `/model` lists them too) |
-| `/warp models add <file.uma>` | Set up a local `.uma` file |
-| `/warp models unlist <model>` | Take a model off the list; its file stays |
-| `/warp models delete <model>` | Delete a downloaded model from disk |
-| `/warp hub [<org/repo>[/<file.uma>] [--revision R]]` | Browse, or download (default revision `main`); `/warp hub cancel` stops a download, and running it again resumes |
-| `/warp config` | Settings of the model in use, then the global ones |
+| `/warp models` | List your models and pick one |
+| `/warp models add <file.uma>` | Add a `.uma` file from your disk |
+| `/warp models delete <model>` | Delete a downloaded model |
+| `/warp hub` | Find and download models |
+| `/warp hub cancel` | Stop a download; run `/warp hub` again to resume it |
+| `/warp config` | Show and change the settings |
 | `/warp config load` / `unload` | Load the model now, or free its GPU memory |
-| `/warp config default` | Make it the model Pi starts with |
-| `/warp config details` | The model's sealed metadata, file provenance and Pi model ID |
-| `/warp config global` | Settings for all models: `preload`, `models-dir` and `gpu-reserve` |
-| `/warp info` | Status, GPU memory, context use and the last request's speed |
-| `/warp help` | The full reference |
+| `/warp info` | Status, GPU memory, context use and the speed of the last request |
 
-`<model>` is a list number, a name, or a unique part of one. Changing settings never loads a model;
-`config load` and `config tune` do, and selecting a model may preload it,
-per the `preload` setting.
+`<model>` is a list number, a name, or a unique part of one. From a shell, run
+`lemon-pi <command>`, for example `lemon-pi models`.
 
 ## Settings
 
+Change a setting with `/warp config <setting> <value>`. Return it to the default with
+`/warp config <setting> reset`.
+
 | Setting | What it does |
 | --- | --- |
-| `context` | The context window. The first load fits the largest one your GPU holds. Set a smaller one to leave memory free; `reset` fits again. |
-| `kv_format 1` | Stores the KV cache as q8_0, where the model offers it: about twice the window, and output can change. |
-| `gpu-reserve` (global) | GPU memory left free for other programs; default and minimum 512 MiB. On Windows, too little lets the model be paged out, which slows it down several times. |
-| `prefix-pool` | Saved prompt state for other branches of a conversation. Default 0: a large pool slows decoding. |
+| `context` | The context window. The first load fits the largest one. Set a smaller one to leave GPU memory free. |
+| `kv_format 1` | Stores the KV cache as q8_0, where the model offers it. This about doubles the window, and the output can change. |
 | `gpu` | The CUDA GPU to use. |
-| `config tune` | Times the model's default decode window and the powers of two it allows, and keeps the fastest that writes the same text and is at least 3% faster than the default. Takes minutes per load on a large model. |
-| `config preset speed`, `context`, `default` | `speed`: no pool, f16 KV, and the window `config tune` measured on this GPU, if any. `context`: all the memory Warp may use, and q8_0 KV where the model offers it. |
+| `gpu-reserve` | GPU memory left free for other programs, for all models. The default and minimum is 512 MiB. |
 
-Changing the pool, the GPU or the tuning refits a fitted window at the next load. Warp never shrinks
-a window: it loads it, or refuses and says where the GPU memory goes.
+To make a model faster on your GPU, run `/warp config tune`. It takes some minutes for a large
+model. Then `/warp config preset speed` uses the fastest setup that tune found.
+`/warp config preset context` gives the largest window. It uses q8_0 KV where the model offers it,
+which can change the output.
 
-## Where things are kept
+## Where your files are
 
-- **Models:** `~/.sipp/models/<org>/<repo>/<file>.uma`. Change it with `/warp config models-dir <path>`
-  or `SIPP_MODELS_DIR`.
-- **Model settings:** `~/.pi/agent/extensions/warp.json` (`/warp info` prints the path).
-- **Compaction limits:** `compaction.modelOverrides` in `~/.pi/agent/settings.json`, sized to each
-  Warp model's window.
-- **Tuning results:** `~/.sipp/tuning`.
+| What | Where |
+| --- | --- |
+| Models | `~/.sipp/models`. Change it with `/warp config models-dir <path>` or `SIPP_MODELS_DIR`. |
+| Model settings | `~/.pi/agent/extensions/warp.json`. `/warp info` shows the path. |
+| Tuning results | `~/.sipp/tuning` |
 
 ## Update and uninstall
 
@@ -94,24 +91,31 @@ pi update npm:@sipphq/lemon-pi
 pi remove npm:@sipphq/lemon-pi
 ```
 
-Removing lemon-pi keeps your models. Delete them first with `/warp models delete`, or remove the
-models folder.
+Removing lemon-pi keeps your models. To free the disk space, delete them first with
+`/warp models delete`, or remove the models folder.
 
 ## Troubleshooting
 
-- **"Warp needs the CUDA 13 runtime"** or **"… libraries"**: the install did not download them, and
-  the message says why. pnpm, bun and npm's `ignore-scripts` setting skip the download, so reinstall
-  with npm. Or install the CUDA 13 toolkit: lemon-pi finds it in its default folder or `CUDA_PATH`.
-  Elsewhere on Linux, add its `lib64` folder to `LD_LIBRARY_PATH`.
-- **A proxy or mirror:** `LEMON_PI_CUDA_BASE_URL` points to a mirror of the CUDA download, and
-  `LEMON_PI_SKIP_CUDA_DOWNLOAD=1` skips it. `HF_ENDPOINT` sets a Hugging Face mirror.
-- **A model "needs attention":** `/warp models` says why and which command fixes it.
-- **Not enough free GPU memory:** the message and `/warp info` show where the memory goes. Close other
-  GPU programs, lower the reserve, use `kv_format 1`, or set a smaller `context`.
-- **Slow replies near full GPU memory (Windows):** in the NVIDIA Control Panel, set
-  *CUDA - Sysmem Fallback Policy* to *Prefer No Sysmem Fallback*.
-- **`artifact_build_id ... does not match the sealed content identity ...`:** the `.uma` file is
-  inconsistent. Rebake it with a Forge CLI built from the same Sipp source as lemon-pi's runtime.
+**"Warp needs the CUDA 13 runtime" or "… libraries".** The install did not download them, and the
+message says why. pnpm, bun and npm's `ignore-scripts` setting skip the download, so reinstall with
+npm. Or install the CUDA 13 toolkit. lemon-pi finds it in its default folder or in `CUDA_PATH`. In
+other folders on Linux, add its `lib64` folder to `LD_LIBRARY_PATH`.
+
+**Behind a proxy or a mirror.** `LEMON_PI_CUDA_BASE_URL` sets a mirror for the CUDA download, and
+`LEMON_PI_SKIP_CUDA_DOWNLOAD=1` skips it. `HF_ENDPOINT` sets a Hugging Face mirror.
+
+**A model "needs attention".** `/warp models` says why and which command fixes it.
+
+**Not enough free GPU memory.** The message and `/warp info` show where the memory goes. Close other
+GPU programs, lower `gpu-reserve`, use `kv_format 1`, or set a smaller `context`.
+
+**Slow replies when GPU memory is almost full (Windows).** With too little `gpu-reserve`, Windows can
+move the model out of GPU memory, which makes it several times slower. In the NVIDIA Control Panel,
+set *CUDA - Sysmem Fallback Policy* to *Prefer No Sysmem Fallback*.
+
+**`artifact_build_id ... does not match the sealed content identity ...`.** The `.uma` file is
+inconsistent, and lemon-pi cannot load it. The file must be built again from the same Sipp source as
+lemon-pi's runtime.
 
 ## Development
 
