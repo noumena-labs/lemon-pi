@@ -31,7 +31,7 @@ it('propagates native incomplete-generation failures without emitting a successf
 it('uses the shipped loading/chat API, preserves history, reconciles final text, reuses and releases resources', async () => {
   const h = harness(), onEvent = vi.fn(), signal = new AbortController().signal;
   expect(await h.runtime.generate(request, { signal, onEvent })).toEqual({ stopReason: 'stop', usage: { outputTokens: 2 } });
-  expect(h.local).toHaveBeenCalledWith({ id: 'managed' }, { runtime: { context: { n_ctx: 8192 }, warp: { kv_cache_bytes: 0, device_memory_bytes: 2 ** 29 } } });
+  expect(h.local).toHaveBeenCalledWith({ id: 'managed' }, { runtime: { context: { n_ctx: 8192 }, engines: { warp: { kv_cache_bytes: 0, device_memory_bytes: 2 ** 29 } } } });
   expect(h.chat).toHaveBeenCalledWith(expect.objectContaining({ messages: [{ role: 'system', content: 'system' }, { role: 'user', content: 'hello' }, { role: 'assistant', content: 'hi' }, { role: 'user', content: 'again' }] }),
     expect.objectContaining({ endpoint: expect.anything(), emitTokens: true }));
   expect(onEvent.mock.calls.map(call => call[0].delta).join('')).toBe('hello!');
@@ -478,7 +478,7 @@ it('fits a pending window at load within the budget the GPU reserve leaves, and 
   h.prepareChat.mockResolvedValueOnce({ inputTokens: 1, outputTokens: 1, contextWindow: 6144, fits: true });
   await runtime.warm(signal);
   // No window is stated: Sipp fits the largest one in free memory less the reserve.
-  expect(h.local).toHaveBeenCalledWith({ id: 'managed' }, { runtime: { warp: { kv_cache_bytes: 0, device_memory_bytes: 14 * gib } } });
+  expect(h.local).toHaveBeenCalledWith({ id: 'managed' }, { runtime: { engines: { warp: { kv_cache_bytes: 0, device_memory_bytes: 14 * gib } } } });
   expect(onFitted).toHaveBeenCalledWith(6144);
   // The loaded runtime now serves the fitted window, so the saved entry rebinds to it.
   expect(() => runtime.rebind({ ...pending.model, contextWindow: 6144 })).not.toThrow();
@@ -487,7 +487,7 @@ it('fits a pending window at load within the budget the GPU reserve leaves, and 
   const stated = harness({ ...configuration, metadata: { ...configuration.metadata, weightBytes: 12 * gib } });
   desktop(stated.native);
   await stated.runtime.warm(signal);
-  expect(stated.local).toHaveBeenCalledWith({ id: 'managed' }, { runtime: { context: { n_ctx: 8192 }, warp: { kv_cache_bytes: 0, device_memory_bytes: 14 * gib } } });
+  expect(stated.local).toHaveBeenCalledWith({ id: 'managed' }, { runtime: { context: { n_ctx: 8192 }, engines: { warp: { kv_cache_bytes: 0, device_memory_bytes: 14 * gib } } } });
   await stated.runtime.dispose();
   // Weights that do not fit are refused before anything loads, with where the memory goes.
   const big = harness({ ...configuration, metadata: { ...configuration.metadata, weightBytes: 14.25 * gib } });

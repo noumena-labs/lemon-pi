@@ -6,8 +6,8 @@ import { chooseTrial, windowCandidates } from '../src/runtime/tune.js';
 const gib = 2 ** 30;
 
 it('builds one Warp runtime shape for fitting and loading', () => {
-  expect(warpRuntimeConfig({ deviceMemoryBytes: 1024 })).toEqual({ warp: { kv_cache_bytes: 0, device_memory_bytes: 1024 } });
-  expect(warpRuntimeConfig({ contextWindow: 8192 })).toEqual({ context: { n_ctx: 8192 }, warp: { kv_cache_bytes: 0 } });
+  expect(warpRuntimeConfig({ deviceMemoryBytes: 1024 })).toEqual({ engines: { warp: { kv_cache_bytes: 0, device_memory_bytes: 1024 } } });
+  expect(warpRuntimeConfig({ contextWindow: 8192 })).toEqual({ context: { n_ctx: 8192 }, engines: { warp: { kv_cache_bytes: 0 } } });
 });
 
 it('reads the selected GPU and the budget a Warp load gets there', () => {
@@ -32,8 +32,8 @@ it('reads the selected GPU and the budget a Warp load gets there', () => {
 });
 
 it('passes tuning to Sipp', () => {
-  expect(warpRuntimeConfig({ contextWindow: 4096, tuning: { window: 32 } })).toEqual({ context: { n_ctx: 4096 }, warp: { kv_cache_bytes: 0, tuning: { window: 32 } } });
-  expect(warpRuntimeConfig({ contextWindow: 4096, tuning: {} })).toEqual({ context: { n_ctx: 4096 }, warp: { kv_cache_bytes: 0 } });
+  expect(warpRuntimeConfig({ contextWindow: 4096, tuning: { window: 32 } })).toEqual({ context: { n_ctx: 4096 }, engines: { warp: { kv_cache_bytes: 0, tuning: { window: 32 } } } });
+  expect(warpRuntimeConfig({ contextWindow: 4096, tuning: {} })).toEqual({ context: { n_ctx: 4096 }, engines: { warp: { kv_cache_bytes: 0 } } });
 });
 
 it('tries the UMA default and powers of two across a window domain, and keeps only a faster same-text window', () => {
@@ -47,8 +47,8 @@ it('tries the UMA default and powers of two across a window domain, and keeps on
 
 it('passes per-model load settings to Sipp, leaving the pool to Sipp only when asked', () => {
   expect(warpRuntimeConfig({ contextWindow: 4096, kvCacheBytes: 1024, gpu: 1 }))
-    .toEqual({ context: { n_ctx: 4096 }, placement: { main_gpu: 1 }, warp: { kv_cache_bytes: 1024 } });
-  expect(warpRuntimeConfig({ contextWindow: 4096, kvCacheBytes: 'auto' })).toEqual({ context: { n_ctx: 4096 }, warp: {} });
+    .toEqual({ context: { n_ctx: 4096 }, placement: { main_gpu: 1 }, engines: { warp: { kv_cache_bytes: 1024 } } });
+  expect(warpRuntimeConfig({ contextWindow: 4096, kvCacheBytes: 'auto' })).toEqual({ context: { n_ctx: 4096 }, engines: { warp: {} } });
 });
 
 it('the 13 GiB model on a 16 GiB desktop card: refused by a sixth, loaded with a 1 GiB reserve', () => {
