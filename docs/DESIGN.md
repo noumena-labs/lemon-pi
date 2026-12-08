@@ -37,8 +37,8 @@ stores the native binaries. npm installs the packages through relative file depe
 differ. The check covers completeness, versions and LFS pointers; nothing is hashed, because it runs
 at every Pi start.
 
-The first prompt initializes Sipp, not registration: it checks the installed copy, pins the CUDA
-loader and registers the UMA. Load and device errors become stream errors; there is no fallback
+Registration never initializes Sipp; the first load (a preload or the first prompt) does. It checks
+the installed copy, pins the CUDA loader and registers the UMA. Load and device errors become stream errors; there is no fallback
 runtime. Sipp's model registry is shared per user under `~/.sipp/store` (`SIPP_HOME` moves it).
 
 Sipp calls in use:
@@ -106,7 +106,7 @@ overflow error reaches Pi. Warp does not detect repetition, so a loop runs until
 (Esc stops it).
 
 **Compaction settings** are scaled to the window in Pi's `settings.json` by `compactionSettings()` in
-`src/provider/models.ts`:
+`src/provider/models.ts`. Above 16,384 tokens:
 
 ```text
 keepRecentTokens = contextWindow / 8
@@ -119,7 +119,8 @@ Pi's defaults assume a huge window: at 32K they keep more history than the thres
 below 16K they compact every turn. An eighth lets the history after a checkpoint outgrow the kept
 tail, so a compaction always has something to summarize. `reserveTokens` also covers the next tool
 result, which Pi does not estimate. Setup writes values for the smallest window and then keeps your
-edits. At 16K or less, Warp writes checkpoints itself, and Pi's threshold is the backstop.
+edits. At 16K or less, `reserveTokens` is only an eighth: Warp writes checkpoints itself, and Pi's
+threshold is the backstop.
 
 **Summaries** use Pi's helper through `session_before_compact`, with reasoning off where it is
 switchable. The prose targets `min(4000, responseReserve)` characters. A summary that hits its token
@@ -154,15 +155,16 @@ What Warp says about files (`src/provider/outline.ts`, `src/provider/file-check.
 - **STUB lines:** any line with `STUB` that the session wrote marks unfinished work.
 - **Syntax:** only JavaScript that is certainly a script (`.js` and `.cjs` non-modules, inline
   `<script>`) and JSON are parsed, with bare STUB lines masked. Correctness is the model's to check.
-- Each write or edit result gets one line: length, syntax, and the STUB lines left. An edit that
+- A write or edit result gets one line (length, syntax, STUB lines left) when Warp has a syntax or
+  STUB check to report. An edit that
   matched nothing gets the closest file lines. Checkpoints in 16K–32K windows add a `## File State`
   section built from disk.
 
 In 16K–32K windows (`src/provider/compaction.ts`), the summary and File State share an eighth of the
 window (`checkpointChars()`); an overlong summary loses its oldest completed items, then decisions,
 then context, but keeps the goal, work in progress, blockers and next steps. A summary cut off on
-its retry is kept to its last complete line instead of stopping the task. These guards stay off
-until the current request hits a trigger (`smallWindowEscalated()`): a `length` stop, a cut-off
+its retry is kept to its last complete line instead of stopping the task. Partial edits, the
+output and repeat guards, and the continuation gates stay off until the current request hits a trigger (`smallWindowEscalated()`): a `length` stop, a cut-off
 summary (`cutOffMarker`) or a session-written STUB.
 
 ### Tiny windows

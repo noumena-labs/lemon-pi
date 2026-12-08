@@ -2,7 +2,7 @@
 
 Run local `.uma` models in [Pi](https://github.com/earendil-works/pi) on your own GPU. lemon-pi adds a
 **Warp** model provider and a `/warp` command that finds, downloads and runs models from Hugging Face.
-No API key is needed, and nothing leaves your machine.
+Models run on your GPU: no API key is needed, and your conversations stay on your machine.
 
 ## Requirements
 
@@ -36,7 +36,8 @@ one session.
    with `/model`. The first load fits the context window to your GPU; the footer then shows
    `Warp · <model> · loaded`.
 
-Downloads resume after an interruption and are checked against the published sha256. Only public
+Downloads resume after an interruption. Each file is checked for its size, and for its sha256 when
+the repository publishes one. Only public
 Hugging Face repositories are supported.
 
 ## Commands
@@ -53,11 +54,14 @@ Hugging Face repositories are supported.
 | `/warp config` | Settings of the model in use, then the global ones |
 | `/warp config load` / `unload` | Load the model now, or free its GPU memory |
 | `/warp config default` | Make it the model Pi starts with |
+| `/warp config details` | The model's sealed metadata, file provenance and Pi model ID |
+| `/warp config global` | Settings for all models: `preload`, `models-dir` and `gpu-reserve` |
 | `/warp info` | Status, GPU memory, context use and the last request's speed |
 | `/warp help` | The full reference |
 
-`<model>` is a list number, a name, or a unique part of one. Only `config load` and `config tune`
-load a model; other commands only save settings.
+`<model>` is a list number, a name, or a unique part of one. Changing settings never loads a model;
+`config load` and `config tune` do, and selecting a model may preload it,
+per the `preload` setting.
 
 ## Settings
 
@@ -68,8 +72,8 @@ load a model; other commands only save settings.
 | `gpu-reserve` (global) | GPU memory left free for other programs; default and minimum 512 MiB. On Windows, too little lets the model be paged out, which slows it down several times. |
 | `prefix-pool` | Saved prompt state for other branches of a conversation. Default 0: a large pool slows decoding. |
 | `gpu` | The CUDA GPU to use. |
-| `config tune` | Times each decode window the model allows, and keeps the fastest that writes the same text and is at least 3% faster than the default. Takes minutes per load on a large model. |
-| `config preset speed`, `context`, `default` | `speed`: no pool, f16 KV and the tuned window. `context`: all the memory Warp may use, and q8_0 KV. |
+| `config tune` | Times the model's default decode window and the powers of two it allows, and keeps the fastest that writes the same text and is at least 3% faster than the default. Takes minutes per load on a large model. |
+| `config preset speed`, `context`, `default` | `speed`: no pool, f16 KV, and the window `config tune` measured on this GPU, if any. `context`: all the memory Warp may use, and q8_0 KV where the model offers it. |
 
 Changing the pool, the GPU or the tuning refits a fitted window at the next load. Warp never shrinks
 a window: it loads it, or refuses and says where the GPU memory goes.

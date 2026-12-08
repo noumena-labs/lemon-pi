@@ -65,7 +65,7 @@ command use the compiled `dist/`.
 
 ## GPU runs
 
-Every run that loads a model goes through `scripts/watchdog.mjs`. It kills the process tree when free
+`test:native`, `bench` and `tiny-tasks.mjs` run under `scripts/watchdog.mjs`; wrap other GPU runs in it too. It kills the process tree when free
 RAM, free VRAM or wall time crosses a limit, and logs to `.pi-warp/watchdog/`:
 
 ```sh
@@ -103,8 +103,9 @@ node scripts/session-diff.mjs <session A> <session B>
 The tasks are a Python tool with tests, a bug in a module larger than the window, a three-file Node
 command, a long Markdown guide, a one-file HTML game (checked in headless Chrome or Edge by
 `scripts/lib/browser-check.mjs`), a Python spreadsheet engine with hidden tests, and a dense
-multi-bug Python edit. The table reports, for each: finished, turns, checkpoints, reads, cache hit
-rate, edits, lost calls, guard refusals, minimum reply room, and whether its check passes.
+multi-bug Python edit. The table shows, for each: finished, turns, checkpoints, reads, cache hit
+rate, lost calls, minimum reply room, minutes, and whether its check passes; `report.json` in the
+run folder holds every measure.
 
 Judge a change across all tasks: a failure in one task is not a reason for a new mechanism. Decoding
 is greedy and each task runs in the same folder with fixed file times, so runs repeat until a
@@ -135,7 +136,7 @@ failed trace never affects the request; `/warp info` says why it stopped.
 
 ## Pi's opening as a baked prompt
 
-Every Pi session starts with the same tokens: the tool block and the fixed sections of Pi's system
+Every Pi session with the stock prompt and tools starts with the same tokens: the tool block and the fixed sections of Pi's system
 prompt (about 1,250 tokens for Qwen3.8). A Forge package can carry the state those tokens leave:
 
 ```sh
@@ -161,7 +162,7 @@ npm run setup -- --refit
 with the existing targets, validates them, and swaps them in with rollback. `--staged --in-place`
 copies already staged packages when Windows denies the rename. The manifest records the source
 revision and whether it was dirty; vendor from a clean checkout for a reproducible build. `--refit`
-makes every model fit its window again at its next load.
+drops every fitted window, so those models fit again at their next load.
 
 Before merging a vendor pull request, check that `sourceRevision` is the expected Sipp commit with
 the intended Warp revision, and that the macOS binary comes from the newest Xcode:
@@ -174,15 +175,16 @@ vtool -show-build vendor/sipp/sipp-server-darwin-arm64/native/sipp_node_metal.da
 
 A release publishes `@sipphq/lemon-pi` (the compiled extension, command and Sipp's router, with the
 root README) and one `@sipphq/lemon-pi-<platform>` package per native binary, which npm installs
-only on matching machines. All take `version` from package.json; the repository package itself is
-never published.
+only on matching machines. All take the same release version; the repository package itself is never
+published.
 
 ```sh
 npm run build && npm run release:stage   # packages and tarballs under .build/release
 npm run release:smoke                    # install them like Pi does, and check this platform
 ```
 
-1. Bump `version` in package.json, merge to `main`, and wait for CI.
+1. Merge to `main` and wait for CI. The workflow's `bump` input (`patch`, `minor` or `major`) raises
+   the highest version on npm; a higher `version` in package.json is used instead.
 2. Run the **Release lemon-pi** workflow with `dry_run` on. It stages, runs `npm publish --dry-run`,
    and smoke-tests on Windows, Linux and macOS.
 3. Run it with `dry_run` off. It publishes the platform packages, then lemon-pi, tags
