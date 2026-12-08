@@ -127,7 +127,7 @@ async function main() {
     const endpoint = await client.add(id, sipp.Endpoint.local(model, { runtime: {
       context: { n_ctx: context },
       ...(opts.reserveBytes === undefined ? {} : { residency: { gpu_memory_safety_margin_bytes: opts.reserveBytes } }),
-      ...(opts.poolBytes === undefined ? {} : { warp: { kv_cache_bytes: opts.poolBytes } }),
+      ...(opts.poolBytes === undefined ? {} : { engines: { warp: { kv_cache_bytes: opts.poolBytes } } }),
     } }));
     console.log(JSON.stringify({ stage: 'load', context, ms: performance.now() - loadStart }));
     try {

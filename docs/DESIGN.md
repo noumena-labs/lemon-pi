@@ -75,7 +75,7 @@ prompt length. For `minicpm5-2b-bf16` a 32K window takes 2.6 GiB and a 128K wind
 4.69 GiB of weights. So the window is fitted to the GPU, never assumed:
 
 1. A new model has no window. Until its first load, Pi plans with 32,768 tokens (or the UMA maximum).
-2. The first load passes the free memory, less `gpu-reserve`, as `warp.device_memory_bytes`, without
+2. The first load passes the free memory, less `gpu-reserve`, as `engines.warp.device_memory_bytes`, without
    `n_ctx`. Warp sizes the largest session that fits beside the weights without allocating it.
    lemon-pi reads the window from `prepareChat` and saves it (`fitted: true`) without reloading.
 3. Later loads state the window as `n_ctx`. Warp loads it, or refuses with the bytes needed and
@@ -85,7 +85,7 @@ A stated window (`--context`) is never refitted. Changing the pool, the GPU or t
 fitted one. `warpRuntimeConfig` in `src/runtime/sipp.ts` builds the options for both kinds of load,
 including the UMA tuning, which is part of the load key.
 
-The prefix pool is off (`warp.kv_cache_bytes: 0`). At 124,928 positions on a 24 GiB card, Sipp's
+The prefix pool is off (`engines.warp.kv_cache_bytes: 0`). At 124,928 positions on a 24 GiB card, Sipp's
 automatic pool cut short-prompt decode from about 75 to 15–40 tok/s, and a request that extends the
 last prompt reuses the live state anyway. `config tune` runs in the same slot as fitting, one load
 per window, and saves results per build and GPU under `~/.sipp/tuning`.

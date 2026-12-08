@@ -146,10 +146,12 @@ export function warpRuntimeConfig(options: WarpLoadOptions): NativeRuntimeConfig
   return {
     ...(options.contextWindow === undefined ? {} : { context: { n_ctx: options.contextWindow } }),
     ...(options.gpu ? { placement: { main_gpu: options.gpu } } : {}),
-    warp: {
-      ...(kvCacheBytes === 'auto' ? {} : { kv_cache_bytes: kvCacheBytes }),
-      ...(options.deviceMemoryBytes === undefined ? {} : { device_memory_bytes: options.deviceMemoryBytes }),
-      ...(options.tuning && Object.keys(options.tuning).length ? { tuning: options.tuning } : {}),
+    engines: {
+      warp: {
+        ...(kvCacheBytes === 'auto' ? {} : { kv_cache_bytes: kvCacheBytes }),
+        ...(options.deviceMemoryBytes === undefined ? {} : { device_memory_bytes: options.deviceMemoryBytes }),
+        ...(options.tuning && Object.keys(options.tuning).length ? { tuning: options.tuning } : {}),
+      },
     },
   };
 }
