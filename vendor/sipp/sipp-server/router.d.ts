@@ -23,7 +23,16 @@ export interface FallbackEvent {
   readonly fallbackTo: ActiveNodeBackend
 }
 
-/** Subscribe to automatic backend fallback warnings. */
+/**
+ * Subscribe to automatic backend fallback warnings.
+ *
+ * Backend selection runs when the package loads. Each registration gets each
+ * warning one time, in a microtask after the call, also when the call is
+ * later, for example after `await import()`.
+ *
+ * @param listener - Receives one event for each skipped backend.
+ * @returns A function that cancels this registration.
+ */
 export declare function onFallback(
   listener: (event: FallbackEvent) => void
 ): () => void
@@ -75,6 +84,8 @@ export interface GatewayTextResponseBody {
   readonly id: string
   readonly model: string
   readonly text: string
+  /** Reasoning apart from the answer; empty when there is none. */
+  readonly thinking: string
   readonly finish_reason: string
   readonly usage?: GatewayUsageBody
 }
@@ -100,6 +111,7 @@ export interface GatewayErrorResponse {
   readonly body: GatewayErrorBody
   readonly init: {
     readonly status: number
+    readonly headers?: Record<string, string>
   }
 }
 

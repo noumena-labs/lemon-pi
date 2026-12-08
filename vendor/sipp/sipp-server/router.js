@@ -1,9 +1,9 @@
 'use strict'
 
 const { execSync } = require('node:child_process')
-const { EventEmitter } = require('node:events')
 const { readFileSync } = require('node:fs')
 const path = require('node:path')
+const { cudaMissingMessage, prepareCudaRuntime } = require('./cuda.js')
 const gatewayProfile = require('./gateway-profile.js')
 const packageMetadata = require('./package.json')
 
@@ -11,7 +11,6 @@ const BINARY_NAME = 'sipp_node'
 const VALID_BACKENDS = new Set(['auto', 'cpu', 'cuda', 'metal', 'vulkan'])
 
 let activeBackend = 'unknown'
-const backendEvents = new EventEmitter()
 
 function isFileMusl(file) {
   return file.includes('libc.musl-') || file.includes('ld-musl-')
@@ -145,13 +144,18 @@ function backendFallbackEvents(errors, fallbackTo) {
 }
 
 function loadCandidate(backend, triplet) {
-  const errors = []
+  const cudaReachable = backend !== 'cuda' || prepareCudaRuntime()
+  let loadError
   for (const candidate of backendBinaryPaths(backend, triplet)) {
     let binding
     try {
       binding = requireBinaryCandidate(candidate)
     } catch (error) {
-      errors.push(error)
+      // A binary that exists but fails to load (missing shared library, ABI
+      // mismatch) explains the failure better than the remaining missing paths.
+      if (error?.code !== 'MODULE_NOT_FOUND') {
+        loadError ??= cudaReachable ? error : new Error(cudaMissingMessage(), { cause: error })
+      }
       continue
     }
 
@@ -159,7 +163,12 @@ function loadCandidate(backend, triplet) {
     activeBackend = backend
     return binding
   }
-  throw errors.find((error) => error?.code !== 'MODULE_NOT_FOUND') ?? errors[1] ?? errors[0]
+  throw (
+    loadError ??
+    new Error(
+      `${BINARY_NAME}_${backend}.${triplet}.node is not installed; install ${platformPackageName(triplet)}`,
+    )
+  )
 }
 
 function requireBinaryCandidate(candidate) {
@@ -223,12 +232,6 @@ function attachResponseGetter(Run) {
 
 const { binding, fallbackEvents } = loadNativeBinding()
 
-queueMicrotask(() => {
-  for (const event of fallbackEvents) {
-    backendEvents.emit('fallback', event)
-  }
-})
-
 function attachRunIterables(nativeBinding) {
   const TextRun = nativeBinding.SippTextRun
   const EmbeddingRun = nativeBinding.SippEmbeddingRun
@@ -266,10 +269,43 @@ function attachRunIterables(nativeBinding) {
 
 attachRunIterables(binding)
 
-module.exports = binding
+// Assign each export by name so Node's CommonJS lexer exposes them as named
+// ESM imports; a dynamically loaded binding object is opaque to it.
+module.exports.SippClient = binding.SippClient
+module.exports.ModelStore = binding.ModelStore
+module.exports.Endpoint = binding.Endpoint
+module.exports.SippTextRun = binding.SippTextRun
+module.exports.SippEmbeddingRun = binding.SippEmbeddingRun
+module.exports.SippAudioRun = binding.SippAudioRun
+module.exports.PoolingType = binding.PoolingType
+module.exports.backendObservabilityJson = binding.backendObservabilityJson
+module.exports.backendIsUsable = binding.backendIsUsable
+module.exports.setLlamaLogQuiet = binding.setLlamaLogQuiet
 module.exports.getActiveBackend = () => activeBackend
 module.exports.onFallback = (listener) => {
-  backendEvents.on('fallback', listener)
-  return () => backendEvents.off('fallback', listener)
+  if (typeof listener !== 'function') {
+    throw new TypeError('The "listener" argument must be a function')
+  }
+  let subscribed = true
+  // The load of this module makes all the events, so each listener gets them
+  // after its own registration. A late listener thus misses none.
+  queueMicrotask(() => {
+    for (const event of fallbackEvents) {
+      if (subscribed) {
+        listener(event)
+      }
+    }
+  })
+  return () => {
+    subscribed = false
+  }
 }
-Object.assign(module.exports, gatewayProfile)
+module.exports.GatewayProfileError = gatewayProfile.GatewayProfileError
+module.exports.decodeGatewayQueryBody = gatewayProfile.decodeGatewayQueryBody
+module.exports.decodeGatewayChatBody = gatewayProfile.decodeGatewayChatBody
+module.exports.decodeGatewayEmbedBody = gatewayProfile.decodeGatewayEmbedBody
+module.exports.gatewayTextResponseBody = gatewayProfile.gatewayTextResponseBody
+module.exports.gatewayEmbeddingResponseBody = gatewayProfile.gatewayEmbeddingResponseBody
+module.exports.gatewayTextStreamResponse = gatewayProfile.gatewayTextStreamResponse
+module.exports.gatewayErrorResponse = gatewayProfile.gatewayErrorResponse
+module.exports.isGatewayProfileError = gatewayProfile.isGatewayProfileError

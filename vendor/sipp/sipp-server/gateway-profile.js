@@ -68,6 +68,7 @@ function gatewayTextResponseBody(target, response) {
     id: responseId(response),
     model: target,
     text: response.text,
+    thinking: response.thinking,
     finish_reason: response.finishReason,
   }
   const usage = gatewayUsage(response.usage)
@@ -101,6 +102,7 @@ function gatewayTextStreamResponse(run) {
           controller.enqueue(
             encoder.encode(
               sseEvent('token', {
+                kind: batch.kind,
                 text: batch.text,
                 sequence: batch.sequenceStart,
               }),
@@ -143,31 +145,17 @@ function gatewayTextStreamResponse(run) {
 
 /** Format an error as the first-party gateway JSON error envelope. */
 function gatewayErrorResponse(error) {
-  if (isGatewayProfileError(error)) {
-    return {
-      body: {
-        error: {
-          code: error.code,
-          message: error.message,
-        },
-      },
-      init: {
-        status: error.status,
-      },
-    }
+  // The native binding puts the response of a failed client call on its error.
+  const { status, code, message, retryAfterSeconds } = error?.gateway ?? {
+    status: errorStatus(error),
+    code: errorCode(error),
+    message: errorMessage(error),
   }
-
-  return {
-    body: {
-      error: {
-        code: errorCode(error),
-        message: errorMessage(error),
-      },
-    },
-    init: {
-      status: errorStatus(error),
-    },
+  const init = { status }
+  if (retryAfterSeconds != null) {
+    init.headers = { 'Retry-After': String(retryAfterSeconds) }
   }
+  return { body: { error: { code, message } }, init }
 }
 
 /** Return whether an error was raised by the gateway profile helpers. */
