@@ -70,9 +70,9 @@ export async function stageRelease() {
   // Pi loads the compiled extension.
   const lemon = path.join(packagesDir, 'lemon-pi');
   execFileSync(process.execPath, [path.join(root, 'node_modules/typescript/bin/tsc'), '-p', 'tsconfig.release.json', '--outDir', path.join(lemon, 'dist')], { cwd: root, stdio: 'inherit' });
-  // The CLI, and the postinstall that downloads NVIDIA's CUDA libraries when no CUDA 13 is installed.
+  // The CLI.
   await mkdir(path.join(lemon, 'scripts'), { recursive: true });
-  for (const script of ['warp-cli.mjs', 'postinstall.mjs']) {
+  for (const script of ['warp-cli.mjs']) {
     const source = await readFile(path.join(root, 'scripts', script), 'utf8');
     const { outputText } = ts.transpileModule(source, { fileName: script, compilerOptions: { removeComments: true, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext } });
     await writeFile(path.join(lemon, 'scripts', script), outputText);
@@ -90,8 +90,9 @@ export async function stageRelease() {
   await writeJson(path.join(lemon, 'package.json'), {
     name, version, description: project.description, type: project.type, license: project.license,
     engines: project.engines, keywords: project.keywords, repository, pi: { extensions: ['./dist/extensions/warp.js'] }, bin: project.bin,
-    scripts: { postinstall: 'node scripts/postinstall.mjs' },
-    files: ['dist', 'scripts/warp-cli.mjs', 'scripts/postinstall.mjs', 'sipp', 'LICENSE', 'README.md'], peerDependencies: project.peerDependencies, dependencies,
+    // Sipp's own install script downloads NVIDIA's CUDA 13 libraries when none is installed.
+    scripts: { postinstall: 'node sipp/install-cuda.js' },
+    files: ['dist', 'scripts/warp-cli.mjs', 'sipp', 'LICENSE', 'README.md'], peerDependencies: project.peerDependencies, dependencies,
     optionalDependencies: Object.fromEntries(targets.map(target => [`${name}-${platformOf(target)}`, version])),
     publishConfig,
   });

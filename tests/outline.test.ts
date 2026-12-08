@@ -71,7 +71,7 @@ it('says nothing false about the ordinary scripts of this repository', () => {
   // `.on` as properties nothing sets, imported names as functions never declared, a top-level await as a syntax error.
   const directory = join(import.meta.dirname, '..', 'scripts');
   const files = readdirSync(directory).filter(name => name.endsWith('.mjs'));
-  expect(files.length).toBeGreaterThan(8);
+  expect(files.length).toBeGreaterThan(6);
   for (const name of files) {
     const text = readFileSync(join(directory, name), 'utf8'), found = outline(name, text);
     expect(found.syntax, name).toBeUndefined();
