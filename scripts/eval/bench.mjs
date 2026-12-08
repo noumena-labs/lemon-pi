@@ -15,7 +15,7 @@ const cases = {
 
 function options(argv) {
   const result = { contexts: [4096, 124928], cases: ['short'], rounds: 5, warmup: 1, tokens: 256,
-    forge: undefined, native: undefined, reserveBytes: undefined, poolBytes: 0 };
+    forge: undefined, forgeRunner: undefined, native: undefined, reserveBytes: undefined, poolBytes: 0 };
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i], value = argv[++i];
     if (!value) throw new Error(`${flag} requires a value`);
@@ -25,11 +25,13 @@ function options(argv) {
     else if (flag === '--warmup') result.warmup = Number(value);
     else if (flag === '--tokens') result.tokens = Number(value);
     else if (flag === '--forge') result.forge = value;
+    else if (flag === '--forge-runner') result.forgeRunner = value;
     else if (flag === '--native') result.native = value;
     else if (flag === '--reserve-bytes') result.reserveBytes = Number(value);
     else if (flag === '--pool-bytes') result.poolBytes = value === 'auto' ? undefined : Number(value);
     else throw new Error(`Unknown option ${flag}`);
   }
+  if (Boolean(result.forge) !== Boolean(result.forgeRunner)) throw new Error('--forge and --forge-runner go together');
   if (result.contexts.some(value => !Number.isSafeInteger(value) || value < 1) ||
       result.cases.some(value => !Object.hasOwn(cases, value)) ||
       !Number.isSafeInteger(result.rounds) || result.rounds < 1 ||
@@ -93,7 +95,7 @@ async function main() {
   if (!config?.artifactPath) throw new Error('No configured UMA in .pi-warp/agent/extensions/warp.json');
   const artifactPath = path.resolve(config.artifactPath);
   const binary = opts.native ? path.resolve(opts.native) : path.join(root, 'vendor/sipp/sipp-server-win32-x64-msvc/native/sipp_node_cuda.win32-x64-msvc.node');
-  const forgeRunner = opts.forge ? path.join(path.dirname(path.resolve(opts.forge)), 'lkl-cuda-uma.exe') : undefined;
+  const forgeRunner = opts.forgeRunner ? path.resolve(opts.forgeRunner) : undefined;
   const promptDir = path.join(root, '.pi-warp/bench-prompts');
   await mkdir(promptDir, { recursive: true });
   const prompts = new Map();

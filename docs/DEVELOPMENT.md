@@ -120,8 +120,9 @@ judge on whether the checks pass.
 
 `npm run bench` measures streaming and non-streaming decode with the configured model; registration
 and load are reported apart. Options: `--contexts 4096,124928`, `--cases short|6k|14k|all`,
-`--rounds`, `--warmup`, `--tokens`, `--pool-bytes auto`, `--forge <forge.exe>` (check output and
-compare with Forge), and `--native <binding.node>` (test a staged binding).
+`--rounds`, `--warmup`, `--tokens`, `--pool-bytes auto`, `--forge <forge.exe>` with
+`--forge-runner <runner.exe>` (check output and compare with Forge), and `--native <binding.node>`
+(test a staged binding).
 
 Baseline, 2026-09-23, RTX 3090, `qwen38-gsq-rco-iq3s-mtp-cuda.uma` (12.66 GB), 256 greedy tokens:
 
