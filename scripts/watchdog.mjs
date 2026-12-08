@@ -6,7 +6,7 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseBytes } from '../src/runtime/bytes.js';
+import { gib, parseBytes } from '../src/runtime/bytes.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export function parseDuration(value) {
@@ -88,7 +88,7 @@ export async function runGuarded(options) {
   const ram = setInterval(() => {
     const free = availableRamBytes();
     minRamBytes = Math.min(minRamBytes, free);
-    if (free < options.minFreeRamBytes) stop(`free RAM ${(free / 2 ** 30).toFixed(2)} GiB below ${(options.minFreeRamBytes / 2 ** 30).toFixed(2)} GiB`);
+    if (free < options.minFreeRamBytes) stop(`free RAM ${gib(free)} below ${gib(options.minFreeRamBytes)}`);
     if (Date.now() - started > options.timeoutMs) stop(`timeout after ${Math.round(options.timeoutMs / 1000)} s`);
   }, 500);
   const vram = setInterval(async () => {
@@ -108,7 +108,7 @@ export async function runGuarded(options) {
   clearInterval(ram); clearInterval(vram); process.off('SIGINT', forward);
   const summary = { event: 'exit', code, breach, seconds: (Date.now() - started) / 1000, peakVramBytes, minFreeRamBytes: minRamBytes };
   record(summary);
-  process.stderr.write(`[watchdog] exit ${code}${breach ? ` (${breach})` : ''}; peak VRAM ${(peakVramBytes / 2 ** 30).toFixed(2)} GiB, min free RAM ${(minRamBytes / 2 ** 30).toFixed(2)} GiB; log ${path.relative(process.cwd(), log)}\n`);
+  process.stderr.write(`[watchdog] exit ${code}${breach ? ` (${breach})` : ''}; peak VRAM ${gib(peakVramBytes)}, min free RAM ${gib(minRamBytes)}; log ${path.relative(process.cwd(), log)}\n`);
   if (breach) return breach.startsWith('timeout') ? 124 : 137;
   return code;
 }

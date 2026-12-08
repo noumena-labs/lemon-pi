@@ -124,7 +124,7 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
       },
       ...(ctx.hasUI ? {
         choose: async files => {
-          const labels = files.map(file => `${file.path.padEnd(40)}${(file.size / 2 ** 30).toFixed(2)} GiB`);
+          const labels = files.map(file => `${file.path.padEnd(40)}${gib(file.size)}`);
           const picked = await ctx.ui.select(`Download which variant of ${label}?`, labels);
           return picked ? files[labels.indexOf(picked)] : undefined;
         },

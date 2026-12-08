@@ -4,6 +4,7 @@ import { defaultOrg, searchModels, type HubRepo } from '../hub/hf-api.js';
 import { buildName, unsupportedHost } from '../hub/target.js';
 import { insideModelsDir, listLocalModels, type LocalModel } from '../hub/models-dir.js';
 import { modelsDir } from '../runtime/paths.js';
+import { gib } from '../runtime/bytes.js';
 import { columnWidth, globalSettingNames, globalSettings, modelStatus, preloadModes, presets, settingNames, tuningValues, warpUsage, type WarpCatalogService } from './commands.js';
 import { modelSettings, tuningGuidance, tuningSummary } from './config-options.js';
 import { windowCandidates } from '../runtime/tune.js';
@@ -95,7 +96,7 @@ export function createWarpMenus(host: WarpMenuHost) {
     const rows: Array<[string, Choice]> = [
       ...service.catalog.document.models.map((entry, index): [string, Choice] =>
         [`${entry.id === selected ? '● ' : '  '}${row(service.name(index), modelStatus(service.catalog, index, loaded), width)}`, { kind: 'model', id: service.idAt(index) }]),
-      ...downloads.map((model): [string, Choice] => [`  ${row(path.basename(model.path), `downloaded, not listed · ${(model.size / 2 ** 30).toFixed(2)} GiB${model.source ? ` · ${model.source.repo}` : ''}`, width)}`, { kind: 'file', path: model.path }]),
+      ...downloads.map((model): [string, Choice] => [`  ${row(path.basename(model.path), `downloaded, not listed · ${gib(model.size)}${model.source ? ` · ${model.source.repo}` : ''}`, width)}`, { kind: 'file', path: model.path }]),
       ['  Add a file…', { kind: 'add' }],
       ...(service.catalog.document.models.length ? [['  Unlist a model…', { kind: 'unlist' }] as [string, Choice]] : []),
       ...(downloads.length || service.catalog.document.models.some((_entry, index) => insideModelsDir(folder(service), service.artifactAt(index)))
@@ -127,7 +128,7 @@ export function createWarpMenus(host: WarpMenuHost) {
         ? [[`${entry.id === host.selected(ctx) ? '● ' : '  '}${row(service.name(index), path.basename(entry.artifactPath), width)}`,
           { reference: service.idAt(index), name: service.name(index), file: service.artifactAt(index) }] as [string, { reference: string; name: string; file: string }]] : []),
       ...downloads.map((model): [string, { reference: string; name: string; file: string }] =>
-        [`  ${row(path.basename(model.path), `downloaded, not listed · ${(model.size / 2 ** 30).toFixed(2)} GiB`, width)}`, { reference: path.basename(model.path), name: path.basename(model.path), file: model.path }]),
+        [`  ${row(path.basename(model.path), `downloaded, not listed · ${gib(model.size)}`, width)}`, { reference: path.basename(model.path), name: path.basename(model.path), file: model.path }]),
     ];
     const chosen = await pick(ctx, 'Delete which downloaded model from disk?', rows);
     if (!chosen) return;

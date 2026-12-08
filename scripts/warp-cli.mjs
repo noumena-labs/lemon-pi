@@ -10,6 +10,7 @@ import { formatProgress } from '../dist/src/hub/pull.js';
 import { syncCompactionSettings } from '../dist/src/provider/compaction-settings.js';
 import { gpuInfo, loadSipp } from '../dist/src/runtime/sipp.js';
 import { assertNoActivePi } from '../dist/src/runtime/live-process.js';
+import { gib } from '../dist/src/runtime/bytes.js';
 
 export function parseCli(argv, defaultAgent = getAgentDir()) {
   let agentDir = defaultAgent;
@@ -48,7 +49,7 @@ function shellHub(reserveBytes, interactive = process.stdin.isTTY && process.std
     },
     ...(interactive ? {
       choose: async files => {
-        files.forEach((file, index) => process.stderr.write(`  ${index + 1}. ${file.path} (${(file.size / 2 ** 30).toFixed(2)} GiB)\n`));
+        files.forEach((file, index) => process.stderr.write(`  ${index + 1}. ${file.path} (${gib(file.size)})\n`));
         const answer = Number(await ask('Variant number (blank cancels): '));
         return files[answer - 1];
       },

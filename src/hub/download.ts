@@ -4,6 +4,7 @@ import http, { type IncomingMessage } from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import { partialPath, sidecarPath, type PulledModel } from './models-dir.js';
+import { gib } from '../runtime/bytes.js';
 
 export interface DownloadProgress { phase: 'verifying' | 'downloading'; received: number; total: number; bytesPerSecond: number }
 export interface DownloadOptions {
@@ -140,7 +141,7 @@ export async function downloadFile(options: DownloadOptions): Promise<string> {
     const allocated = record ? existing!.size : 0;
     if (allocated < size) {
       const { bavail, bsize } = await statfs(path.dirname(target));
-      if (bavail * bsize < size - allocated) throw new Error(`Not enough disk space in ${path.dirname(target)}: ${((size - allocated) / 2 ** 30).toFixed(2)} GiB needed`);
+      if (bavail * bsize < size - allocated) throw new Error(`Not enough disk space in ${path.dirname(target)}: ${gib(size - allocated)} needed`);
     }
     const file = await open(partial, record ? 'r+' : 'w+');
     // One controller stops every connection: the caller's cancel, or the first failure that retries cannot fix.
