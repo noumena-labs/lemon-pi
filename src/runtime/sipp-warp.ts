@@ -8,7 +8,7 @@ import { createClient, gpuInfo, loadSipp, memoryBreakdown, sessionFixes, warpRun
 import { assertWeightsFit } from './fitting.js';
 import { diagnosticTrace } from '../telemetry/trace.js';
 import { charsPerToken, lostCall, reducedReasoning, smallWindow, tinyCharsPerToken, tinyWindow } from '../provider/small-window.js';
-export type SippModule = Pick<SippNative, 'SippClient' | 'Endpoint' | 'getActiveBackend' | 'backendObservabilityJson' | 'warpDeviceBudget'>;
+export type SippModule = Pick<SippNative, 'SippClient' | 'Endpoint' | 'getActiveBackend' | 'backendObservabilityJson'>;
 /** What a runtime reports to its owner: the window a load fitted, for a configuration whose window was pending. */
 export interface WarpRuntimeHooks { onFitted?(contextWindow: number): void }
 const loadNative: (backend: WarpConfiguration['backend']) => Promise<SippModule> = loadSipp;

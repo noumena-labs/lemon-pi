@@ -13,8 +13,7 @@ function harness(config: WarpConfiguration = configuration) {
   const prepareChat = vi.fn(async (_input: unknown, _options?: unknown) => ({ inputTokens: 100, outputTokens: 1, contextWindow: 8192, fits: true }));
   // A card with 1 GiB free: a load states that less the 512 MiB reserve.
   const native = { SippClient: class { models = { add: addModel }; add = add; remove = remove; chat = chat; prepareChat = prepareChat; }, Endpoint: { local }, getActiveBackend: () => 'cuda',
-    backendObservabilityJson: () => JSON.stringify({ devices: [{ type: 'GPU', name: 'CUDA0', description: 'Fixture GPU' }] }),
-    warpDeviceBudget: () => ({ ordinal: 0, freeBytes: 2 ** 30, totalBytes: 2 ** 30, evictable: false, budgetBytes: 2 ** 29 }) } as unknown as SippModule;
+    backendObservabilityJson: () => JSON.stringify({ devices: [{ type: 'GPU', name: 'CUDA0', description: 'Fixture GPU', memoryTotalBytes: 2 ** 30, memoryFreeBytes: 2 ** 30 }] }) } as unknown as SippModule;
   const load = vi.fn(async () => native);
   return { runtime: new SippWarpRuntime(config, load), load, native, cancel, remove, local, addModel, add, chat, prepareChat };
 }
@@ -470,8 +469,7 @@ it('fits a pending window at load within the budget the GPU reserve leaves, and 
   const gib = 2 ** 30, signal = new AbortController().signal;
   // A 16 GiB desktop card with 1.5 GiB in use: Sipp would keep a sixth free; Warp keeps 512 MiB.
   const desktop = (native: SippModule) => Object.assign(native, {
-    backendObservabilityJson: () => JSON.stringify({ devices: [{ type: 'GPU', name: 'CUDA0', description: 'Desktop GPU', memoryTotalBytes: 16 * gib, memoryFreeBytes: 14.5 * gib }] }),
-    warpDeviceBudget: () => ({ ordinal: 0, freeBytes: 14.5 * gib, totalBytes: 16 * gib, evictable: true, budgetBytes: 0 }) });
+    backendObservabilityJson: () => JSON.stringify({ devices: [{ type: 'GPU', name: 'CUDA0', description: 'Desktop GPU', memoryTotalBytes: 16 * gib, memoryFreeBytes: 14.5 * gib }] }) });
   const pending: WarpConfiguration = { ...configuration, pendingFit: true, metadata: { ...configuration.metadata, weightBytes: 12 * gib } };
   const h = harness(pending);
   desktop(h.native);
