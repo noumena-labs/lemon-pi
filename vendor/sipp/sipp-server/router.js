@@ -3,7 +3,7 @@
 const { execSync } = require('node:child_process')
 const { readFileSync } = require('node:fs')
 const path = require('node:path')
-const { cudaMissingMessage, prepareCudaRuntime } = require('./cuda.js')
+const { cudaLoadProblem, prepareCudaRuntime } = require('./cuda.js')
 const gatewayProfile = require('./gateway-profile.js')
 const packageMetadata = require('./package.json')
 
@@ -153,8 +153,9 @@ function loadCandidate(backend, triplet) {
     } catch (error) {
       // A binary that exists but fails to load (missing shared library, ABI
       // mismatch) explains the failure better than the remaining missing paths.
-      if (error?.code !== 'MODULE_NOT_FOUND') {
-        loadError ??= cudaReachable ? error : new Error(cudaMissingMessage(), { cause: error })
+      if (error?.code !== 'MODULE_NOT_FOUND' && loadError === undefined) {
+        const problem = backend === 'cuda' ? cudaLoadProblem(cudaReachable) : undefined
+        loadError = problem ? new Error(problem, { cause: error }) : error
       }
       continue
     }
