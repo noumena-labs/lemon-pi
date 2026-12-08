@@ -278,17 +278,54 @@ function cudaDownloadBlocker(driver, bundle = cudaBundle, platform = cudaPlatfor
   return undefined
 }
 
+/** Installed CUDA toolkits of another major version, newest first, such as `CUDA 12.4`. */
+function otherCudaToolkits(platform = process.platform, env = process.env, toolkits = listDirectory) {
+  const names =
+    platform === 'win32'
+      ? toolkits(windowsToolkits(env)).filter((name) => /^v\d+/.test(name))
+      : toolkits('/usr/local').filter((name) => /^cuda-\d+/.test(name))
+  return names
+    .map((name) => `CUDA ${name.replace(/^(v|cuda-)/, '')}`)
+    .filter((name) => !/^CUDA 13(\.|$)/.test(name))
+    .sort(newestFirst)
+}
+
 /** Why the CUDA binding could not load, with how to get CUDA 13. */
-function cudaMissingMessage(platform = process.platform) {
+function cudaMissingMessage(platform = process.platform, others = otherCudaToolkits(platform)) {
   const missing =
     platform === 'win32'
       ? `the CUDA 13 runtime (${cudaRuntimeDll}), which is neither on PATH nor in an installed CUDA toolkit`
       : `the CUDA 13 libraries (${cudaLinuxLibraries.join(', ')}), which are neither on the loader path nor in an installed CUDA toolkit`
+  const found = others.length
+    ? ` Found ${others.join(', ')}, but CUDA libraries serve only their own major version; CUDA 13 installs beside ${others.length > 1 ? 'them' : 'it'}.`
+    : ''
   const download = `node "${path.join(__dirname, 'install-cuda.js')}"`
   return (
-    `The CUDA backend needs ${missing}. Download them with ${download}, or install the ` +
+    `The CUDA backend needs ${missing}.${found} Download them with ${download}, or install the ` +
     `CUDA 13 toolkit; both need NVIDIA driver ${minimumDriverMajor} or newer.`
   )
+}
+
+/** Why this NVIDIA driver cannot run CUDA 13, or undefined when it can or its version is unknown. */
+function cudaDriverProblem(driver) {
+  if (!driver) {
+    return `The CUDA backend needs NVIDIA driver ${minimumDriverMajor} or newer for CUDA 13, and no NVIDIA driver was found. Install the NVIDIA driver.`
+  }
+  if (driver.major !== undefined && driver.major < minimumDriverMajor) {
+    return `The CUDA backend needs NVIDIA driver ${minimumDriverMajor} or newer for CUDA 13, but this machine has driver ${driver.version}. Update the NVIDIA driver.`
+  }
+  return undefined
+}
+
+/**
+ * Why a CUDA binding failed to load, when CUDA explains it: a missing or old
+ * driver first, then CUDA 13 libraries that `prepareCudaRuntime` could not reach.
+ */
+function cudaLoadProblem(reachable, platform = process.platform, driver = nvidiaDriver(platform)) {
+  if (platform !== 'win32' && platform !== 'linux') {
+    return undefined
+  }
+  return cudaDriverProblem(driver) ?? (reachable ? undefined : cudaMissingMessage(platform))
 }
 
 function cudaDownloadBytes(bundle = cudaBundle, platform = cudaPlatform()) {
@@ -382,12 +419,14 @@ async function installCudaBundle(options = {}) {
     return directory
   }
   await mkdir(directory, { recursive: true })
+  // A mirror of the CDN, for machines that cannot reach it. Each file is still checked against its sha256.
+  const baseUrl = (process.env.SIPP_CUDA_BASE_URL || bundle.baseUrl).replace(/\/+$/, '')
   const total = cudaDownloadBytes(bundle, platform)
   let received = 0
   for (const library of libraries) {
     const target = path.join(directory, library.name)
     if (!(await verified(target, library))) {
-      const url = `${bundle.baseUrl}/${bundle.version}/${platform}/${library.name}.gz`
+      const url = `${baseUrl}/${bundle.version}/${platform}/${library.name}.gz`
       await downloadLibrary(url, target, library, (bytes) => {
         received += bytes
         options.onProgress?.({ received, total })
@@ -404,12 +443,14 @@ module.exports = {
   cudaDownloadBlocker,
   cudaDownloadBytes,
   cudaLinuxLibraries,
+  cudaLoadProblem,
   cudaMissingMessage,
   cudaPlatform,
   cudaRuntimeDll,
   installCudaBundle,
   locateCuda,
   nvidiaDriver,
+  otherCudaToolkits,
   prepareCudaRuntime,
   readyCudaBundle,
 }

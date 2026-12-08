@@ -208,8 +208,10 @@ async function promptFixture(action) {
   const location = paths(dir);
   await writeJson(location.descriptor, { version: 2, models: [{ id: 'old-model', artifactPath: 'old model.uma', contextWindow: 4096 }] });
   const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+  vi.stubEnv('SIPP_SOURCE', path.join(dir, 'sipp'));
   try { await action(location, log); }
   finally {
+    vi.unstubAllEnvs();
     log.mockRestore();
     if (path.dirname(dir) !== path.resolve(tmpdir()) || !path.basename(dir).startsWith('pi-warp-prompts-')) throw Error('Unsafe cleanup');
     await rm(dir, { recursive: true, force: true });
@@ -223,6 +225,15 @@ it('asks about Sipp and shows the model library while preserving both on No', as
   expect(ask.mock.calls[0][0]).toContain('.build');
   expect(ask.mock.calls[1][0]).toContain('Add or reconfigure');
   expect(log).toHaveBeenCalledWith('Model library: old-model');
+  expect(importer).not.toHaveBeenCalled();
+}));
+
+it('asks about Sipp only when SIPP_SOURCE names a checkout', async () => promptFixture(async location => {
+  vi.stubEnv('SIPP_SOURCE', '');
+  const ask = answers('no'), importer = vi.fn();
+  expect(await setupChoices(location, {}, ask, importer)).toEqual({});
+  expect(ask).toHaveBeenCalledOnce();
+  expect(ask.mock.calls[0][0]).toContain('Add or reconfigure');
   expect(importer).not.toHaveBeenCalled();
 }));
 

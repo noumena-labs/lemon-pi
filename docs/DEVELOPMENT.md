@@ -13,8 +13,9 @@ npm run dev
 ```
 
 `setup` installs locked dependencies and the vendored Sipp build, builds, registers this checkout as
-a Pi package, and runs static checks. It loads no model. Interactive setup also offers to import the
-latest Sipp build from `../Sipp-Internal/.build/artifacts/npm/` (default No; `--update-sipp` says yes).
+a Pi package, and runs static checks. It loads no model. When `SIPP_SOURCE` names a Sipp source
+checkout, interactive setup also offers to import its latest staged build from
+`.build/artifacts/npm/` (default No; `--update-sipp` says yes).
 
 `dev` opens stock Pi on this repository with its own agent folder, `.pi-warp/agent`. State and sessions
 stay in the ignored `.pi-warp/`, apart from your normal Pi setup. The selected model loads in the
@@ -60,7 +61,7 @@ scripts/eval/           evaluation tools:
   browser-check.mjs     headless browser check of the game task
   session-diff.mjs      the first entry at which two Pi sessions differ
 scripts/maintainer/     maintainer tools:
-  vendor-sipp.mjs       replace vendor/sipp from ../Sipp-Internal
+  vendor-sipp.mjs       replace vendor/sipp from the SIPP_SOURCE checkout
   pi-opening.mjs        write Pi's opening for a Forge baked prompt
 ```
 
@@ -120,8 +121,9 @@ judge on whether the checks pass.
 
 `npm run bench` measures streaming and non-streaming decode with the configured model; registration
 and load are reported apart. Options: `--contexts 4096,124928`, `--cases short|6k|14k|all`,
-`--rounds`, `--warmup`, `--tokens`, `--pool-bytes auto`, `--forge <forge.exe>` (check output and
-compare with Forge), and `--native <binding.node>` (test a staged binding).
+`--rounds`, `--warmup`, `--tokens`, `--pool-bytes auto`, `--forge <forge.exe>` with
+`--forge-runner <runner.exe>` (check output and compare with Forge), and `--native <binding.node>`
+(test a staged binding).
 
 Baseline, 2026-09-23, RTX 3090, `qwen38-gsq-rco-iq3s-mtp-cuda.uma` (12.66 GB), 256 greedy tokens:
 
@@ -160,7 +162,7 @@ npm run vendor:sipp
 npm run setup -- --refit
 ```
 
-`vendor:sipp` needs an already-built `../Sipp-Internal` (build CUDA last:
+`vendor:sipp` needs `SIPP_SOURCE` set to an already-built Sipp source checkout (build CUDA last:
 `cargo xtask build node --backend cuda`). It runs Sipp's packaging script, merges the new packages
 with the existing targets, validates them, and swaps them in with rollback. `--staged --in-place`
 copies already staged packages when Windows denies the rename. The manifest records the source
