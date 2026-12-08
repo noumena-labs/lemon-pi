@@ -22,7 +22,7 @@ if the launcher is not active.
 
 Set `SIPP_NODE_BACKEND=cpu|vulkan|cuda|metal` to choose a native backend.
 When the default `auto` selection skips an unavailable GPU backend, subscribe
-at startup to receive the structured warning:
+at any time to receive the structured warning:
 
 ```ts
 import { onFallback } from '@sipphq/sipp-server';
@@ -46,7 +46,7 @@ await client.add(
   Endpoint.local(model, {
     runtime: {
       context: { n_ctx: 2048 },
-      scheduler: { continuous_batching: true, prefill_chunk_size: 0 },
+      scheduler: { prefill_chunk_size: 0 },
       cache: { mode: 'live_slot_prefix' },
       observability: { runtime_metrics: true },
     },
