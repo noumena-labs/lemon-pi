@@ -190,7 +190,7 @@ the shell, the download becomes Pi's startup model. Only public repositories are
   number of decode positions one GPU submission covers; it never changes the generated text.
   `kv_format 1` (Qwen3.8) stores the KV cache as q8_0, which roughly doubles a fitted window and
   can change output. Other packages' tunables are shown with their domains only; the UMA does not
-  describe them yet (see [the Sipp handoff](docs/SIPP_TUNING_HANDOFF.md)).
+  describe them yet.
 - **`config tune`** loads the model once for each decode window worth trying (the UMA default and the
   powers of two in its domain), times the same fixed reply at each, and saves the fastest that is at
   least 3% faster than the default and writes the same text. Results are kept per UMA build and GPU
@@ -247,7 +247,7 @@ platform, staged from this checkout without compiling anything:
 | `@sipphq/lemon-pi-<platform>` | One vendored native binary; npm installs only the one matching the machine, as an optional dependency of lemon-pi |
 
 All of them take `version` from package.json. The repository package itself is `private` and is never
-published. `vendor/sipp` keeps the layout the Sipp-Internal import PRs write; only the staged copies
+published. `vendor/sipp` keeps the layout the Sipp vendor PRs write; only the staged copies
 are renamed.
 
 ```sh

@@ -108,7 +108,7 @@ the preamble, tools and rules sections of Pi's system prompt (about 1,250 tokens
 package can carry the state those tokens leave, so the first turn starts after them:
 
 ```sh
-node scripts/pi-opening.mjs ../Sipp-WarpEngine/workspace/<package>/serving/pi-opening.json [request.json]
+node scripts/pi-opening.mjs <package>/serving/pi-opening.json [request.json]
 ```
 
 The package declares `[serving.prefix] opening = "serving/pi-opening.json"`, and `forge bake`
@@ -119,7 +119,7 @@ lemon-pi changes: it still sends Pi's whole prompt, and Warp begins a request th
 baked prompt's ids after them (the turn's cache hit) and runs any other request — another Pi
 version, compaction without tools — from the start. `/warp config details` shows the baked prompt's
 length and the template's reasoning levels. The optional `request.json` is a complete first turn for
-checking the hit on the device (`WARP_TEST_REQUEST` in Warp's `lkl-metal/tests/prefix_state.rs`).
+checking the hit on the device.
 Qwen3.8 DFlash2 on an M4: first token 6.2–6.8 s instead of about 25 s, same output. The vendored
 runtime must include Warp's baked prompts (`serving.baked_prompts`) and reasoning levels
 (`warpFeatures()` includes `reasoning-effort`).
@@ -131,10 +131,9 @@ runtime must include Warp's baked prompts (`serving.baked_prompts`) and reasonin
 was dirty; that describes the source at staging time, not proven binary provenance. Re-vendor from
 a clean checkout when the build is meant to be reproducible.
 
-Before merging a vendor PR, check that the manifest's `sourceRevision` pins the Warp commit you expect (0.1.5 shipped
+Before merging a vendor PR, check that the manifest's `sourceRevision` is the Sipp commit you expect (0.1.5 shipped
 an SDK 27 build from before the M5 Metal fix) and that the darwin binary comes from the newest Xcode:
 
 ```bash
-git -C ../Sipp-Internal ls-tree <sourceRevision> vendor/Sipp-WarpEngine
 vtool -show-build vendor/sipp/sipp-server-darwin-arm64/native/sipp_node_metal.darwin-arm64.node | grep sdk
 ```
