@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest';
+import { expect, it } from 'vitest';
 import { assertWeightsFit } from '../src/runtime/fitting.js';
 import { gpuInfo, memoryBreakdown, minimumReserveBytes, warpRuntimeConfig } from '../src/runtime/sipp.js';
 import { chooseTrial, windowCandidates } from '../src/runtime/tune.js';
@@ -10,21 +10,24 @@ it('builds one Warp runtime shape for fitting and loading', () => {
   expect(warpRuntimeConfig({ contextWindow: 8192 })).toEqual({ context: { n_ctx: 8192 }, warp: { kv_cache_bytes: 0 } });
 });
 
-it('reads the selected CUDA device and the budget a Warp load gets there', () => {
-  const observability = () => JSON.stringify({ devices: [
-    { type: 'CPU', name: 'CPU', memoryTotalBytes: 1, memoryFreeBytes: 1 },
-    { type: 'GPU', name: 'CUDA0', description: 'Test GPU', memoryTotalBytes: 24 * gib, memoryFreeBytes: 23 * gib },
-  ] });
-  // A stated budget skips Sipp's own reserve, so Sipp reports the device as it is.
-  const device = (freeBytes: number) => vi.fn(() => ({ ordinal: 0, freeBytes, totalBytes: 24 * gib, evictable: true, budgetBytes: 0 }));
+it('reads the selected GPU and the budget a Warp load gets there', () => {
+  const native = (...devices: object[]) => ({ backendObservabilityJson: () => JSON.stringify({ devices: [
+    { type: 'CPU', name: 'CPU', memoryTotalBytes: 1, memoryFreeBytes: 1 }, ...devices] }) });
+  const cuda = (name: string, freeBytes: number) => ({ type: 'GPU', name, description: `Test ${name}`, memoryTotalBytes: 24 * gib, memoryFreeBytes: freeBytes });
   // Warp leaves 512 MiB free by default, on every card, rather than Sipp's share of the card.
-  const free = device(23 * gib);
-  expect(gpuInfo({ backendObservabilityJson: observability, warpDeviceBudget: free })).toEqual({ ordinal: 0, description: 'Test GPU', totalBytes: 24 * gib, freeBytes: 23 * gib, budgetBytes: 22.5 * gib, reserveBytes: minimumReserveBytes });
-  expect(free).toHaveBeenCalledWith({ placement: { main_gpu: 0 }, warp: { device_memory_bytes: 0 } });
-  expect(() => gpuInfo({ backendObservabilityJson: observability, warpDeviceBudget: free }, 1)).toThrow('no GPU 1');
-  expect(gpuInfo({ backendObservabilityJson: observability, warpDeviceBudget: free }, 0, 2 * gib)).toMatchObject({ budgetBytes: 21 * gib, reserveBytes: 2 * gib });
+  expect(gpuInfo(native(cuda('CUDA0', 23 * gib)))).toEqual({ ordinal: 0, description: 'Test CUDA0', totalBytes: 24 * gib, freeBytes: 23 * gib, budgetBytes: 22.5 * gib, reserveBytes: minimumReserveBytes });
+  expect(gpuInfo(native(cuda('CUDA0', 23 * gib)), 0, 2 * gib)).toMatchObject({ budgetBytes: 21 * gib, reserveBytes: 2 * gib });
+  // The device is matched by its name, whatever order Sipp lists the devices in.
+  expect(gpuInfo(native(cuda('CUDA1', 20 * gib), cuda('CUDA0', 23 * gib)), 1)).toMatchObject({ description: 'Test CUDA1', freeBytes: 20 * gib });
+  expect(gpuInfo(native({ type: 'GPU', name: 'MTL0', memoryTotalBytes: 16 * gib, memoryFreeBytes: 12 * gib }))).toMatchObject({ description: 'MTL0', freeBytes: 12 * gib });
+  // Warp opens only the system default Metal device.
+  expect(() => gpuInfo(native({ type: 'GPU', name: 'MTL1', memoryTotalBytes: 16 * gib, memoryFreeBytes: 12 * gib }), 1)).toThrow('no GPU 1');
+  expect(() => gpuInfo(native(cuda('CUDA0', 23 * gib)), 1)).toThrow('no GPU 1');
+  expect(() => gpuInfo(native({ type: 'GPU', name: 'Vulkan0', memoryTotalBytes: 24 * gib, memoryFreeBytes: 23 * gib }))).toThrow('no GPU');
+  // A failed memory probe reports nothing in total; it is refused, not read as a full card.
+  expect(() => gpuInfo(native({ ...cuda('CUDA0', 0), memoryTotalBytes: 0 }))).toThrow('could not read the memory of CUDA0');
   // No more free than the reserve: a budget of nothing.
-  expect(gpuInfo({ backendObservabilityJson: observability, warpDeviceBudget: device(256 * 2 ** 20) }).budgetBytes).toBe(0);
+  expect(gpuInfo(native(cuda('CUDA0', 256 * 2 ** 20))).budgetBytes).toBe(0);
   expect(minimumReserveBytes).toBe(512 * 2 ** 20);
 });
 

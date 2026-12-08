@@ -74,17 +74,22 @@ export interface GpuInfo {
   reserveBytes: number;
 }
 
-/** One device with the budget a Warp load gets there now: free memory less `reserveBytes` (the `gpu-reserve`). */
-export function gpuInfo(native: Pick<SippNative, 'backendObservabilityJson' | 'warpDeviceBudget'>, ordinal = 0, reserveBytes?: number): GpuInfo {
-  const devices: { type: string; name?: string; description?: string }[] =
-    JSON.parse(native.backendObservabilityJson(true)).devices.filter((device: { type: string }) => device.type === 'GPU');
-  const gpu = devices.find(device => device.name === `CUDA${ordinal}`) ?? devices[ordinal];
+interface BackendDevice { type: string; name?: string; description?: string; memoryFreeBytes?: number; memoryTotalBytes?: number }
+
+/**
+ * One device with the budget a Warp load gets there now: free memory less `reserveBytes` (the `gpu-reserve`).
+ * Warp uses CUDA device `ordinal`, or the system default Metal device at ordinal 0: Sipp reports them as `CUDA<n>`
+ * and `MTL0`.
+ */
+export function gpuInfo(native: Pick<SippNative, 'backendObservabilityJson'>, ordinal = 0, reserveBytes?: number): GpuInfo {
+  const devices: BackendDevice[] = JSON.parse(native.backendObservabilityJson(true)).devices;
+  const gpu = devices.find(device => device.type === 'GPU' && (device.name === `CUDA${ordinal}` || (ordinal === 0 && device.name === 'MTL0')));
   if (!gpu) throw new Error(ordinal ? `Sipp reports no GPU ${ordinal}` : 'Sipp reports no GPU');
-  // A stated budget skips Sipp's own reserve, so this reports the device however little is free.
-  const device = native.warpDeviceBudget({ placement: { main_gpu: ordinal }, warp: { device_memory_bytes: 0 } });
+  const totalBytes = gpu.memoryTotalBytes ?? 0, freeBytes = gpu.memoryFreeBytes ?? 0;
+  if (totalBytes <= 0) throw new Error(`Sipp could not read the memory of ${gpu.name}`);
   const reserve = reserveBytes ?? minimumReserveBytes;
-  return { ordinal, description: gpu.description ?? gpu.name ?? `GPU ${ordinal}`, totalBytes: device.totalBytes, freeBytes: device.freeBytes,
-    budgetBytes: Math.max(0, device.freeBytes - reserve), reserveBytes: reserve };
+  return { ordinal, description: gpu.description ?? gpu.name ?? `GPU ${ordinal}`, totalBytes, freeBytes,
+    budgetBytes: Math.max(0, freeBytes - reserve), reserveBytes: reserve };
 }
 
 const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
