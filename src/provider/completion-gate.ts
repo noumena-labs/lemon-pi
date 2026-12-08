@@ -16,7 +16,7 @@ import { escalationReason, smallWindowEscalated } from './small-window.js';
  * Warp's checkpoint for an older one). A reply cut off while writing a tool call took no step, and one cut off with
  * work unfinished on disk left it so; both are certain. Cut-off recoveries are counted separately from unfinished-file
  * gates and reset after a successful file edit, so an early cut-off never disables the completion gate later in a long
- * session (docs/CONTEXT_RECOVERY.md).
+ * session (docs/DESIGN.md).
  */
 
 const gateType = 'warp-gate';

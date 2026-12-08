@@ -70,7 +70,7 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
   const modelFor = (id: string) => runtime.modelFor(id);
   registerWarpCompaction(pi, modelFor, integration);
   registerFileCheck(pi, modelFor);
-  // Tiny windows (<= 16K) always work from disk; 16K–32K auto-escalates guards and gate on truncation (docs/CONTEXT_RECOVERY.md).
+  // Tiny windows (<= 16K) always work from disk; 16K–32K auto-escalates guards and gate on truncation (docs/DESIGN.md).
   registerLeanPrompt(pi, modelFor);
   registerCheckpoint(pi, modelFor);
   registerTinyGuards(pi, modelFor);

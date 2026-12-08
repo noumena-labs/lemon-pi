@@ -14,7 +14,7 @@ import { actualReadRange, isGuardRefusalText, isShell, normPath, readDiskLines, 
  * the latest steps taken (capped so old reads do not bloat the checkpoint, with true clamped read ranges and merged
  * disk-verified read coverage), the compact diagnostic output of the active command/failure when relevant, the files as
  * they are on disk now (modified first, read-only in remaining room), and the next piece of work. No model writes it,
- * so it costs no request and states nothing that is not on disk or in the session (docs/CONTEXT_RECOVERY.md,
+ * so it costs no request and states nothing that is not on disk or in the session (docs/DESIGN.md,
  * "Tiny windows").
  */
 

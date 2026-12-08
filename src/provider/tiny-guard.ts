@@ -12,7 +12,7 @@ import { smallWindowEscalated, tinyCharsPerToken } from './small-window.js';
  * keeping its first and last whole lines. A read whose exact lines are already in the request is refused once, and a
  * read where at least 80% of its lines have already been read twice on the unchanged file (even across shell calls or
  * shifted offset/limit) is refused once. In 16K–32K windows these guards stay dormant until an output/truncation
- * issue triggers escalation (docs/CONTEXT_RECOVERY.md).
+ * issue triggers escalation (docs/DESIGN.md).
  */
 
 /** What Warp's own notes start with; never code for the model to write. */
@@ -174,7 +174,7 @@ export function fitOutput(text: string, chars: number): string {
  *
  * Decoding is greedy, so a model that reaches the same call from the same output reaches it again: one run made the
  * same shell command 27 times in a row, each with the same output and the same reasoning, while every checkpoint in
- * between changed its context by one more step line (docs/CONTEXT_RECOVERY.md, "Tiny windows").
+ * between changed its context by one more step line (docs/DESIGN.md, "Tiny windows").
  */
 export function sameRuns(entries: readonly SessionEntry[], name: string, input: unknown): { times: number; output: string; refused: boolean } {
   const results = toolResultsMap(entries);

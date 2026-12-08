@@ -5,7 +5,7 @@ import { tinyWindow } from './small-window.js';
 /**
  * Pi's prompt and tool declarations take about 1,840 tokens, 30% of a 6,144-token window, and its documentation
  * section is irrelevant to the model's task. A tiny window gets a short prompt about working from disk instead, and
- * short tool declarations: the room goes to the model's own turns and the reply (docs/CONTEXT_RECOVERY.md, "Tiny windows").
+ * short tool declarations: the room goes to the model's own turns and the reply (docs/DESIGN.md, "Tiny windows").
  * The prompt names no language and no kind of program: it describes how to work when the window is small.
  */
 

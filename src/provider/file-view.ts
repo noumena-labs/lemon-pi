@@ -7,7 +7,7 @@ import { capped, onDisk, pathOutline, stubsLeft, syntaxPhrase, syntaxQuote, type
  * their names wrong. So each checkpoint holds a view of every file the session wrote or edited, read from disk at that
  * moment: its outline (outline.ts), the STUB lines still to fill, exact, for an edit's oldText, and a syntax error
  * where Warp can check for one. When budget remains (or when the session has only read files so far, as in a bug-fix
- * task), up to three recently read files are outlined after the modified files (docs/CONTEXT_RECOVERY.md).
+ * task), up to three recently read files are outlined after the modified files (docs/DESIGN.md).
  */
 
 /** Characters of an outline line, of one cut short, and of a literal shown whole. */
