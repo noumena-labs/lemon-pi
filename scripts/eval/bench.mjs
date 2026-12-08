@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const cases = {
   short: 'List the integers from 1 to 500, separated by commas, without any other text.',
   '6k': 'The quick brown fox jumps over the lazy dog. '.repeat(600) + '\nList the integers from 1 to 500, separated by commas, without any other text.',

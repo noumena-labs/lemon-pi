@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Prints the first entry at which two Pi sessions differ, ignoring ids and timestamps. Decoding is greedy, so two
 // runs of the same code repeat until some text the model was sent differs: this shows which text that was.
-//   node scripts/session-diff.mjs <session A> <session B>
+//   node scripts/eval/session-diff.mjs <session A> <session B>
 // A session is a .jsonl file, or a directory holding one (.pi-warp/tiny-tasks/<time>/<task>-sessions).
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -27,7 +27,7 @@ function load(session) {
 
 const [first, second] = process.argv.slice(2);
 if (!first || !second) {
-  console.error('Usage: node scripts/session-diff.mjs <session A> <session B>');
+  console.error('Usage: node scripts/eval/session-diff.mjs <session A> <session B>');
   process.exit(2);
 }
 const a = load(first), b = load(second);

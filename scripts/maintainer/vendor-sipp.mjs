@@ -2,8 +2,8 @@ import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from 'no
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { root, runNode, exists } from './lib/env.mjs';
-import { nativePath, vendorTargets, verifyVendor } from '../src/runtime/vendor.js';
+import { root, runNode, exists } from '../lib/env.mjs';
+import { nativePath, vendorTargets, verifyVendor } from '../../src/runtime/vendor.js';
 
 export const sippSource = path.resolve(root, '../Sipp-Internal');
 export async function vendorSipp({ stage = true, inPlace = false, source = sippSource } = {}) {

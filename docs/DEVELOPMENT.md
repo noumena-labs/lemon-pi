@@ -59,14 +59,18 @@ src/telemetry/          Last-request metrics and opt-in diagnostic traces
 scripts/dev.mjs         npm run setup | dev | doctor
 scripts/warp-cli.mjs    the lemon-pi shell command (shipped)
 scripts/native.mjs      opt-in CUDA acceptance suites
-scripts/bench.mjs       Sipp throughput benchmark and Forge comparison
 scripts/watchdog.mjs    RAM/VRAM/time guard for native runs
-scripts/tiny-tasks.mjs  opt-in: seven different tasks at a tiny/small context window, one table
-scripts/session-diff.mjs the first entry at which two Pi sessions differ
-scripts/vendor-sipp.mjs replace vendor/sipp from ../Sipp-Internal
-scripts/pi-opening.mjs  write Pi's opening (tools + shared system prompt) for a Forge baked prompt
 scripts/release-*.mjs   stage and smoke-test the npm release packages (see Releasing)
 scripts/lib/            shared script helpers (env, Pi RPC client, Sipp install)
+scripts/eval/           evaluation tools:
+  bench.mjs             Sipp throughput benchmark and Forge comparison
+  tiny-tasks.mjs        opt-in: seven different tasks at a tiny/small context window, one table
+  tiny-tasks/           the tasks' seed files
+  browser-check.mjs     headless browser check of the game task
+  session-diff.mjs      the first entry at which two Pi sessions differ
+scripts/maintainer/     maintainer tools:
+  vendor-sipp.mjs       replace vendor/sipp from ../Sipp-Internal
+  pi-opening.mjs        write Pi's opening (tools + shared system prompt) for a Forge baked prompt
 ```
 
 Pi loads `extensions/warp.ts` from TypeScript source, so `npm run dev` does not build. The scripts and
@@ -130,18 +134,18 @@ Reports, fixtures and sessions stay under `.pi-warp/native-acceptance/` and
 ## Small-window evaluation
 
 ```sh
-node scripts/tiny-tasks.mjs                  # opt-in, on the GPU: seven tasks at the configured tiny window
-node scripts/tiny-tasks.mjs --window 24576   # stage a 24K config to test 16K–32K
-node scripts/session-diff.mjs <session A> <session B>
+node scripts/eval/tiny-tasks.mjs                  # opt-in, on the GPU: seven tasks at the configured tiny window
+node scripts/eval/tiny-tasks.mjs --window 24576   # stage a 24K config to test 16K–32K
+node scripts/eval/session-diff.mjs <session A> <session B>
 ```
 
-`scripts/tiny-tasks.mjs` runs seven tasks of different kinds through stock Pi: a Python tool with
+`scripts/eval/tiny-tasks.mjs` runs seven tasks of different kinds through stock Pi: a Python tool with
 tests, a bug in a module larger than the window, a Node CLI in three files, a long Markdown guide, a
 game in one HTML file, a multi-checkpoint Python spreadsheet engine with a hidden test suite, and a
 dense-line multi-bug Python edit. It prints the same measures for each: whether it finished, turns,
 checkpoints, reads, cache hit rate, longest stretch without a file change, failed edits, lost calls,
 guard refusals, minimum reply room, longest line, and whether the result passes the task's functional
-check. The `game` check opens the page in headless Chrome or Edge (`scripts/lib/browser-check.mjs`)
+check. The `game` check opens the page in headless Chrome or Edge (`scripts/eval/browser-check.mjs`)
 and requires no uncaught exceptions, a running animation loop, and a canvas that changes on input.
 
 Judge a change across all tasks. A failure seen in one task alone is not a reason for a new
@@ -190,7 +194,7 @@ the preamble, tools and rules sections of Pi's system prompt (about 1,250 tokens
 package can carry the state those tokens leave, so the first turn starts after them:
 
 ```sh
-node scripts/pi-opening.mjs <package>/serving/pi-opening.json [request.json]
+node scripts/maintainer/pi-opening.mjs <package>/serving/pi-opening.json [request.json]
 ```
 
 The package declares `[serving.prefix] opening = "serving/pi-opening.json"`, and `forge bake`

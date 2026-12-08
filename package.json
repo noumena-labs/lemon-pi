@@ -43,8 +43,8 @@
     "test": "vitest run",
     "prepack": "npm run build",
     "test:native": "node scripts/watchdog.mjs --timeout 60m -- node scripts/native.mjs",
-    "bench": "node scripts/watchdog.mjs --timeout 30m -- node scripts/bench.mjs",
-    "vendor:sipp": "node scripts/vendor-sipp.mjs",
+    "bench": "node scripts/watchdog.mjs --timeout 30m -- node scripts/eval/bench.mjs",
+    "vendor:sipp": "node scripts/maintainer/vendor-sipp.mjs",
     "release:stage": "node scripts/release-stage.mjs",
     "release:smoke": "node scripts/release-smoke.mjs"
   },

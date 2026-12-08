@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Opt-in, on the GPU: runs a few different tasks through stock Pi at the configured tiny/small context window and
 // prints the same measures for each, so a change to the small-window layer is judged on more than one kind of work.
-//   node scripts/tiny-tasks.mjs [--task python-tool,bugfix,node-cli,guide,game,py-engine,dense-edit] [--model <id>] [--window 24576] [--timeout 30m]
+//   node scripts/eval/tiny-tasks.mjs [--task python-tool,bugfix,node-cli,guide,game,py-engine,dense-edit] [--model <id>] [--window 24576] [--timeout 30m]
 // Each task runs in .pi-warp/tiny-tasks/work/<task>, the same directory every run, in Pi's print mode under the
 // watchdog, with the dev catalog (or a staged copy when --window is set). Its session, output and files are kept under
 // .pi-warp/tiny-tasks/<time>/. What is measured comes from the session Pi wrote and from the task's own check.
@@ -11,10 +11,10 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync,
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
-import { checkHtmlGame } from './lib/browser-check.mjs';
+import { checkHtmlGame } from './browser-check.mjs';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const seeds = path.join(root, 'scripts', 'tiny-tasks');
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
+const seeds = path.join(root, 'scripts', 'eval', 'tiny-tasks');
 const run = (command, args, cwd) => spawnSync(command, args, { cwd, encoding: 'utf8', timeout: 60_000, windowsHide: true });
 const python = process.platform === 'win32' ? 'python' : 'python3';
 const sha = file => createHash('sha256').update(readFileSync(file)).digest('hex');
