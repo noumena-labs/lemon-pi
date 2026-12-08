@@ -3,7 +3,7 @@
 //   @sipphq/lemon-pi-<platform>  one per vendored target: that platform's Sipp binary
 //   @sipphq/lemon-pi             the Pi package: compiled JavaScript and Sipp's router in sipp/; npm installs
 //                                the platform package that matches the machine as an optional dependency
-// All share lemon-pi's version. vendor/sipp keeps the layout the Sipp-Internal import produces; only the
+// All share lemon-pi's version. vendor/sipp keeps the layout the Sipp import produces; only the
 // staged copies are renamed.
 import { execFileSync } from 'node:child_process';
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
