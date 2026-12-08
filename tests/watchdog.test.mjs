@@ -1,10 +1,10 @@
 import { expect, it } from 'vitest';
-import { parseArgs, parseBytes, parseDuration, runGuarded } from '../scripts/watchdog.mjs';
+import { parseArgs, parseDuration, runGuarded } from '../scripts/watchdog.mjs';
 
 it('parses limits and requires a command', () => {
-  expect(parseBytes('3GiB')).toBe(3 * 2 ** 30);
-  expect(parseBytes('512MiB')).toBe(512 * 2 ** 20);
-  expect(parseBytes('1000')).toBe(1000);
+  expect(parseArgs(['--min-free-ram', '3GiB', '--min-free-vram', '512MiB', '--', 'node'])).toMatchObject({ minFreeRamBytes: 3 * 2 ** 30, minFreeVramBytes: 512 * 2 ** 20 });
+  expect(parseArgs(['--min-free-ram', '1000', '--', 'node'])).toMatchObject({ minFreeRamBytes: 1000 });
+  expect(() => parseArgs(['--min-free-ram', 'lots', '--', 'node'])).toThrow('--min-free-ram requires a byte count');
   expect(parseDuration('20m')).toBe(20 * 60_000);
   expect(parseDuration('90s')).toBe(90_000);
   expect(parseArgs(['--timeout', '5s', '--', 'node', '-v'])).toMatchObject({ timeoutMs: 5000, command: ['node', '-v'] });

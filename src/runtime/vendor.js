@@ -9,7 +9,6 @@ const targets = {
 };
 
 export function vendorTargets(manifest) {
-  if (manifest.schema === 1 && manifest.platform === 'win32-x64-msvc' && manifest.backend === 'cuda') return ['sipp-server-win32-x64-msvc'];
   if (manifest.schema === 2 && Array.isArray(manifest.targets) && manifest.targets.length && manifest.targets.every(name => Object.hasOwn(targets, name)) && new Set(manifest.targets).size === manifest.targets.length) return manifest.targets;
   throw new Error('Unsupported vendored Sipp manifest');
 }
@@ -48,8 +47,8 @@ export async function verifyVendor(directory, installedRoot) {
   for (const name of names) {
     if ((await lstat(path.join(packages, name))).isSymbolicLink()) throw new Error(`Sipp must be installed as a copy: ${name}`);
   }
-  if (wrapper.name !== '@sipphq/sipp-server' || !wrapper.version || (manifest.schema === 2 && Object.keys(wrapper.dependencies ?? {}).length)) throw new Error('Invalid vendored Sipp wrapper');
-  const dependencies = manifest.schema === 1 ? wrapper.dependencies : wrapper.optionalDependencies;
+  if (wrapper.name !== '@sipphq/sipp-server' || !wrapper.version || Object.keys(wrapper.dependencies ?? {}).length) throw new Error('Invalid vendored Sipp wrapper');
+  const dependencies = wrapper.optionalDependencies;
   if (Object.keys(dependencies ?? {}).sort().join(',') !== vendorTargets(manifest).map(name => `@sipphq/${name}`).sort().join(',')) throw new Error('Sipp wrapper target dependencies do not match the manifest');
   for (const name of names) {
     const metadata = JSON.parse(await readFile(path.join(packages, name, 'package.json'), 'utf8'));

@@ -6,16 +6,9 @@ import { appendFileSync, mkdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseBytes } from '../src/runtime/bytes.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const units = { b: 1, kb: 1e3, mb: 1e6, gb: 1e9, kib: 2 ** 10, mib: 2 ** 20, gib: 2 ** 30 };
-
-export function parseBytes(value) {
-  const match = /^(\d+(?:\.\d+)?)\s*([kmg]i?b|b)?$/i.exec(String(value).trim());
-  if (!match) throw new Error(`Invalid size: ${value}`);
-  return Math.floor(Number(match[1]) * units[(match[2] ?? 'b').toLowerCase()]);
-}
-
 export function parseDuration(value) {
   const match = /^(\d+(?:\.\d+)?)\s*(ms|s|m|h)?$/i.exec(String(value).trim());
   if (!match) throw new Error(`Invalid duration: ${value}`);
@@ -25,15 +18,15 @@ export function parseDuration(value) {
 export function parseArgs(argv) {
   // A load streams its weights to the GPU and holds about half a GiB of host memory whatever the model's size, so
   // a fall below the floor is a runaway, caught long before the machine stalls.
-  const options = { timeoutMs: parseDuration('20m'), minFreeRamBytes: parseBytes('1.5GiB'), minFreeVramBytes: parseBytes('256MiB'), command: [] };
+  const options = { timeoutMs: parseDuration('20m'), minFreeRamBytes: parseBytes('1.5GiB', '--min-free-ram'), minFreeVramBytes: parseBytes('256MiB', '--min-free-vram'), command: [] };
   for (let index = 0; index < argv.length; index++) {
     const flag = argv[index];
     if (flag === '--') { options.command = argv.slice(index + 1); break; }
     const value = argv[++index];
     if (value === undefined) throw new Error(`${flag} requires a value`);
     if (flag === '--timeout') options.timeoutMs = parseDuration(value);
-    else if (flag === '--min-free-ram') options.minFreeRamBytes = parseBytes(value);
-    else if (flag === '--min-free-vram') options.minFreeVramBytes = parseBytes(value);
+    else if (flag === '--min-free-ram') options.minFreeRamBytes = parseBytes(value, flag);
+    else if (flag === '--min-free-vram') options.minFreeVramBytes = parseBytes(value, flag);
     else throw new Error(`Unknown option ${flag}`);
   }
   if (!options.command.length) throw new Error('Usage: node scripts/watchdog.mjs [--timeout 20m] [--min-free-ram 1.5GiB] [--min-free-vram 256MiB] -- <command...>');

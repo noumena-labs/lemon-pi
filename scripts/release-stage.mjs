@@ -11,15 +11,13 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { nativePath, vendorTargets, verifyVendor } from '../src/runtime/vendor.js';
 import ts from 'typescript';
-import { npmCli } from './lib/env.mjs';
+import { npmCli, readJson, writeJson } from './lib/env.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const releaseDir = path.join(root, '.build/release');
 const packagesDir = path.join(releaseDir, 'packages'), tarballsDir = path.join(releaseDir, 'tarballs');
 const repository = { type: 'git', url: 'git+https://github.com/noumena-labs/lemon-pi.git' };
 const publishConfig = { registry: 'https://registry.npmjs.org', access: 'public' };
-const readJson = async file => JSON.parse(await readFile(file, 'utf8'));
-const writeJson = (file, value) => writeFile(file, JSON.stringify(value, null, 2) + '\n');
 
 /** `sipp-server-win32-x64-msvc` → `win32-x64-msvc`. */
 const platformOf = target => target.slice('sipp-server-'.length);

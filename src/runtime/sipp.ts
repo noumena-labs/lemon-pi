@@ -5,6 +5,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { NativeRuntimeConfig } from '@sipphq/sipp-server';
 import { cudaDownloadBlocker, cudaDriverProblem, cudaMissingMessage, nvidiaDriver, otherCudaToolkits, prepareCudaRuntime } from './cuda.js';
 import { sippStoreDir } from './paths.js';
+import { gib } from './bytes.js';
 
 export type SippNative = typeof import('@sipphq/sipp-server');
 
@@ -92,7 +93,6 @@ export function gpuInfo(native: Pick<SippNative, 'backendObservabilityJson'>, or
     budgetBytes: Math.max(0, freeBytes - reserve), reserveBytes: reserve };
 }
 
-const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
 /** Where a GPU's memory goes, for errors and `/warp info`: what others use, the reserve, the weights, and the rest. */
 export function memoryBreakdown(gpu: GpuInfo, weightBytes?: number): string {
   const parts = [`in use ${gib(Math.max(0, gpu.totalBytes - gpu.freeBytes))}`, `reserve ${gib(gpu.reserveBytes)}`];
