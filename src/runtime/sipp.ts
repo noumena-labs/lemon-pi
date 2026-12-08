@@ -3,7 +3,6 @@ import { createRequire } from 'node:module';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { NativeRuntimeConfig } from '@sipphq/sipp-server';
-import { cudaDownloadBlocker, cudaDriverProblem, cudaMissingMessage, nvidiaDriver, otherCudaToolkits, prepareCudaRuntime } from './cuda.js';
 import { sippStoreDir } from './paths.js';
 
 export type SippNative = typeof import('@sipphq/sipp-server');
@@ -30,26 +29,13 @@ export function resolveRuntime(from: string = import.meta.url): { name: 'bundled
   }
 }
 
-/** Load the binding for the artifact's backend. */
+/** Load the binding for the artifact's backend. Sipp's router finds the CUDA 13 libraries and explains a CUDA load failure. */
 export async function loadSipp(backend: 'cuda' | 'metal' = process.platform === 'darwin' ? 'metal' : 'cuda'): Promise<SippNative> {
   process.env.SIPP_NODE_BACKEND = backend;
   delete process.env.NAPI_RS_NATIVE_LIBRARY_PATH;
-  const reachable = backend !== 'cuda' || prepareCudaRuntime();
   const { entry } = resolveRuntime();
-  try {
-    const module = await import(pathToFileURL(entry).href);
-    return ('default' in module ? module.default : module) as SippNative;
-  } catch (error) {
-    if (backend === 'cuda') {
-      // A driver too old for CUDA 13 is the first thing to fix, and the reason lemon-pi's install did not download
-      // CUDA 13; it is reported alone. With a working driver, missing CUDA libraries are reported next.
-      const driver = nvidiaDriver();
-      const problem = cudaDriverProblem(driver)
-        ?? (reachable ? undefined : cudaMissingMessage(process.platform, otherCudaToolkits(), cudaDownloadBlocker(driver)));
-      if (problem) throw new Error(problem, { cause: error });
-    }
-    throw error;
-  }
+  const module = await import(pathToFileURL(entry).href);
+  return ('default' in module ? module.default : module) as SippNative;
 }
 
 /** A client on the shared model registry, so registration hashes are reused across projects. */

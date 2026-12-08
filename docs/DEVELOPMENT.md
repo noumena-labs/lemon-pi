@@ -194,5 +194,4 @@ npm run release:smoke                    # install them like Pi does, and check 
    `lemon-pi-v<version>` and creates a GitHub release.
 
 The workflow needs an `NPM_TOKEN` secret that can publish to `@sipphq`, and Git LFS enabled for the
-repository. The CUDA libraries that the postinstall downloads come from the "Publish CUDA bundle"
-workflow.
+repository.

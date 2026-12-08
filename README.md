@@ -96,13 +96,14 @@ Removing lemon-pi keeps your models. To free the disk space, delete them first w
 
 ## Troubleshooting
 
-**"Warp needs the CUDA 13 runtime" or "… libraries".** The install did not download them, and the
-message says why. pnpm, bun and npm's `ignore-scripts` setting skip the download, so reinstall with
-npm. Or install the CUDA 13 toolkit. lemon-pi finds it in its default folder or in `CUDA_PATH`. In
-other folders on Linux, add its `lib64` folder to `LD_LIBRARY_PATH`.
+**"The CUDA backend needs the CUDA 13 runtime" or "… libraries".** The install did not download
+them. pnpm, bun and npm's `ignore-scripts` setting skip the download: run the `install-cuda.js`
+command that the message names, or reinstall with npm. Or install the CUDA 13 toolkit. lemon-pi
+finds it in its default folder or in `CUDA_PATH`. In other folders on Linux, add its `lib64` folder
+to `LD_LIBRARY_PATH`.
 
-**Behind a proxy or a mirror.** `LEMON_PI_CUDA_BASE_URL` sets a mirror for the CUDA download, and
-`LEMON_PI_SKIP_CUDA_DOWNLOAD=1` skips it. `HF_ENDPOINT` sets a Hugging Face mirror.
+**Behind a proxy or a mirror.** `SIPP_CUDA_BASE_URL` sets a mirror for the CUDA download, and
+`SIPP_SKIP_CUDA_DOWNLOAD=1` skips it. `HF_ENDPOINT` sets a Hugging Face mirror.
 
 **A model "needs attention".** `/warp models` says why and which command fixes it.
 
