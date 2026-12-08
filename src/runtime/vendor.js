@@ -2,8 +2,6 @@ import { readFile, lstat, open, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 export const nativeFile = 'sipp-server-win32-x64-msvc/native/sipp_node_cuda.win32-x64-msvc.node';
-// router.js requires gateway-profile.js at import, so a copy without it is incomplete.
-const wrapperFiles = ['router.js', 'gateway-profile.js', 'index.d.ts', 'router.d.ts', 'LICENSE', 'package.json'];
 const targets = {
   'sipp-server-win32-x64-msvc': { backend: 'cuda', platform: 'win32-x64-msvc', os: 'win32', cpu: 'x64' },
   'sipp-server-darwin-arm64': { backend: 'metal', platform: 'darwin-arm64', os: 'darwin', cpu: 'arm64' },
@@ -32,8 +30,13 @@ export function nativePath(name) {
 export async function verifyVendor(directory, installedRoot) {
   const manifest = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
   const names = packageDirectories(manifest), packages = installedRoot ?? directory;
+  const incomplete = file => new Error(`Incomplete Sipp build: ${file}${installedRoot ? '. Run npm run setup to refresh installed copies.' : '. Restore the vendored build or run npm run vendor:sipp.'}`);
+  // The wrapper lists the files its router needs; router.js requires some of them at import.
+  const wrapperFiles = await readFile(path.join(packages, 'sipp-server/package.json'), 'utf8')
+    .then(text => JSON.parse(text).files, () => { throw incomplete('sipp-server/package.json'); });
+  if (!Array.isArray(wrapperFiles) || !wrapperFiles.length) throw new Error('Invalid vendored Sipp wrapper: it lists no files');
   for (const required of [...wrapperFiles.map(file => `sipp-server/${file}`), ...vendorTargets(manifest).flatMap(name => [`${name}/LICENSE`, `${name}/package.json`, nativePath(name)])]) {
-    if (!(await stat(path.join(packages, required)).catch(() => undefined))?.isFile()) throw new Error(`Incomplete Sipp build: ${required}${installedRoot ? '. Run npm run setup to refresh installed copies.' : '. Restore the vendored build or run npm run vendor:sipp.'}`);
+    if (!(await stat(path.join(packages, required)).catch(() => undefined))?.isFile()) throw incomplete(required);
   }
   for (const name of vendorTargets(manifest)) {
     const handle = await open(path.join(packages, nativePath(name)), 'r');
