@@ -7,6 +7,7 @@ import { chooseTrial, currentGpuKey, measureTuning, readTuneRecords, saveTuneRec
 import { modelSettings, tuningGuidance, tuningSummary } from './config-options.js';
 import { modelsDir } from '../runtime/paths.js';
 import { minimumReserveBytes, type GpuInfo } from '../runtime/sipp.js';
+import { gib, parseBytes } from '../runtime/bytes.js';
 import type { UmaFile } from '../hub/hf-api.js';
 import type { DownloadProgress } from '../hub/download.js';
 import { deleteArtifact, insideModelsDir, listLocalModels, readSidecar } from '../hub/models-dir.js';
@@ -66,7 +67,6 @@ export const preloadModes: Record<string, string> = {
   always: 'also in RPC and print modes',
   off: 'on the first prompt only',
 };
-const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
 /** Settings that apply to every model, saved under `settings` in warp.json. */
 export const globalSettings: Record<string, { summary: string; what: string; defaults: string; allowed: string }> = {
   preload: {
@@ -91,7 +91,6 @@ export const settingNames = Object.keys(modelSettings);
 /** A record's own entry. Setting names are typed by people, and `constructor` must not find Object's. */
 const own = <T>(record: Record<string, T>, key: string): T | undefined => Object.hasOwn(record, key) ? record[key] : undefined;
 const count = (value: number) => value.toLocaleString('en-US');
-const gibibytes = gib;
 /** A name column as wide as its longest name, with two spaces before the next column. */
 export const columnWidth = (names: string[], minimum = 16) => Math.max(minimum, ...names.map(name => name.length + 2));
 
@@ -126,14 +125,6 @@ function unsigned(value: string, name: string): number {
   const number = Number(value);
   if (!Number.isSafeInteger(number) || number < 0) throw new Error(`${name} requires an unsigned integer`);
   return number;
-}
-const byteUnits: Record<string, number> = { b: 1, kb: 1e3, mb: 1e6, gb: 1e9, kib: 2 ** 10, mib: 2 ** 20, gib: 2 ** 30 };
-/** Byte counts accept a unit: `2GiB`, `512MiB`, or plain bytes. */
-export function parseBytes(value: string, name: string): number {
-  const match = /^(\d+(?:\.\d+)?)\s*([kmg]i?b|b)?$/i.exec(value.trim());
-  const bytes = match ? Math.floor(Number(match[1]) * byteUnits[(match[2] ?? 'b').toLowerCase()]!) : NaN;
-  if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error(`${name} requires a byte count such as 2GiB, 512MiB or 1073741824`);
-  return bytes;
 }
 /** `null` resets a load setting, or one UMA tunable, to its default; a `null` context is fitted at the next load. */
 export interface ModelChanges { context?: number | null; artifactPath?: string;
@@ -219,7 +210,7 @@ export class WarpCatalogService {
     const settings = this.settings();
     if (name === 'preload') return `${settings.preload} (${preloadModes[settings.preload]})`;
     if (name === 'models-dir') return `${modelsDir(settings.modelsDir)}${process.env.SIPP_MODELS_DIR ? ' (from SIPP_MODELS_DIR, which overrides the setting)' : ''}`;
-    if (name === 'gpu-reserve') return settings.gpuReserveBytes === undefined ? `${gibibytes(minimumReserveBytes)} (default)` : gibibytes(settings.gpuReserveBytes);
+    if (name === 'gpu-reserve') return settings.gpuReserveBytes === undefined ? `${gib(minimumReserveBytes)} (default)` : gib(settings.gpuReserveBytes);
     throw new Error(`Unknown global setting ${name}; global settings: ${globalSettingNames.join(', ')}`);
   }
   /** The global settings page as text. */
@@ -494,7 +485,7 @@ export class WarpCatalogService {
     const entry = this.current.document.models[this.resolve(id)]!;
     const config = this.current.configurations.find(value => value.model.id === entry.id);
     if (name === 'context') return entry.contextWindow === undefined ? 'fitted to the GPU at the next load' : `${count(entry.contextWindow)} tokens (${isFitted(entry) ? 'fitted to the GPU' : 'stated'})`;
-    if (name === 'prefix-pool') return entry.kvCacheBytes === undefined || entry.kvCacheBytes === 0 ? '0 (off)' : entry.kvCacheBytes === 'auto' ? 'auto' : gibibytes(entry.kvCacheBytes);
+    if (name === 'prefix-pool') return entry.kvCacheBytes === undefined || entry.kvCacheBytes === 0 ? '0 (off)' : entry.kvCacheBytes === 'auto' ? 'auto' : gib(entry.kvCacheBytes);
     if (name === 'gpu') return String(entry.gpu ?? 0);
     if (name === 'path') return entry.artifactPath;
     const domain = config && own(config.metadata.tuningDomains, name);
@@ -606,7 +597,7 @@ async function deleteModel(reference: string, service: WarpCatalogService): Prom
   if (pid) throw new Error(`${path.basename(file)} is being downloaded${pid === process.pid ? '' : ` by process ${pid}`}; stop that download first${pid === process.pid ? ' with /warp hub cancel' : ''}.`);
   const freed = index === undefined ? await deleteArtifact(file) : await service.deleteModel(service.idAt(index), deleteArtifact);
   if (!freed && index === undefined) throw new Error(`${path.basename(file)} is already gone`);
-  return `Deleted ${name}${index === undefined ? '' : ' and removed it from Warp'}; freed ${gibibytes(freed)} in ${path.dirname(file)}.`;
+  return `Deleted ${name}${index === undefined ? '' : ' and removed it from Warp'}; freed ${gib(freed)} in ${path.dirname(file)}.`;
 }
 
 async function modelsCommand(args: string[], service: WarpCatalogService, env: WarpCommandEnvironment): Promise<string> {
@@ -618,7 +609,7 @@ async function modelsCommand(args: string[], service: WarpCatalogService, env: W
     const width = columnWidth([...service.catalog.document.models.map((_entry, index) => service.name(index)), ...downloads.map(model => path.basename(model.path))]);
     return [`Local models${env.selected ? ' (● in use)' : ''}; Pi's /model lists them too:`, service.models(undefined, env.selected, width),
       ...(downloads.length ? [`Downloaded, not listed (${modelsDir(service.settings().modelsDir)}):`,
-        ...downloads.map((model, index) => `  ${String(offset + index + 1).padStart(2)}   ${path.basename(model.path).padEnd(width)}${gibibytes(model.size)}${model.source ? ` · from ${model.source.repo}` : ''}`)] : []),
+        ...downloads.map((model, index) => `  ${String(offset + index + 1).padStart(2)}   ${path.basename(model.path).padEnd(width)}${gib(model.size)}${model.source ? ` · from ${model.source.repo}` : ''}`)] : []),
       'Use one: /warp models <number or name> · set up a file: /warp models add <file.uma>'].join('\n');
   }
   const setUp = async (file: string, flags: string[]) => {
@@ -745,7 +736,7 @@ async function download(spec: string, rest: string[], service: WarpCatalogServic
   let candidate = resolved.chosen;
   if (!candidate) {
     const file = await hub.choose?.(resolved.files);
-    if (!file) throw new Error(`${resolved.repo} has several variants; choose one with /warp hub ${resolved.repo}/<file>:\n${resolved.files.map(entry => `  ${entry.path} (${gibibytes(entry.size)})`).join('\n')}`);
+    if (!file) throw new Error(`${resolved.repo} has several variants; choose one with /warp hub ${resolved.repo}/<file>:\n${resolved.files.map(entry => `  ${entry.path} (${gib(entry.size)})`).join('\n')}`);
     candidate = resolved.candidate(file);
   }
   const metadata = await previewCandidate(candidate, hub.signal);
@@ -754,7 +745,7 @@ async function download(spec: string, rest: string[], service: WarpCatalogServic
   if (verdict.level === 'refuse') throw new Error(description);
   if (hub.confirm && !await hub.confirm(description)) return 'Download cancelled; nothing was downloaded.';
   const pulled = await pullCandidate(candidate, { ...(hub.signal ? { signal: hub.signal } : {}), ...(hub.progress ? { onProgress: hub.progress } : {}) });
-  const fetched = `${pulled.reused ? 'Already downloaded' : 'Downloaded and verified'} ${path.basename(pulled.path)} (${gibibytes(candidate.file.size)}) to ${path.dirname(pulled.path)}.`;
+  const fetched = `${pulled.reused ? 'Already downloaded' : 'Downloaded and verified'} ${path.basename(pulled.path)} (${gib(candidate.file.size)}) to ${path.dirname(pulled.path)}.`;
   // Setting it up loads nothing, so a finished download is ready: it is listed in /model and, when Pi is free, used.
   const known = service.catalog.document.models.findIndex((_entry, index) => service.artifactAt(index).toLowerCase() === pulled.path.toLowerCase());
   const id = known >= 0 ? service.idAt(known) : (await service.add(pulled.path, env.cwd)).id!;

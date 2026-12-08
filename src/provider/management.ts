@@ -19,6 +19,7 @@ import { inspectNativeReadiness } from '../runtime/readiness.js';
 import { activePiProcesses, markPiActive } from '../runtime/live-process.js';
 import { traceProblem } from '../telemetry/trace.js';
 import { gpuInfo, loadSipp, memoryBreakdown, type GpuInfo } from '../runtime/sipp.js';
+import { gib } from '../runtime/bytes.js';
 import type { TuneProgress } from '../runtime/tune.js';
 import { formatProgress } from '../hub/pull.js';
 import type { WarpConfiguration } from './models.js';
@@ -28,7 +29,6 @@ import type { WarpRuntimeHooks } from '../runtime/sipp-warp.js';
 const readGpu = async (configuration: WarpConfiguration) => gpuInfo(await loadSipp(configuration.backend), configuration.load?.gpu, configuration.load?.gpuReserveBytes);
 type AutocompleteProvider = ReturnType<Parameters<ExtensionContext['ui']['addAutocompleteProvider']>[0]>;
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
-const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
 const count = (value: number) => value.toLocaleString('en-US');
 const joined = (...parts: Array<string | false | undefined | 0>) => parts.filter(Boolean).join(' · ');
 
@@ -124,7 +124,7 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
       },
       ...(ctx.hasUI ? {
         choose: async files => {
-          const labels = files.map(file => `${file.path.padEnd(40)}${(file.size / 2 ** 30).toFixed(2)} GiB`);
+          const labels = files.map(file => `${file.path.padEnd(40)}${gib(file.size)}`);
           const picked = await ctx.ui.select(`Download which variant of ${label}?`, labels);
           return picked ? files[labels.indexOf(picked)] : undefined;
         },

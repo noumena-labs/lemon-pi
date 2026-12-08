@@ -4,13 +4,13 @@ import path from 'node:path';
 import type { UmaMetadata } from '../runtime/uma.js';
 import type { GpuInfo } from '../runtime/sipp.js';
 import { memoryBreakdown, memoryFixes } from '../runtime/sipp.js';
+import { gib } from '../runtime/bytes.js';
 import { listUmaFiles, parseRepoSpec, resolveRevision, resolveUrl, searchModels, defaultOrg, type UmaFile } from './hf-api.js';
 import { readRemoteUmaMetadata } from './remote-uma.js';
 import { downloadFile, type DownloadProgress } from './download.js';
 import { modelPath, readSidecar } from './models-dir.js';
 import { hostTarget, matchesTarget, unsupportedHost } from './target.js';
 
-const gib = (bytes: number) => `${(bytes / 2 ** 30).toFixed(2)} GiB`;
 
 export interface PullCandidate { repo: string; revision: string; file: UmaFile; url: string; target: string }
 export interface FitVerdict { level: 'ok' | 'warn' | 'refuse'; message: string }
