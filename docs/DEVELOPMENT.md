@@ -131,7 +131,7 @@ runtime must include Warp's baked prompts (`serving.baked_prompts`) and reasonin
 was dirty; that describes the source at staging time, not proven binary provenance. Re-vendor from
 a clean checkout when the build is meant to be reproducible.
 
-Before merging a vendor PR, check that the manifest's `sourceRevision` is the Sipp commit you expect (0.1.5 shipped
+Before merging a vendor PR, check that the manifest's `sourceRevision` is the Sipp commit you expect and that it pins the intended Warp revision (0.1.5 shipped
 an SDK 27 build from before the M5 Metal fix) and that the darwin binary comes from the newest Xcode:
 
 ```bash
