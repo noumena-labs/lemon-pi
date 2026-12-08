@@ -47,8 +47,8 @@ export async function confirm(question, ask) {
 /** Interactive setup questions. Runs before dependency installation so npm sees newly imported local packages. */
 export async function setupChoices(location, options, ask, importSipp = vendorSipp) {
   const selected = { ...options };
-  const source = path.join(sippSource, '.build/artifacts/npm');
-  const update = options.updateSipp || (ask && await confirm(`Pull the latest staged Sipp build from ${source} into this repository?`, ask));
+  const source = process.env.SIPP_SOURCE && path.join(sippSource(), '.build/artifacts/npm');
+  const update = options.updateSipp || (ask && source && await confirm(`Pull the latest staged Sipp build from ${source} into this repository?`, ask));
   if (update) {
     await importSipp({ stage: false });
     if (!options.refit) console.log('A new Sipp may budget GPU memory differently; npm run setup -- --refit refits fitted windows at their next load.');

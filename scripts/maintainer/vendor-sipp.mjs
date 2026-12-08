@@ -5,8 +5,12 @@ import { fileURLToPath } from 'node:url';
 import { root, runNode, exists } from '../lib/env.mjs';
 import { nativePath, vendorTargets, verifyVendor } from '../../src/runtime/vendor.js';
 
-export const sippSource = path.resolve(root, '../Sipp-Internal');
-export async function vendorSipp({ stage = true, inPlace = false, source = sippSource } = {}) {
+/** The Sipp source checkout to vendor from, named by SIPP_SOURCE. */
+export function sippSource() {
+  if (!process.env.SIPP_SOURCE) throw new Error('Set SIPP_SOURCE to a Sipp source checkout that has a Node build');
+  return path.resolve(process.env.SIPP_SOURCE);
+}
+export async function vendorSipp({ stage = true, inPlace = false, source = sippSource() } = {}) {
 const staging = path.join(source, '.build/artifacts/npm');
 const destination = path.join(root, 'vendor/sipp');
 // The upstream script replaces only its sipp-server staging directories here.
@@ -14,7 +18,7 @@ if (!staging.startsWith(source + path.sep)) throw new Error('Invalid upstream st
 if (stage && await runNode([path.join(source, 'lib/node/scripts/stage-package.mjs')], { cwd: source, env: { ...process.env, SIPP_NODE_PACKAGE_NAME: '@sipphq/sipp-server' } })) throw new Error('Sipp packaging failed; existing vendor preserved');
 const entries = await readdir(staging, { withFileTypes: true });
 const stagedTargets = entries.filter(entry => entry.isDirectory() && entry.name.startsWith('sipp-server-')).map(entry => entry.name);
-if (!stagedTargets.length) throw new Error(`No staged Sipp native packages in ${staging}; build Node in Sipp-Internal first`);
+if (!stagedTargets.length) throw new Error(`No staged Sipp native packages in ${staging}; build Node in ${source} first`);
 for (const required of ['sipp-server/package.json', ...stagedTargets.flatMap(name => [`${name}/package.json`, nativePath(name)])]) {
   if (!await exists(path.join(staging, required))) throw new Error(`Staged Sipp build is incomplete: ${required}`);
 }
