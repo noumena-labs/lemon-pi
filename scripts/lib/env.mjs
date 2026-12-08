@@ -66,8 +66,8 @@ export async function ensureDependencies() {
   if (await dependenciesPresent()) return;
   console.log('Installing locked dependencies, including repository-vendored Sipp copies.');
   const npm = npmCli();
-  if (!npm) throw new Error('Run npm ci --legacy-peer-deps, then npm run setup.');
-  if (await runNode([npm, 'ci', '--legacy-peer-deps', '--no-audit', '--no-fund']) !== 0) throw new Error('Dependency installation failed.');
+  if (!npm) throw new Error('Run npm ci, then npm run setup.');
+  if (await runNode([npm, 'ci', '--no-audit', '--no-fund']) !== 0) throw new Error('Dependency installation failed.');
 }
 export async function build() {
   if (!(await dependenciesPresent())) throw new Error('Development dependencies are missing. Run npm run setup.');
