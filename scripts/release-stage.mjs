@@ -23,8 +23,6 @@ const writeJson = (file, value) => writeFile(file, JSON.stringify(value, null, 2
 
 /** `sipp-server-win32-x64-msvc` → `win32-x64-msvc`. */
 const platformOf = target => target.slice('sipp-server-'.length);
-/** The router files lemon-pi carries in sipp/, unchanged; its package.json is written below. */
-const routerFiles = ['router.js', 'gateway-profile.js', 'LICENSE'];
 /** The Pi package ships runtime JavaScript only. */
 const forbidden = /\.(ts|mts|cts|map)$/;
 async function* walk(directory) {
@@ -83,6 +81,8 @@ export async function stageRelease() {
   await cp(path.join(root, 'README.md'), path.join(lemon, 'README.md'));
   // The router loads `<its package name>-<platform>`, so its own package.json names lemon-pi; it is CommonJS
   // inside an ES module package. lemon-pi's readiness check and /warp info read the Sipp build it came from.
+  // The router files are the wrapper's own `files`, unchanged, less its type declarations.
+  const routerFiles = (await readJson(path.join(vendor, 'sipp-server/package.json'))).files.filter(file => !forbidden.test(file));
   for (const file of routerFiles) await cp(path.join(vendor, 'sipp-server', file), path.join(lemon, 'sipp', file));
   await writeJson(path.join(lemon, 'sipp/package.json'), { name, version, private: true, type: 'commonjs', main: 'router.js', sippManifest: manifest });
   const dependencies = { ...project.dependencies };
