@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type { Model } from '@earendil-works/pi-ai';
 import type { WarpModel } from '../runtime/types.js';
-import { namedEffort, readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
+import { namedEffort, piLevels, readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
 import { provisionalContext } from '../runtime/fitting.js';
 import type { WarpLoadSettings } from '../runtime/sipp.js';
 import { tinyWindow } from './small-window.js';
@@ -64,14 +64,14 @@ export function loadSettings(config: Record<string, unknown>): WarpLoadSettings 
 
 export function toPiModel(model: WarpModel): Model<'warp-local'> {
   if (!model.id || !Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0) throw new Error('Warp model requires an ID and an explicit positive contextWindow');
+  // Pi offers the levels the artifact's template declares, under the template's own names. A template that declares none of
+  // Pi's names reasons at its default, which Pi shows as high.
+  const declared = piLevels.filter(level => namedEffort(model.capabilities, level));
+  const levels = declared.length ? declared : ['high'];
   return { id: model.id, name: `Warp · ${model.name ?? model.id}`, api: 'warp-local', provider: 'warp', baseUrl: '',
     reasoning: model.capabilities.thinking,
-    // Pi offers the levels the artifact's template declares, under the template's own names. A template that declares none
-    // reasons at one level, which Pi shows as high. Pi offers xhigh and max only when mapped, and the others unless mapped to null.
     ...(model.capabilities.thinking ? { thinkingLevelMap: { off: model.capabilities.thinkingSwitchable ? 'off' : null,
-      minimal: namedEffort(model.capabilities, 'minimal') ?? null, low: namedEffort(model.capabilities, 'low') ?? null, medium: namedEffort(model.capabilities, 'medium') ?? null,
-      ...(model.capabilities.reasoningEfforts && !namedEffort(model.capabilities, 'high') ? { high: null } : {}),
-      ...Object.fromEntries((['xhigh', 'max'] as const).flatMap(level => namedEffort(model.capabilities, level) ? [[level, level]] : [])) } } : {}),
+      ...Object.fromEntries(piLevels.map(level => [level, levels.includes(level) ? level : null])) } } : {}),
     // A response may use whatever the window leaves, so every length stop is one the window ended, which Pi
     // compacts and retries.
     input: ['text'], contextWindow: model.contextWindow, maxTokens: model.contextWindow,

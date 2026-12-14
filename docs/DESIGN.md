@@ -18,8 +18,8 @@ Stock Pi (TUI, agent loop, prompts, conversation, tools)
 - **Capabilities** come from the formats sealed in the artifact's `model_interface.serving`. Without
   a tool-call family, Pi's tools are refused (rebake, or use `--safe-mode`). Pi offers
   the reasoning levels the template declares, under the template's names (`thinking.efforts`, sent as
-  `reasoningEffort`), and off only for switchable artifacts. A template that declares none reasons at
-  one level, shown as `high`. Pi's thinking budgets are ignored.
+  `reasoningEffort`), and off only for switchable artifacts. A template that declares none of
+  Pi's levels reasons at its default, shown as `high`. Pi's thinking budgets are ignored.
 - **History** is normalized as Pi's own providers do: images become a placeholder, another model's
   reasoning becomes text, signatures are dropped, and aborted turns are left out. A failed tool result
   starts with `[Tool execution failed]`, because the Node contract has no error flag. Completed calls

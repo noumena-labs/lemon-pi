@@ -144,6 +144,9 @@ function tuningDomain(name: string, raw: unknown): UmaTuningDomain {
   return { minimum: minimum as number, maximum: maximum as number, default: defaultValue as number };
 }
 
+/** Pi's thinking levels, from the least reasoning to the most. */
+export const piLevels = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
 /** The template level a Pi thinking level names: the one of the same name, or nothing where the template declares none. */
 export function namedEffort(capabilities: WarpCapabilities, level: string | undefined): string | undefined {
   return level !== undefined && capabilities.reasoningEfforts?.includes(level) ? level : undefined;

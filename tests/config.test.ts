@@ -108,6 +108,9 @@ it('offers the reasoning levels the artifact\'s template declares, under its nam
     // A template that declares none reasons at one level, shown as high.
     await writeUmaFixture(artifact, { tools: true, thinking: true });
     expect(getSupportedThinkingLevels(toPiModel((await readConfiguration(config)).model))).toEqual(['off', 'high']);
+    // So does one that declares only names Pi does not have.
+    await writeUmaFixture(artifact, { tools: true, thinking: true, efforts: ['fast', 'deep'], defaultEffort: 'deep' });
+    expect(getSupportedThinkingLevels(toPiModel((await readConfiguration(config)).model))).toEqual(['off', 'high']);
     await writeUmaFixture(artifact, { tools: true, thinking: true, efforts: ['low', 'medium', 'high'], defaultEffort: 'medium' });
     const named = (await readConfiguration(config)).model;
     expect(toPiModel(named)).toMatchObject({ thinkingLevelMap: { low: 'low', medium: 'medium' } });
