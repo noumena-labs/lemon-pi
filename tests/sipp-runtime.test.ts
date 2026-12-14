@@ -385,18 +385,20 @@ it('turns reasoning off when Pi sends no level', async () => {
   await h.runtime.dispose();
 });
 
-it('names the template level Pi asked for, and leaves Pi\'s high to the template\'s default', async () => {
-  const h = harness({ ...declaring, model: { ...declaring.model, capabilities: { tools: true, thinking: true, thinkingSwitchable: true, reasoningEfforts: ['low', 'medium', 'xhigh'], defaultReasoningEffort: 'xhigh' } } });
+it('names the template level Pi asked for, and leaves one it does not declare to the template\'s default', async () => {
+  const h = harness({ ...declaring, model: { ...declaring.model, capabilities: { tools: true, thinking: true, thinkingSwitchable: true, reasoningEfforts: ['low', 'medium', 'xhigh'] } } });
   const options = { signal: new AbortController().signal, onEvent: vi.fn() };
   await h.runtime.generate({ ...request, thinking: 'low' }, options);
   expect(h.chat.mock.calls[0]?.[0]).toMatchObject({ reasoning: true, reasoningEffort: 'low' });
   await h.runtime.generate({ ...request, thinking: 'medium' }, options);
   expect(h.chat.mock.calls[1]?.[0]).toMatchObject({ reasoning: true, reasoningEffort: 'medium' });
+  await h.runtime.generate({ ...request, thinking: 'xhigh' }, options);
+  expect(h.chat.mock.calls[2]?.[0]).toMatchObject({ reasoning: true, reasoningEffort: 'xhigh' });
   await h.runtime.generate({ ...request, thinking: 'high' }, options);
-  expect(h.chat.mock.calls[2]?.[0]).not.toHaveProperty('reasoningEffort');
-  await h.runtime.generate(request, options);
-  expect(h.chat.mock.calls[3]?.[0]).toMatchObject({ reasoning: false });
   expect(h.chat.mock.calls[3]?.[0]).not.toHaveProperty('reasoningEffort');
+  await h.runtime.generate(request, options);
+  expect(h.chat.mock.calls[4]?.[0]).toMatchObject({ reasoning: false });
+  expect(h.chat.mock.calls[4]?.[0]).not.toHaveProperty('reasoningEffort');
   await h.runtime.dispose();
 });
 
