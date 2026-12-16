@@ -16,10 +16,10 @@ Stock Pi (TUI, agent loop, prompts, conversation, tools)
   builds a template or parses text as a tool call: Sipp renders tools through the artifact's own
   template and returns calls, reasoning and text apart.
 - **Capabilities** come from the formats sealed in the artifact's `model_interface.serving`. Without
-  a tool-call family, Pi's tools are refused (rebake, or use `--safe-mode`). Pi's `high` thinking is
-  the model default. Lower levels are offered only where the template declares them
-  (`thinking.efforts`, sent as `reasoningEffort`), and off only for switchable artifacts. Pi's
-  thinking budgets are ignored.
+  a tool-call family, Pi's tools are refused (rebake, or use `--safe-mode`). Pi offers
+  the reasoning levels the template declares, under the template's names (`thinking.efforts`, sent as
+  `reasoningEffort`), and off only for switchable artifacts. A template that declares none of
+  Pi's levels reasons at its default, shown as `high`. Pi's thinking budgets are ignored.
 - **History** is normalized as Pi's own providers do: images become a placeholder, another model's
   reasoning becomes text, signatures are dropped, and aborted turns are left out. A failed tool result
   starts with `[Tool execution failed]`, because the Node contract has no error flag. Completed calls

@@ -158,7 +158,7 @@ it('configures the selected model without naming it, and another one with --mode
   const details = await executeWarpCommand(['config', 'details'], service, env);
   expect(details).toContain('Pi model ID: warp/qwen38-fixture (for /model and scripts)');
   expect(details).toContain('baked prompt 1,213 tokens');
-  expect(details).toContain("reasoning levels low, medium, xhigh (default xhigh, Pi's high)");
+  expect(details).toContain("reasoning levels low, medium, xhigh (default xhigh)");
   const setDefault = vi.fn(async () => {});
   expect(await executeWarpCommand(['config', 'default'], service, { ...env, setDefault })).toBe('Pi now starts with qwen38-fixture.');
   await expect(executeWarpCommand(['config', 'load'], service, env)).rejects.toThrow('runs inside Pi');

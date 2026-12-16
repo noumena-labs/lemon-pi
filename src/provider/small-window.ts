@@ -1,7 +1,7 @@
 import type { AgentMessage } from '@earendil-works/pi-agent-core';
 import type { SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { WarpCapabilities } from '../runtime/types.js';
-import { namedEffort } from '../runtime/uma.js';
+import { namedEffort, piLevels } from '../runtime/uma.js';
 import { stubMark, writtenTexts } from './outline.js';
 
 /**
@@ -143,8 +143,6 @@ export function lostCall(outputTokens: number, streamedChars: number): boolean {
 /** The diagnostic a reply carries when its last pass lost its call; its details hold the reply's `outputTokens`. */
 export const lostCallDiagnostic = 'warp_tool_call_lost';
 
-const levels = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
-
 /**
  * The reasoning a pass uses after its reasoning was stopped: none where the model can turn it off, else the
  * lowest level its template declares below the current one. Undefined when nothing is lower.
@@ -152,7 +150,7 @@ const levels = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export function reducedReasoning(capabilities: WarpCapabilities, level: string | undefined): { level: string | undefined } | undefined {
   if (!capabilities.thinking || !level || level === 'off') return undefined;
   if (capabilities.thinkingSwitchable) return { level: undefined };
-  const current = levels.indexOf(level as typeof levels[number]);
-  for (const candidate of levels.slice(0, Math.max(0, current))) if (namedEffort(capabilities, candidate)) return { level: candidate };
+  const current = piLevels.indexOf(level);
+  for (const candidate of piLevels.slice(0, Math.max(0, current))) if (namedEffort(capabilities, candidate)) return { level: candidate };
   return undefined;
 }

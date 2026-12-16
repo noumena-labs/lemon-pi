@@ -144,19 +144,10 @@ function tuningDomain(name: string, raw: unknown): UmaTuningDomain {
   return { minimum: minimum as number, maximum: maximum as number, default: defaultValue as number };
 }
 
-/**
- * The template level a Pi thinking level names, or nothing for the template's default. Pi's `high` is the default unless the
- * template declares a level named `high`; any other Pi level names the template's level of that name, except the default
- * itself when Pi's `high` already selects it, so no two Pi levels render alike.
- */
-export function namedEffort(capabilities: WarpCapabilities, level: string | undefined): string | undefined {
-  const efforts = capabilities.reasoningEfforts ?? [];
-  if (level === undefined || !efforts.includes(level)) return undefined;
-  if (level !== 'high' && !efforts.includes('high') && level === capabilities.defaultReasoningEffort) return undefined;
-  return level;
-}
+/** Pi's thinking levels, from the least reasoning to the most. */
+export const piLevels = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
-/** Whether Pi's `high` is the template's default level rather than a level the template names `high`. */
-export function highIsDefault(capabilities: WarpCapabilities): boolean {
-  return !capabilities.reasoningEfforts?.includes('high');
+/** The template level a Pi thinking level names: the one of the same name, or nothing where the template declares none. */
+export function namedEffort(capabilities: WarpCapabilities, level: string | undefined): string | undefined {
+  return level !== undefined && capabilities.reasoningEfforts?.includes(level) ? level : undefined;
 }
