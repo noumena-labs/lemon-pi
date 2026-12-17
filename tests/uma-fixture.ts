@@ -1,6 +1,6 @@
 import { blake3 } from '@noble/hashes/blake3.js';
 import { writeFile } from 'node:fs/promises';
-export function umaFixture(overrides: { maximumContext?: number; backend?: string; revision?: string; family?: string; build?: string; checkpoint?: string; tools?: boolean; thinking?: boolean; efforts?: string[]; defaultEffort?: string; continues?: boolean; bakedPrompts?: number[]; sampling?: Record<string, number>; tuning?: Record<string, { minimum: number; maximum: number; default: number }>; tuningImplementations?: Array<Record<string, { minimum: number; maximum: number; default: number }>>; servingTuning?: unknown[]; weightBytes?: number } = {}): Buffer {
+export function umaFixture(overrides: { maximumContext?: number; backend?: string; revision?: string; family?: string; build?: string; checkpoint?: string; tools?: boolean; thinking?: boolean; efforts?: string[]; defaultEffort?: string; continues?: boolean; bakedPrompts?: number[]; sampling?: Record<string, number>; tuning?: Record<string, { minimum: number; maximum: number; default: number }>; tuningImplementations?: Array<Record<string, { minimum: number; maximum: number; default: number }>>; servingTuning?: unknown[]; weightBytes?: number; sparseBytes?: number } = {}): Buffer {
   const sections = {
     manifest: { identity: { model_family_id: overrides.family ?? 'fixture-family', model_revision_id: overrides.revision ?? 'registration-fixture', artifact_build_id: overrides.build ?? 'fixture-build', ...(overrides.checkpoint ? { source_checkpoint: { name: overrides.checkpoint, bytes: 4096 } } : {}) } },
     target: { backend: overrides.backend ?? 'cuda' },
@@ -14,6 +14,7 @@ export function umaFixture(overrides: { maximumContext?: number; backend?: strin
       ...(overrides.bakedPrompts ? { baked_prompts: overrides.bakedPrompts.map(length => ({ ids: Array.from({ length }, (_, i) => i) })) } : {}),
     } },
     ...(overrides.tuning || overrides.tuningImplementations ? { execution_space: { sections: { interfaces: { implementations: (overrides.tuningImplementations ?? [overrides.tuning]).map(tuning => ({ tuning })) } } } } : {}),
+    ...(overrides.sparseBytes ? { weight_table: [{ label: 'layers', offset: 0, len: (overrides.weightBytes ?? 4096) - overrides.sparseBytes, format: 'q4' }, { label: 'ngram', offset: (overrides.weightBytes ?? 4096) - overrides.sparseBytes, len: overrides.sparseBytes, format: 'q8', sparse: true }] } : {}),
   };
   let offset = 64;
   const buffers = Object.values(sections).map(value => Buffer.from(JSON.stringify(value)));
