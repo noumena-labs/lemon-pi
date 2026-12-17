@@ -65,7 +65,7 @@ The catalog is `extensions/warp.json` under Pi's agent folder, as for Pi's own e
 Only version 2 is accepted. Relative paths resolve against the catalog's folder; URL and UNC paths
 are refused. Pi reads it again at session start and before each `/warp` command. The UMA reader
 checks the header, tables, ranges and BLAKE3 digests of the sections it reads (manifest, target,
-model_interface, execution_space); it never reads the weights. The model ID comes from the UMA
+model_interface, weight_table, execution_space); it never reads the weights. The model ID comes from the UMA
 family, with a build suffix on a collision.
 
 ## Fitting the window

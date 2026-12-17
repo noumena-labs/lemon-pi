@@ -100,3 +100,14 @@ it('summarizes a description by its first sentence', () => {
   expect(firstSentence('Rows one verification step runs: the committed token and fifteen drafts. Fixed at 16 by the kernels.')).toBe('Rows one verification step runs: the committed token and fifteen drafts');
   expect(firstSentence('No full stop here')).toBe('No full stop here');
 });
+
+it('counts only the weights the GPU must hold, not a sparse table that Warp keeps in system memory', async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'pi-warp-sparse-'));
+  const artifact = path.join(directory, 'model.uma');
+  try {
+    await writeUmaFixture(artifact, { weightBytes: 40960, sparseBytes: 24576 });
+    expect((await readUmaMetadata(artifact)).weightBytes).toBe(16384);
+    await writeUmaFixture(artifact, { weightBytes: 45056 });
+    expect((await readUmaMetadata(artifact)).weightBytes).toBe(45056);
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});

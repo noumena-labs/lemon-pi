@@ -80,7 +80,7 @@ async function toolsSuite({ descriptor, configuration, manifest }) {
     const marker = randomUUID(); await writeFile(path.join(project, 'marker.txt'), marker);
     await writeFile(path.join(project, 'sample.js'), 'export const answer = 7;\n');
     const skill = path.join(agent, 'skills/native-fixture'); await mkdir(skill, { recursive: true });
-    await writeFile(path.join(skill, 'SKILL.md'), '---\nname: native-fixture\ndescription: Read the native acceptance fixture\n---\nUse the read tool to read marker.txt, then report its exact contents.\n');
+    await writeFile(path.join(skill, 'SKILL.md'), '---\nname: native-fixture\ndescription: Read the native acceptance fixture\n---\nUse the read tool to read marker.txt in the current working directory, then report its exact contents.\n');
     // A cold CUDA load with the full context can exceed two minutes before the first Pi event.
     const start = session => new PiRpc([...launchArguments(configuration.model.id), '--mode', 'rpc', ...(session ? ['--session', session] : [])], { cwd: project, env: piEnvironment(agent) }, 300000);
     rpc = start();
