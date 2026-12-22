@@ -79,7 +79,8 @@ prompt length. For `minicpm5-2b-bf16` a 32K window takes 2.6 GiB and a 128K wind
    `n_ctx`. Warp sizes the largest session that fits beside the weights without allocating it.
    lemon-pi reads the window from `prepareChat` and saves it (`fitted: true`) without reloading.
 3. Later loads state the window as `n_ctx`. Warp loads it, or refuses with the bytes needed and
-   free; it never shrinks it.
+   free; it never shrinks it. When Warp refuses a fitted window, because less memory is free or a new
+   Sipp build needs more, lemon-pi fits the window again, saves it and says so.
 
 A stated window (`--context`) is never refitted. Changing the pool, the GPU or the tuning drops a
 fitted one. `warpRuntimeConfig` in `src/runtime/sipp.ts` builds the options for both kinds of load,

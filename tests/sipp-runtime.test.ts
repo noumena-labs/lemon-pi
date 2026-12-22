@@ -503,6 +503,47 @@ it('fits a pending window at load within the budget the GPU reserve leaves, and 
   await expect(tight.runtime.warm(signal)).rejects.toThrow(/The weights fit, but a 8,192-token window does not fit beside them\. [\s\S]*2\.00 GiB left for the session[\s\S]*state a smaller window[\s\S]*needs 2000000000 device bytes/);
 });
 
+it('fits a fitted window again when it no longer fits, and refuses one the user stated', async () => {
+  const signal = new AbortController().signal, full = new Error('no sub-extent in [1024, 512] fits a 8192-position session beside 100 weight bytes, the 268435456 bytes the driver holds beside the plan, and a 0-byte state pool in a 536870912-byte device budget');
+  const fittedBefore: WarpConfiguration = { ...configuration, fitted: true };
+  const h = harness(fittedBefore), onFitted = vi.fn();
+  const runtime = new SippWarpRuntime(fittedBefore, h.load, { onFitted });
+  h.add.mockRejectedValueOnce(full);
+  h.prepareChat.mockResolvedValueOnce({ inputTokens: 1, outputTokens: 1, contextWindow: 6144, fits: true });
+  await runtime.warm(signal);
+  const budget = { kv_cache_bytes: 0, device_memory_bytes: 2 ** 29 };
+  expect(h.local.mock.calls).toEqual([[{ id: 'managed' }, { runtime: { context: { n_ctx: 8192 }, engines: { warp: budget } } }], [{ id: 'managed' }, { runtime: { engines: { warp: budget } } }]]);
+  expect(onFitted.mock.calls).toEqual([[6144]]);
+  expect(() => runtime.rebind({ ...configuration.model, contextWindow: 6144 })).not.toThrow();
+  await runtime.dispose();
+  // When no window fits either, the refusal does not name the old one.
+  const none = harness(fittedBefore);
+  none.add.mockRejectedValueOnce(full).mockRejectedValueOnce(new Error('no context window fits'));
+  await expect(none.runtime.warm(signal)).rejects.toThrow('no context window fits beside them');
+  // Another failure is not a reason to fit again.
+  const broken = harness(fittedBefore);
+  broken.add.mockRejectedValueOnce(new Error('driver failure'));
+  await expect(broken.runtime.warm(signal)).rejects.toThrow('driver failure');
+  expect(broken.add).toHaveBeenCalledTimes(1);
+  const stated = harness();
+  stated.add.mockRejectedValueOnce(full);
+  await expect(stated.runtime.warm(signal)).rejects.toThrow('a 8,192-token window does not fit beside them');
+  expect(stated.add).toHaveBeenCalledTimes(1);
+});
+it('reports memory the OS moved out of the GPU once per load', async () => {
+  const h = harness(), onEvicted = vi.fn(), mib = 2 ** 20;
+  const runtime = new SippWarpRuntime(configuration, h.load, { onEvicted });
+  const answer = (evictedBytes?: number) => h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () {})(),
+    response: Promise.resolve({ text: '', finishReason: 'stop', usage: { outputTokens: 2 }, localStats: { evictedBytes } }) }));
+  // The driver's own staging moves a little; an engine that does not measure it says nothing.
+  for (const bytes of [undefined, 0, 10 * mib, 300 * mib, 400 * mib]) {
+    answer(bytes);
+    await runtime.generate(request, { signal: new AbortController().signal, onEvent: vi.fn() });
+  }
+  expect(onEvicted.mock.calls).toEqual([[300 * mib]]);
+  await runtime.dispose();
+});
+
 it('cuts the file parts earlier calls replay when they leave a small-window response no room', async () => {
   // The session: Pi kept a write and an edit whole (it sizes them at 4 characters a token), and the next
   // response had 235 tokens of a 24,576-token window.

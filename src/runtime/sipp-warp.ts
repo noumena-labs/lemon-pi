@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { SippClient, EndpointRef, SippTextRun, ChatMessage } from '@sipphq/sipp-server';
 import type { WarpConfiguration } from '../provider/models.js';
-import type { WarpCapabilities, WarpModel, WarpRuntime, WarpRequest, WarpResult, WarpUsage } from './types.js';
+import type { WarpCapabilities, WarpModel, WarpRuntime, WarpRequest, WarpResult, WarpNativeStats, WarpUsage } from './types.js';
 import { inspectNativeReadiness } from './readiness.js';
 import { namedEffort } from './uma.js';
 import { createClient, gpuInfo, loadSipp, memoryBreakdown, sessionFixes, warpRuntimeConfig, type GpuInfo, type SippNative } from './sipp.js';
@@ -9,17 +9,24 @@ import { assertWeightsFit } from './fitting.js';
 import { diagnosticTrace } from '../telemetry/trace.js';
 import { charsPerToken, lostCall, reducedReasoning, smallWindow, tinyCharsPerToken, tinyWindow } from '../provider/small-window.js';
 export type SippModule = Pick<SippNative, 'SippClient' | 'Endpoint' | 'getActiveBackend' | 'backendObservabilityJson'>;
-/** What a runtime reports to its owner: the window a load fitted, for a configuration whose window was pending. */
-export interface WarpRuntimeHooks { onFitted?(contextWindow: number): void }
+/** What a runtime reports to its owner: the window a load fitted, when it was pending or its fitted window no longer fits. */
+export interface WarpRuntimeHooks {
+  onFitted?(contextWindow: number): void;
+  /** The OS moved this much of the loaded model out of GPU memory during a response. Called once per load. */
+  onEvicted?(bytes: number): void;
+}
+/** Below this, what moved is the driver's own staging memory, not the model. */
+const evictionNoticeBytes = 64 * 2 ** 20;
 const loadNative: (backend: WarpConfiguration['backend']) => Promise<SippModule> = loadSipp;
-function explainLoadError(error: unknown, gpu: GpuInfo, configuration: WarpConfiguration): unknown {
+/** Sipp refused a session that does not fit beside the weights. */
+const noRoom = (error: unknown) => error instanceof Error && /device bytes|no context window fits|no sub-extent in \[.*\] fits/i.test(error.message);
+function explainLoadError(error: unknown, gpu: GpuInfo, configuration: WarpConfiguration, stated: boolean): unknown {
   if (!(error instanceof Error)) return error;
   // Sipp refuses a session that does not fit beside the weights in raw bytes; say where the GPU's memory goes
   // and what makes room. Weights that cannot fit were refused before the load.
-  if (/device bytes|no context window fits/i.test(error.message)) {
+  if (noRoom(error)) {
     const kv = configuration.metadata.tuningDomains.kv_format;
     const smallerKv = !!kv && kv.maximum >= 1 && (configuration.load?.tuning?.kv_format ?? kv.default) === 0;
-    const stated = !configuration.pendingFit;
     return new Error(`The weights fit, but ${stated ? `a ${configuration.model.contextWindow.toLocaleString('en-US')}-token window does not fit beside them` : 'no context window fits beside them'}. ${memoryBreakdown(gpu, configuration.metadata.weightBytes)}.
 ${sessionFixes(gpu, smallerKv, stated)}
 (${error.message})`, { cause: error });
@@ -160,6 +167,7 @@ export class SippWarpRuntime implements WarpRuntime {
   private endpoint?: EndpointRef;
   private run?: SippTextRun;
   private pending?: Promise<WarpResult>;
+  private evictionReported = false;
   private disposed = false;
   private readonly endpointId = 'pi-warp';
   /** The calls responses made from each small-window context, keyed by session and context, oldest first. */
@@ -222,18 +230,26 @@ export class SippWarpRuntime implements WarpRuntime {
     const { gpuReserveBytes, ...load } = configuration.load ?? {};
     const gpu = gpuInfo(native, load.gpu, gpuReserveBytes);
     assertWeightsFit(gpu, configuration.metadata.weightBytes);
-    const pending = configuration.pendingFit;
+    let fit = configuration.pendingFit;
     const client = createClient(native);
     this.client = client;
     try {
       const model = await client.models.add([configuration.artifactPath]); this.guard(signal);
-      const endpoint = await client.add(this.endpointId, native.Endpoint.local(model, {
-        runtime: warpRuntimeConfig({ ...load, ...(pending ? {} : { contextWindow: configuration.model.contextWindow }), deviceMemoryBytes: gpu.budgetBytes }) }));
+      const serve = () => client.add(this.endpointId, native.Endpoint.local(model, {
+        runtime: warpRuntimeConfig({ ...load, ...(fit ? {} : { contextWindow: configuration.model.contextWindow }), deviceMemoryBytes: gpu.budgetBytes }) }));
+      const endpoint = await serve().catch(async error => {
+        // A fitted window was the largest when it was saved. Where less is free now, or the engine needs more, the
+        // one that fits today replaces it; a window the user stated is refused instead.
+        if (fit || !configuration.fitted || !noRoom(error)) throw error;
+        await client.remove(this.endpointId).catch(() => {}); this.guard(signal);
+        fit = true;
+        return serve();
+      });
       this.guard(signal);
-      if (pending) {
+      if (fit) {
         // Sipp served the largest window the budget admits; this load measured it, and later loads state it.
         const { contextWindow } = await client.prepareChat([{ role: 'user', content: 'fit' }], { endpoint, maxTokens: 1 });
-        this.configuration = { ...configuration, model: { ...configuration.model, contextWindow }, pendingFit: false };
+        this.configuration = { ...configuration, model: { ...configuration.model, contextWindow }, pendingFit: false, fitted: true };
         this.hooks.onFitted?.(contextWindow);
       }
       this.endpoint = endpoint;
@@ -241,7 +257,7 @@ export class SippWarpRuntime implements WarpRuntime {
     } catch (error) {
       await client.remove(this.endpointId).catch(() => {});
       this.client = undefined;
-      throw explainLoadError(error, gpu, configuration);
+      throw explainLoadError(error, gpu, configuration, !fit);
     }
   }
   generate(request: WarpRequest, options: Parameters<WarpRuntime['generate']>[1]): Promise<WarpResult> {
@@ -417,7 +433,11 @@ export class SippWarpRuntime implements WarpRuntime {
     const usage: WarpUsage = { inputTokens: final.usage?.inputTokens, outputTokens: final.usage?.outputTokens,
       totalTokens: final.usage?.totalTokens, cacheReadTokens: final.localStats?.cacheHits };
     for (const key of Object.keys(usage) as (keyof WarpUsage)[]) if (usage[key] === undefined) delete usage[key];
-    const nativeStats = final.localStats;
+    const nativeStats: WarpNativeStats | undefined = final.localStats;
+    if (!this.evictionReported && (nativeStats?.evictedBytes ?? 0) >= evictionNoticeBytes) {
+      this.evictionReported = true;
+      this.hooks.onEvicted?.(nativeStats!.evictedBytes!);
+    }
     const reasoning = final.thinking ?? '';
     if (final.finishReason === 'tool_use') {
       const made = calls.map(call => { const text = `${call.name} ${JSON.stringify(call.arguments)}`; return text.length > triedChars ? `${text.slice(0, triedChars)}…` : text; });

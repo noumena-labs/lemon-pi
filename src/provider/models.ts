@@ -34,8 +34,11 @@ function tuningShape(value: unknown): Record<string, number> {
   return value as Record<string, number>;
 }
 
-/** `pendingFit` marks a window the next load fits to the GPU: until then `model.contextWindow` is provisional. */
-export interface WarpConfiguration { artifactPath: string; backend: 'cuda' | 'metal'; model: WarpModel; metadata: UmaMetadata; pendingFit?: boolean; load?: WarpLoadSettings }
+/**
+ * `pendingFit` marks a window the next load fits to the GPU: until then `model.contextWindow` is provisional.
+ * `fitted` marks one an earlier load fitted, which a load with less memory free fits again.
+ */
+export interface WarpConfiguration { artifactPath: string; backend: 'cuda' | 'metal'; model: WarpModel; metadata: UmaMetadata; pendingFit?: boolean; fitted?: boolean; load?: WarpLoadSettings }
 
 /**
  * What a loaded endpoint depends on. Configurations with equal keys share one resident model, so a new ID
@@ -154,6 +157,6 @@ export async function parseConfiguration(value: unknown, filename: string): Prom
   toPiModel(model);
   if (contextWindow > metadata.maximumContext) throw new Error('contextWindow exceeds UMA maximum context');
   const load = loadSettings(config);
-  return { artifactPath, backend: metadata.backend, model, metadata, ...(pendingFit ? { pendingFit } : {}),
+  return { artifactPath, backend: metadata.backend, model, metadata, ...(pendingFit ? { pendingFit } : config.fitted ? { fitted: true } : {}),
     ...(Object.keys(load).length ? { load } : {}) };
 }

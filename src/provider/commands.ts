@@ -342,13 +342,13 @@ export class WarpCatalogService {
     await this.commit(models); return models[index]!;
   }
   /**
-   * Saves the window a load fitted for an entry whose window was pending. A window stated or fitted since
-   * stands. Returns whether it saved.
+   * Saves the window a load fitted for an entry whose window was pending, or was the fitted window `replaced`. A
+   * window stated or fitted since stands. Returns whether it saved.
    */
-  async recordFit(id: string, contextWindow: number): Promise<boolean> {
+  async recordFit(id: string, contextWindow: number, replaced?: number): Promise<boolean> {
     const index = this.current.document.models.findIndex(entry => entry.id === id);
     const entry = this.current.document.models[index];
-    if (!entry || entry.contextWindow !== undefined) return false;
+    if (!entry || entry.contextWindow !== replaced || (replaced !== undefined && !entry.fitted)) return false;
     const models = [...this.current.document.models];
     models[index] = { ...entry, fitted: true, contextWindow };
     await this.commit(models);

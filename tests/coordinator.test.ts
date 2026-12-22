@@ -149,16 +149,16 @@ it('serves entries that share a load key from one model, and retries a failed re
 });
 it('keeps a model whose window its first load fitted resident when the fitted window is saved', async () => {
   const pending: WarpConfiguration = { ...configuration('one'), pendingFit: true };
-  const loads: string[] = [], fitted: Array<[string, number]> = [];
+  const loads: string[] = [], fitted: Array<[string, number, number?]> = [];
   const runtime = new WarpRuntimeCoordinator([pending], (config, hooks) => {
     loads.push(`${config.model.id} ${config.pendingFit ? 'fit' : config.model.contextWindow}`);
     const fake = new FakeRuntime([{ type: 'text', delta: 'hi' }]);
     fake.warm = async () => { if (config.pendingFit) hooks?.onFitted?.(4096); };
     return fake;
   });
-  runtime.onFitted = (id, window) => { fitted.push([id, window]); };
+  runtime.onFitted = (id, window, replaced) => { fitted.push([id, window, replaced]); };
   expect(await runtime.preload('one')).toBe(true);
-  expect(fitted).toEqual([['one', 4096]]);
+  expect(fitted).toEqual([['one', 4096, undefined]]);
   // Until the catalog is saved, the coordinator already serves the fitted window.
   expect(runtime.modelFor('one')!.contextWindow).toBe(4096);
   expect(runtime.configurationFor('one')!.pendingFit).toBe(false);

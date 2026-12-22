@@ -16,20 +16,25 @@ export class WarpRuntimeCoordinator implements WarpRuntime {
   private tail: Promise<unknown> = Promise.resolve();
   private disposed = false;
   private releaseError?: unknown;
-  /** Told when a load fitted the window of a model whose window was pending, so its owner can save it. */
-  onFitted?: (id: string, contextWindow: number) => void;
+  /**
+   * Told when a load fitted a model's window, so its owner can save it: a pending window, or the fitted window
+   * `replaced`, which no longer fits.
+   */
+  onFitted?: (id: string, contextWindow: number, replaced?: number) => void;
+  /** Told, once per load, when the OS moved some of the loaded model out of GPU memory during a response. */
+  onEvicted?: (id: string, bytes: number) => void;
   constructor(configurations: WarpConfiguration[], private readonly factory: (configuration: WarpConfiguration, hooks?: WarpRuntimeHooks) => WarpRuntime = (config, hooks) => new SippWarpRuntime(config, undefined, hooks)) {
     this.setConfigurations(configurations);
   }
   /**
-   * A load fitted a pending window: the resident model is now that window, so it is keyed and configured as
+   * A load fitted the window: the resident model is now that window, so it is keyed and configured as
    * the saved entry will be, and saving it rebinds instead of loading again.
    */
   private fitted(runtime: WarpRuntime, configuration: WarpConfiguration, contextWindow: number) {
-    const fitted: WarpConfiguration = { ...configuration, model: { ...configuration.model, contextWindow }, pendingFit: false };
+    const fitted: WarpConfiguration = { ...configuration, model: { ...configuration.model, contextWindow }, pendingFit: false, fitted: true };
     if (this.resident?.runtime === runtime) this.resident.key = loadKey(fitted);
     if (this.configurations.get(configuration.model.id) === configuration) this.configurations.set(configuration.model.id, fitted);
-    this.onFitted?.(configuration.model.id, contextWindow);
+    this.onFitted?.(configuration.model.id, contextWindow, configuration.pendingFit ? undefined : configuration.model.contextWindow);
   }
   private setConfigurations(configurations: WarpConfiguration[]) {
     this.configurations = new Map(configurations.map(config => [config.model.id, config]));
@@ -87,7 +92,8 @@ export class WarpRuntimeCoordinator implements WarpRuntime {
     }
     await this.unload();
     signal.throwIfAborted();
-    const runtime: WarpRuntime = this.factory(configuration, { onFitted: contextWindow => this.fitted(runtime, configuration, contextWindow) });
+    const runtime: WarpRuntime = this.factory(configuration, { onFitted: contextWindow => this.fitted(runtime, configuration, contextWindow),
+      onEvicted: bytes => this.onEvicted?.(this.resident?.id ?? configuration.model.id, bytes) });
     this.resident = { key: loadKey(configuration), id: configuration.model.id, runtime };
     return runtime;
   }

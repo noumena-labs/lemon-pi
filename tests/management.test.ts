@@ -38,7 +38,7 @@ function scriptedUi() {
 }
 
 /** Registers Warp against scripted dialogs; `pi.setModel` switches the context's model the way Pi does. */
-async function registered(dir: string, filename: string, options: { fittedWindow?: number } = {}) {
+async function registered(dir: string, filename: string, options: { fittedWindow?: number; free?: { window: number }; evicts?: number } = {}) {
   let handler!: Handler, completions!: Completions;
   const handlers = new Map<string, (event: unknown, ctx: unknown) => Promise<void>>();
   const script = scriptedUi();
@@ -52,7 +52,8 @@ async function registered(dir: string, filename: string, options: { fittedWindow
   // window to what the "GPU" holds.
   const factory = (configuration: WarpConfiguration, hooks?: WarpRuntimeHooks) => {
     const runtime = new FakeRuntime() as FakeRuntime & { loadMs?: number };
-    runtime.warm = async () => { runtime.loadMs = 1500; if (configuration.pendingFit) hooks?.onFitted?.(options.fittedWindow ?? 2048); };
+    runtime.warm = async () => { runtime.loadMs = 1500; if (configuration.pendingFit || (configuration.fitted && options.free && configuration.model.contextWindow > options.free.window)) hooks?.onFitted?.(options.free?.window ?? options.fittedWindow ?? 2048);
+      if (options.evicts) hooks?.onEvicted?.(options.evicts); };
     return runtime;
   };
   // A 16 GiB desktop card, so /warp info never loads the real runtime.
@@ -372,5 +373,30 @@ it("keeps Pi's compaction limits in step with each model's window and reloads Pi
     await handler('models unlist fixture-family', ctx);
     expect(await overrides()).toEqual({ 'anthropic/claude': { keepRecentTokens: 1 } });
     expect(reload).toHaveBeenCalledTimes(3);
+  } finally { await shutdown?.(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
+});
+
+it('saves a window fitted again over the fitted one, never over a stated one, and warns about memory moved out', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pi-warp-refit-'));
+  const filename = path.join(dir, 'agent/extensions/warp.json');
+  vi.stubEnv('SIPP_MODELS_DIR', path.join(dir, 'models'));
+  let shutdown: (() => Promise<void>) | undefined;
+  try {
+    await mkdir(path.dirname(filename), { recursive: true });
+    await writeUmaFixture(path.join(dir, 'one.uma'));
+    const entry = { id: 'one', artifactPath: '../../one.uma', contextWindow: 8192 };
+    await writeFile(filename, JSON.stringify({ version: 2, models: [{ ...entry, fitted: true }] }));
+    const state = await registered(dir, filename, { free: { window: 6144 }, evicts: 300 * 2 ** 20 });
+    shutdown = state.shutdown;
+    const { handler, script, ctx } = state;
+    await handler('config --model one load', ctx);
+    expect((await readCatalog(filename)).document.models[0]).toMatchObject({ fitted: true, contextWindow: 6144 });
+    expect(script.messages()).toContain("fixture-family's context window of 8,192 tokens no longer fits in the free GPU memory, so Warp fitted it again: 6,144 tokens. If other GPU applications were using the memory, close them and run /warp config context reset to fit a larger one.");
+    expect(script.messages()).toContain('fixture-family is loaded (load 1.5 s); its context window was fitted to this GPU: 6,144 tokens.');
+    expect(script.messages()).toContain('Windows moved 0.29 GiB of fixture-family out of GPU memory during this response, which makes it slower. Close other GPU applications, or leave more memory free: /warp config gpu-reserve <size> (now 0.50 GiB).');
+    // A window the user states replaces the fitted one, and no fit replaces it.
+    await handler('config --model one context 8192', ctx);
+    await handler('config --model one load', ctx);
+    expect((await readCatalog(filename)).document.models[0]!.contextWindow).toBe(8192);
   } finally { await shutdown?.(); vi.unstubAllEnvs(); await rm(dir, { recursive: true, force: true }); }
 });
