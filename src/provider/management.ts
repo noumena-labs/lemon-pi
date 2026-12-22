@@ -18,7 +18,7 @@ import { syncCompactionSettings } from './compaction-settings.js';
 import { inspectNativeReadiness } from '../runtime/readiness.js';
 import { activePiProcesses, markPiActive } from '../runtime/live-process.js';
 import { traceProblem } from '../telemetry/trace.js';
-import { gpuInfo, loadSipp, memoryBreakdown, type GpuInfo } from '../runtime/sipp.js';
+import { gpuInfo, loadSipp, memoryBreakdown, minimumReserveBytes, type GpuInfo } from '../runtime/sipp.js';
 import { gib } from '../runtime/bytes.js';
 import type { TuneProgress } from '../runtime/tune.js';
 import { formatProgress } from '../hub/pull.js';
@@ -282,24 +282,32 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     } });
 
   /**
-   * A load fitted the window of a model set up without one: save it, so later loads state it and Pi's model,
-   * compaction limits and /warp show it. The resident model is already keyed to it, so saving does not reload.
+   * A load fitted a model's window, for the first time or because the fitted one it had (`replaced`) no longer fits:
+   * save it, so later loads state it and Pi's model, compaction limits and /warp show it. The resident model is
+   * already keyed to it, so saving does not reload.
    */
   let fitWrite: Promise<void> = Promise.resolve();
-  const recordFit = async (id: string, contextWindow: number) => {
+  const recordFit = async (id: string, contextWindow: number, replaced?: number) => {
     const ctx = completionContext;
     if (!ctx) return;
-    if (!await quietly(ctx, () => service.recordFit(id, contextWindow))) return;
-    notify(ctx, `Warp fitted ${nameOf(id)}'s context window to this GPU: ${count(contextWindow)} tokens.`);
+    if (!await quietly(ctx, () => service.recordFit(id, contextWindow, replaced))) return;
+    notify(ctx, replaced === undefined ? `Warp fitted ${nameOf(id)}'s context window to this GPU: ${count(contextWindow)} tokens.`
+      : `${nameOf(id)}'s context window of ${count(replaced)} tokens no longer fits in the free GPU memory, so Warp fitted it again: ${count(contextWindow)} tokens. If other GPU applications were using the memory, close them and run /warp config context reset to fit a larger one.`);
     // A command that loaded it updates Pi's compaction limits itself when it ends, reloading Pi to apply them.
     if (activeContext) return;
     const updated = await syncCompaction().catch(() => []);
     if (updated.length) notify(ctx, `Warp updated Pi's compaction limits for ${updated.map(nameOf).join(', ')}. Run /reload to apply them.`);
   };
-  runtime.onFitted = (id, contextWindow) => {
-    fitWrite = fitWrite.then(() => recordFit(id, contextWindow)).catch(error => {
+  runtime.onFitted = (id, contextWindow, replaced) => {
+    fitWrite = fitWrite.then(() => recordFit(id, contextWindow, replaced)).catch(error => {
       if (completionContext) notify(completionContext, `Warp could not save ${nameOf(id)}'s fitted window: ${error instanceof Error ? error.message : String(error)}`, 'warning');
     });
+  };
+
+  runtime.onEvicted = (id, bytes) => {
+    if (!completionContext) return;
+    const reserve = runtime.configurationFor(id)?.load?.gpuReserveBytes ?? minimumReserveBytes;
+    notify(completionContext, `Windows moved ${gib(bytes)} of ${nameOf(id)} out of GPU memory during this response, which makes it slower. Close other GPU applications, or leave more memory free: /warp config gpu-reserve <size> (now ${gib(reserve)}).`, 'warning');
   };
 
   const use = async (ctx: ExtensionContext, id: string) => {
@@ -311,11 +319,12 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
   };
   const loadNow = async (ctx: ExtensionContext, id: string) => {
     assertIdle(ctx);
-    const pending = runtime.configurationFor(id)?.pendingFit;
+    const before = runtime.configurationFor(id);
     const loaded = await load(ctx, id);
     // A window fitted by this load is saved before the command returns, so the next command sees it.
     await fitWrite;
-    const window = pending && runtime.configurationFor(id) && !runtime.configurationFor(id)!.pendingFit ? `; its context window was fitted to this GPU: ${count(runtime.modelFor(id)!.contextWindow)} tokens` : '';
+    const after = runtime.configurationFor(id);
+    const window = after && !after.pendingFit && (before?.pendingFit || before?.model.contextWindow !== after.model.contextWindow) ? `; its context window was fitted to this GPU: ${count(after.model.contextWindow)} tokens` : '';
     return loaded ? `${nameOf(id)} is loaded${runtime.residentModel?.loadMs === undefined ? '' : ` (load ${seconds(runtime.residentModel.loadMs)})`}${window}.` : `Loading ${nameOf(id)} was cancelled.`;
   };
   const unloadNow = async (ctx: ExtensionContext) => {

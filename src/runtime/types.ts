@@ -70,6 +70,8 @@ export interface WarpNativeStats {
   decodeMs?: number;
   decodeTokensPerSecond?: number;
   decodeWindows?: number;
+  /** The most device memory the OS held in system memory during the run (Windows); absent where it never moves any. */
+  evictedBytes?: number;
 }
 
 export interface WarpResult {

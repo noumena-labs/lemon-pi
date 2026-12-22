@@ -111,8 +111,8 @@ to `LD_LIBRARY_PATH`.
 GPU programs, lower `gpu-reserve`, use `kv_format 1`, or set a smaller `context`.
 
 **Slow replies when GPU memory is almost full (Windows).** With too little `gpu-reserve`, Windows can
-move the model out of GPU memory, which makes it several times slower. In the NVIDIA Control Panel,
-set *CUDA - Sysmem Fallback Policy* to *Prefer No Sysmem Fallback*.
+move the model out of GPU memory, which makes it several times slower. lemon-pi warns when this
+happens. Close other GPU programs or raise `gpu-reserve`. Or, in the NVIDIA Control Panel, set *CUDA - Sysmem Fallback Policy* to *Prefer No Sysmem Fallback*.
 
 **`artifact_build_id ... does not match the sealed content identity ...`.** The `.uma` file is
 inconsistent, and lemon-pi cannot load it. The file must be built again from the same Sipp source as
