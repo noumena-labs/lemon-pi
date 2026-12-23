@@ -1,7 +1,7 @@
 {
   "name": "@sipphq/lemon-pi",
   "private": true,
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Run local .uma models in Pi through the Sipp Warp runtime",
   "type": "module",
   "license": "Apache-2.0",
