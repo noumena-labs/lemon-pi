@@ -422,6 +422,8 @@ export interface RequestStats {
   inputTokens: number
   outputTokens: number
   decodeWindows?: number
+  /** The most device memory that the operating system held in system memory during the request. */
+  evictedBytes?: number
   cacheMode: string
   cacheSource: string
   cacheHits: number
