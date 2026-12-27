@@ -106,6 +106,13 @@ with the room left as `maxTokens`. An input that alone overflows still asks for 
 overflow error reaches Pi. Warp does not detect repetition, so a loop runs until the window is full
 (Esc stops it).
 
+**Cut-off replies** in windows above 32,768 tokens are nearly always reasoning that never reached a
+step. Pi's length recovery stops after one retry, when there is nothing to compact, or when the reply
+hit an output limit of its own. The completion gate (`src/provider/completion-gate.ts`) then leaves
+the reply out of the context with a `context_edit`, says that no step was taken
+(`warp-gate-cutoff`), and continues the run. It does so at most twice in a row; a tool call that ran
+starts the count again. A cut-off text answer is kept as it is.
+
 **Compaction settings** are scaled to the window in Pi's `settings.json` by `compactionSettings()` in
 `src/provider/models.ts`. Above 16,384 tokens:
 
