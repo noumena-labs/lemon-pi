@@ -8,7 +8,7 @@ import { WarpCatalogService, executeWarpCommand } from '../src/provider/commands
 import { registerWarpCatalog } from '../src/provider/management.js';
 import { FakeRuntime } from './fake-runtime.js';
 import { parseRepoSpec, searchModels } from '../src/hub/hf-api.js';
-import { buildName, hostTargets, offeredBuilds, unsupportedHost } from '../src/hub/target.js';
+import { buildName, hostTargets, offeredBuilds, parseCudaCapability, unsupportedHost } from '../src/hub/target.js';
 import { fitVerdict, resolvePull } from '../src/hub/pull.js';
 import { readRemoteUmaMetadata } from '../src/hub/remote-uma.js';
 import { downloadFile } from '../src/hub/download.js';
@@ -32,6 +32,7 @@ beforeEach(async () => {
     'noumenalabs/gguf-only': {},
     'noumenalabs/multi-uma': { 'tiny/tiny-cuda.uma': small, 'tiny/tiny-m4-metal.uma': small, 'tiny/tiny-m5-metal.uma': small },
     'noumenalabs/metal-only': { 'tiny/tiny-m5-metal.uma': small },
+    'elsewhere/stated-uma': { 'stated-cuda.uma': umaFixture({ targetClass: 'cuda-ptx80' }) },
     'noumenalabs/older-only': { 'tiny/tiny-m4-metal.uma': small },
   });
   vi.stubEnv('HF_ENDPOINT', hub.url);
@@ -357,6 +358,33 @@ it("refuses a file before the download when it needs a newer Apple GPU family th
   expect(fitVerdict(m4, gpu, mac('Apple M2'))).toEqual({ level: 'refuse', message: "This model's GPU calculations are not supported on Apple M2." });
   expect(fitVerdict(m5, gpu, mac('Apple M4 Pro'))).toEqual({ level: 'refuse', message: "This model's GPU calculations are not supported on Apple M4 Pro." });
   for (const [metadata, cpu] of [[m4, 'Apple M3'], [m4, 'Apple M5'], [m5, 'Apple M5'], [m5, 'Apple M6'], [unstated, 'Apple M4']] as const) expect(fitVerdict(metadata, gpu, mac(cpu)).level).toBe('ok');
+});
+
+it('refuses a CUDA file before the download on a PC without a new enough NVIDIA GPU', async () => {
+  const file = path.join(dir, 'model.uma');
+  await writeFile(file, umaFixture({ targetClass: 'cuda-ptx80' }));
+  const metadata = await readUmaMetadata(file);
+  expect(metadata.cudaCapability).toBe(80);
+  const verdict = (found: number | undefined, card: typeof gpu | undefined = gpu) => fitVerdict(metadata, card, { platform: 'linux', arch: 'x64', cpu: '', cudaCapability: found });
+  expect(verdict(75)).toEqual({ level: 'refuse', message: "This model's GPU calculations are not supported on Fixture GPU: they need compute capability 8.0 or higher." });
+  for (const found of [80, 86, 120]) expect(verdict(found).level).toBe('ok');
+  expect(fitVerdict(metadata, undefined, { platform: 'linux', arch: 'x64', cpu: '', cudaCapability: 0 })).toEqual({ level: 'refuse', message: 'This model needs an NVIDIA GPU, and none was found.' });
+  // A GPU that Sipp reports counts without `nvidia-smi`, and a tool that gives no answer refuses nothing.
+  expect(verdict(0).level).toBe('ok');
+  expect(verdict(undefined).level).toBe('ok');
+});
+
+it('reads the best compute capability that nvidia-smi lists', () => {
+  expect(parseCudaCapability('8.6\r\n')).toBe(86);
+  expect(parseCudaCapability('7.5\n12.0\n8.9\n')).toBe(120);
+  expect(parseCudaCapability('[N/A]\n')).toBeUndefined();
+});
+
+it.runIf(process.arch === 'x64' && process.platform !== 'darwin')('downloads nothing on a PC without an NVIDIA driver', async () => {
+  const { service: catalog } = await service();
+  vi.stubEnv('PATH', dir);
+  await expect(executeWarpCommand(['hub', 'elsewhere/stated-uma'], catalog, { cwd: dir })).rejects.toThrow('This model needs an NVIDIA GPU, and none was found.');
+  await expect(stat(path.join(dir, 'models'))).rejects.toThrow();
 });
 
 it('names a model by its file name without the target', () => {

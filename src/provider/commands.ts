@@ -12,6 +12,7 @@ import type { UmaFile } from '../hub/hf-api.js';
 import type { DownloadProgress } from '../hub/download.js';
 import { deleteArtifact, insideModelsDir, listLocalModels, readSidecar } from '../hub/models-dir.js';
 import { downloadingProcess } from '../hub/download.js';
+import { cudaCapability, thisHost } from '../hub/target.js';
 import { describeCandidate, fitVerdict, hubText, previewCandidate, pullCandidate, resolvePull } from '../hub/pull.js';
 
 /**
@@ -740,7 +741,8 @@ async function download(spec: string, rest: string[], service: WarpCatalogServic
     candidate = resolved.candidate(file);
   }
   const metadata = await previewCandidate(candidate, hub.signal);
-  const verdict = fitVerdict(metadata, await hub.gpu?.().catch(() => undefined));
+  const [gpu, capability] = await Promise.all([hub.gpu?.().catch(() => undefined), metadata.cudaCapability === undefined ? undefined : cudaCapability()]);
+  const verdict = fitVerdict(metadata, gpu, { ...thisHost(), cudaCapability: capability });
   const description = describeCandidate(candidate, metadata, verdict);
   if (verdict.level === 'refuse') throw new Error(description);
   if (hub.confirm && !await hub.confirm(description)) return 'Download cancelled; nothing was downloaded.';

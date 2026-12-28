@@ -1,5 +1,6 @@
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { cpus } from 'node:os';
+import { promisify } from 'node:util';
 
 /**
  * The Metal builds, named by the suffix of a hub file, each with the oldest Apple GPU family its kernels are correct on.
@@ -10,7 +11,8 @@ export type HubTarget = 'cuda' | keyof typeof metalBuilds;
 const metalTargets = Object.keys(metalBuilds) as (keyof typeof metalBuilds)[];
 const hubTargets: readonly HubTarget[] = ['cuda', ...metalTargets];
 
-export interface HostDescription { platform: NodeJS.Platform; arch: string; cpu: string }
+/** `cudaCapability` is what `cudaCapability()` found, for a CUDA file that states what it needs. */
+export interface HostDescription { platform: NodeJS.Platform; arch: string; cpu: string; cudaCapability?: number | undefined }
 
 /** The CPU brand, e.g. `Apple M4 Pro`; macOS reports it through sysctl when Node's CPU list is empty. */
 function cpuBrand(): string {
@@ -64,6 +66,23 @@ export function hostTargets(host = thisHost()): HubTarget[] {
 export function unsupportedHost(host = thisHost()): string | undefined {
   if (hostTargets(host).length) return undefined;
   return isAppleSilicon(host) ? `Warp's GPU calculations are not supported on ${host.cpu}` : `Warp has no builds for ${host.platform}/${host.arch}`;
+}
+
+/** The highest compute capability that `nvidia-smi` lists, one `8.6` a line, as the number a file states: 86. */
+export function parseCudaCapability(output: string): number | undefined {
+  const found = [...output.matchAll(/^\s*(\d+)\.(\d)\s*$/gm)].map(([, major, minor]) => Number(major) * 10 + Number(minor));
+  return found.length ? Math.max(...found) : undefined;
+}
+
+/**
+ * The compute capability of this machine's best NVIDIA GPU: 0 without NVIDIA's driver, which installs `nvidia-smi`, and
+ * none when the tool gives no answer. Temporary: Sipp does not report the capability yet.
+ */
+export async function cudaCapability(): Promise<number | undefined> {
+  try {
+    const { stdout } = await promisify(execFile)('nvidia-smi', ['--query-gpu=compute_cap', '--format=csv,noheader'], { timeout: 5000, windowsHide: true });
+    return parseCudaCapability(stdout);
+  } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : undefined; }
 }
 
 /** What a build is called in menus: its file name without the target suffix, e.g. `qwen38-gsq-rco-iq3s-dflash2`. */

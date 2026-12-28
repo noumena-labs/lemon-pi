@@ -41,6 +41,11 @@ export function fitVerdict(metadata: UmaMetadata, gpu: GpuInfo | undefined, host
     : metadata.backend === 'cuda' && ((host.platform === 'win32' || host.platform === 'linux') && host.arch === 'x64');
   if (!supported) return { level: 'refuse', message: `The artifact targets ${metadata.backend}; this host needs a matching vendored Warp runtime.` };
   if (metadata.appleFamily !== undefined && metadata.appleFamily > appleFamily(host)) return { level: 'refuse', message: `This model's GPU calculations are not supported on ${host.cpu || 'this Mac'}.` };
+  if (metadata.cudaCapability !== undefined && host.cudaCapability !== undefined && metadata.cudaCapability > host.cudaCapability) {
+    if (host.cudaCapability) return { level: 'refuse', message: `This model's GPU calculations are not supported on ${gpu?.description ?? 'this NVIDIA GPU'}: they need compute capability ${(metadata.cudaCapability / 10).toFixed(1)} or higher.` };
+    // Without `nvidia-smi`, as in some containers, a GPU that Sipp reports still counts.
+    if (!gpu) return { level: 'refuse', message: 'This model needs an NVIDIA GPU, and none was found.' };
+  }
   const weights = gib(metadata.weightBytes);
   if (!gpu) return { level: 'warn', message: `Weights ${weights}; the GPU was not checked.` };
   // The same reserve a load keeps: weights that cannot fit even an otherwise empty card are refused, and
