@@ -145,6 +145,15 @@ reasoning, or at a lower level where it cannot be off, acts on it. A message alo
 same reasoning leads back into the loop. Pi stores one reply without the repeat. The second run
 prefills the prompt again where the model has recurrent layers.
 
+### Repeated steps
+
+Calls are decoded greedily, so a model that comes back to the same steps with the same outputs takes
+them again. `stepCycle()` in `src/provider/tiny-guard.ts` refuses the call that would start the same
+steps (up to eight) a third time, at every window. The refusal alone leaves the model on the path
+that led to the repeat, so the next reply is written with reasoning the other way: on when it was
+off, off when it was on (`convertContext()` in `src/provider/messages.ts`). Asked again right after
+the refusal, the call runs.
+
 ### Small windows
 
 In 32,768 tokens or less (`smallWindow()` in `src/provider/small-window.ts`), one reply can fill the
@@ -160,7 +169,6 @@ window, and Pi's stock recovery then stops the task. For requests with tools, th
 - **Passes:** up to three runs per response. Reasoning is stopped as above and handed to a
   run without reasoning. A run whose call the window cut off (`lostCall()`) runs again,
   asking for a part half the size.
-- **Repeats:** when a context comes back, the model is told which calls it already made from it.
 
 What Warp says about files (`src/provider/outline.ts`, `src/provider/file-check.ts`):
 
@@ -221,10 +229,9 @@ Mechanisms:
 - **Bounded results** (`src/provider/tiny-guard.ts`): a turn's reads and passing commands share an
   eighth of the window (`readChars()`). A failing command gets a sixth (`turnChars()`) and keeps its
   first and last lines.
-- **Repeated reads and calls** (`sameRuns`, `readRepeatCount`): a read already shown unchanged is
-  refused once. A call that returned the same output twice is not run a third time. A read mostly
-  covered twice on an unchanged file is refused once (checked against disk by `readMatchesDisk()`).
-  Asked again at once, the call runs.
+- **Repeated reads** (`readRepeatCount`): a read already shown unchanged is refused once. A read
+  mostly covered twice on an unchanged file is refused once (checked against disk by
+  `readMatchesDisk()`). Asked again at once, the call runs.
 - **Edits** (`src/provider/file-check.ts`): the parts of an edit that match are applied, and the
   result names the rest. Two slips are mended: a STUB comment worded differently, and an unmatched
   first or last line. A write that starts with one of Warp's notes is refused.

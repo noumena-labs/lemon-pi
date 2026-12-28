@@ -305,38 +305,6 @@ it('runs a small-window pass again when the window cut off its tool call, up to 
   await h.runtime.dispose();
 });
 
-it('tells a small-window request whose context repeats an earlier one of its session exactly which calls it made from there', async () => {
-  const h = harness(declaring), onEvent = vi.fn(), options = { signal: new AbortController().signal, onEvent };
-  h.prepareChat.mockResolvedValue({ inputTokens: 3000, outputTokens: 1, contextWindow: 8192, fits: true });
-  const calling = (command: string) => () => ({ cancel: h.cancel, tokens: (async function* () {})(),
-    response: Promise.resolve({ text: '', thinking: '', toolCalls: [{ id: command, name: 'bash', arguments: { command } }], finishReason: 'tool_use', usage: { outputTokens: 40 } }) });
-  const turn = (id: string, thinking: string): WarpRequest['messages'] => [
-    { role: 'assistant', content: [{ type: 'thinking', thinking }, { type: 'toolCall', id, name: 'read', arguments: { path: '_smoke.js' } }] },
-    { role: 'toolResult', toolCallId: id, toolName: 'read', content: [{ type: 'text', text: '  };' }], isError: false }];
-  const looping: WarpRequest = { ...request, tools: [read], sessionId: 'session-1', messages: [...request.messages, ...turn('call-a', 'Check the stub.')] };
-  // Call ids are random and reasoning is sampled: a context that differs only in those is the same one.
-  const again: WarpRequest = { ...looping, messages: [...request.messages, ...turn('call-b', 'Check the stub, probably.')] };
-  const last = (call: number) => (h.chat.mock.calls[call]![0] as { messages: { content: string }[] }).messages.at(-1)!.content;
-  h.chat.mockImplementationOnce(calling("sed -n '28,40p' _smoke.js")).mockImplementationOnce(calling('node -e x')).mockImplementationOnce(calling('mv _smoke.js _smoke.cjs'));
-  await h.runtime.generate(looping, options);
-  expect(last(0)).not.toContain('came up before');
-  // The same context again: the note lists the call made from it, and Pi sees that said.
-  await h.runtime.generate(again, options);
-  expect(last(1)).toMatch(/\n\n\[This exact context came up before in this session, and each step taken from it led back here:\n- bash \{"command":"sed -n '28,40p' _smoke\.js"\}\nRepeating one of them will loop again\. Take a different step toward the task, or stop if it is done\.\]\n\n\[Room for this reply:/);
-  expect(onEvent).toHaveBeenCalledWith({ type: 'thinking', delta: '[Warp: this context repeats an earlier one of this session exactly, so the model is told the step it took from here before.]\n\n' });
-  // Every call made from that context is listed, once each.
-  await h.runtime.generate(looping, options);
-  expect(last(2)).toContain('led back here:\n- bash {"command":"sed -n \'28,40p\' _smoke.js"}\n- bash {"command":"node -e x"}\nRepeating');
-  // Another session, a different context, or a request without a session is not a repeat.
-  const otherResult = { ...looping, messages: looping.messages.map(message => message.role === 'toolResult' ? { ...message, content: [{ type: 'text' as const, text: '  });' }] } : message) };
-  for (const other of [{ ...looping, sessionId: 'session-2' }, otherResult, { ...looping, sessionId: undefined }]) {
-    h.chat.mockClear();
-    await h.runtime.generate(other, options);
-    expect(last(0)).not.toContain('came up before');
-  }
-  await h.runtime.dispose();
-});
-
 it('cuts the largest tool result of a small-window request until a response has a quarter of the window', async () => {
   // The session: a checkpoint kept the read of a 540-line file whole, and the next request outgrew 24,576 tokens.
   const h = harness({ ...declaring, model: { ...declaring.model, contextWindow: 24576 } }), options = { signal: new AbortController().signal, onEvent: vi.fn() };

@@ -167,36 +167,40 @@ export function fitOutput(text: string, chars: number): string {
     ...(tail ? [lines.slice(lines.length - tail).join('\n').slice(-half)] : [])].join('\n');
 }
 
+/** The longest cycle of steps looked for. */
+const longestCycle = 8;
+/** How the refusal of a repeated step starts. The request after it switches reasoning (messages.ts). */
+export const repeatedStep = `${warpMark} not run. This same call`;
+
 /**
- * The latest runs of the call `name(input)` that returned the very same output, with nothing between them or since
- * that could have changed it: no request of the user's, no write or edit that worked, and no other call but one that
- * only reads. `refused` says the call was last answered by a refusal of Warp's and not run.
+ * The cycle a call would start a third time: the last steps since the user's message are the same `steps` calls made
+ * twice in a row, each with the output it had before, and `name(input)` is the first of them. Undefined when there is
+ * none, or when this call was just refused: asked again it runs, since something outside the session may have changed.
  *
- * Decoding is greedy, so a model that reaches the same call from the same output reaches it again: one run made the
- * same shell command 27 times in a row, each with the same output and the same reasoning, while every checkpoint in
- * between changed its context by one more step line (docs/DESIGN.md, "Tiny windows").
+ * Warp decodes calls greedily, so a model that comes back to the same steps with the same outputs takes them again: one
+ * run made the same shell command 27 times in a row.
  */
-export function sameRuns(entries: readonly SessionEntry[], name: string, input: unknown): { times: number; output: string; refused: boolean } {
-  const results = toolResultsMap(entries);
-  const key = JSON.stringify(input), outputs: { text: string; isError: boolean }[] = [];
-  let refused: boolean | undefined;
-  walk: for (let at = entries.length - 1; at >= 0; at--) {
-    const entry = entries[at]!;
-    if (entry.type !== 'message' || entry.message.role === 'toolResult') continue;
-    if (entry.message.role !== 'assistant') break;
-    for (const part of [...entry.message.content].reverse()) {
+export function stepCycle(entries: readonly SessionEntry[], name: string, input: unknown): { steps: number; output: string } | undefined {
+  const results = toolResultsMap(entries), next = JSON.stringify([name, input]);
+  const made: { call: string; output: string; isError: boolean }[] = [];
+  for (const entry of entries) {
+    if (entry.type !== 'message') continue;
+    if (entry.message.role === 'user') made.length = 0;
+    if (entry.message.role !== 'assistant') continue;
+    for (const part of entry.message.content) {
       const result = part.type === 'toolCall' ? results.get(part.id) : undefined;
-      if (part.type !== 'toolCall' || !result) continue;
-      const notRun = result.isError && result.text.startsWith(warpMark);
-      if (part.name === name && JSON.stringify(part.arguments) === key) {
-        refused ??= notRun;
-        if (notRun) continue;
-        if (outputs.length && (outputs[0]!.text !== result.text || outputs[0]!.isError !== result.isError)) break walk;
-        outputs.push(result);
-      } else if (!notRun && !readOnlyTools.has(part.name) && !((part.name === 'write' || part.name === 'edit') && result.isError)) break walk;
+      if (part.type === 'toolCall' && result) made.push({ call: JSON.stringify([part.name, part.arguments]), output: result.text, isError: result.isError });
     }
   }
-  return { times: outputs.length, output: outputs[0]?.text ?? '', refused: refused ?? false };
+  const refused = (step: typeof made[number]) => step.isError && step.output.startsWith(repeatedStep);
+  const last = made.at(-1);
+  if (last && refused(last) && last.call === next) return undefined;
+  const ran = made.filter(step => !refused(step)), same = (a: typeof made[number], b: typeof made[number]) => a.call === b.call && a.output === b.output;
+  for (let steps = 1; steps <= longestCycle && steps * 2 <= ran.length; steps++) {
+    const round = ran.slice(-steps), before = ran.slice(-steps * 2, -steps);
+    if (round[0]!.call === next && round.every((step, at) => same(step, before[at]!))) return { steps, output: round[0]!.output };
+  }
+  return undefined;
 }
 
 /**
@@ -283,9 +287,9 @@ export function readRepeatCount(entries: readonly SessionEntry[], file: string, 
 }
 
 /**
- * For tiny-window (and escalated 16K–32K) Warp models: bounds each turn's results, refuses a read of lines already
- * in the request, refuses once a call that has just returned the same output twice (or a read whose every line was
- * already read twice since anything changed), and refuses code that copies a Warp note.
+ * For every Warp model: refuses a call that starts the same steps a third time. For tiny-window (and escalated
+ * 16K–32K) models also: bounds each turn's results, refuses a read of lines already in the request, refuses once a
+ * read whose every line was already read twice since anything changed, and refuses code that copies a Warp note.
  */
 export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: string) => WarpModel | undefined): void {
   const guarded = (ctx: { model?: { provider: string; id: string }; sessionManager?: { getBranch(): SessionEntry[] } }) => {
@@ -306,6 +310,8 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
   pi.on('session_start', () => { spent = 0; refused.length = 0; });
   pi.on('turn_start', () => { spent = 0; });
   pi.on('tool_call', (event, ctx) => {
+    const cycle = ctx.model?.provider === 'warp' && model(ctx.model.id) ? stepCycle(ctx.sessionManager.getBranch(), event.toolName, event.input) : undefined;
+    if (cycle) return { block: true, reason: `${repeatedStep} ${cycle.steps === 1 ? 'ran 2 times in a row and returned the same output each time.' : `starts the same ${cycle.steps} steps again: they ran 2 times in a row, each with the same output.`} ${cycle.output.trim() ? `The output:\n${fitOutput(cycle.output, quotedOutput)}\nAct on it, or take a different step.` : 'It printed nothing. Take a different step.'}]` };
     const configured = guarded(ctx);
     if (!configured) return;
     if (event.toolName === 'write' || event.toolName === 'edit') {
@@ -317,10 +323,6 @@ export function registerTinyGuards(pi: Pick<ExtensionAPI, 'on'>, model: (id: str
       return;
     }
     const branch = ctx.sessionManager.getBranch();
-    // The same call with the same output twice and nothing changed: it is not run a third time, and the refusal holds
-    // that output. Asked again right after, it runs, since something outside the session may have changed.
-    const runs = sameRuns(branch, event.toolName, event.input);
-    if (runs.times >= sameOutputs && !runs.refused) return { block: true, reason: `${warpMark} not run. This same call ran ${runs.times} times and returned the same output each time, and no step of yours has changed anything in between or since. ${runs.output.trim() ? `The output:\n${fitOutput(runs.output, quotedOutput)}\nAct on it, or take a different step.]` : 'It printed nothing. Take a different step.]'}` };
     // Pure `sed -n 'A,Bp' file` shell commands are range reads: enforce the same repeat-read guard so refused `read`
     // loops cannot bypass it by switching to shifted `sed -n` slices of the same unchanged file.
     if (isShell(event.toolName)) {
