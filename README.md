@@ -22,7 +22,7 @@ Before a download, lemon-pi checks that your GPU can run the model.
 
 You also need:
 
-- Pi 1.x on Node.js 22.19 or newer.
+- Pi 1.8 or newer (`pi update self` updates it), on Node.js 22.19 or newer.
 - Disk space for models: about 12.5 GB for the current Qwen build.
 - On Windows and Linux, the CUDA 13 libraries. The install downloads them once (about 400 MB) into
   `~/.sipp/cuda`, unless a CUDA 13 toolkit is installed. CUDA 12 or older does not work.

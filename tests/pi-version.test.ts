@@ -13,15 +13,15 @@ async function fakePi(root: string, version: string, name = '@earendil-works/pi-
   return path.join(pkg, 'dist', 'cli.js');
 }
 
-const modernApi = { registerProvider() {}, registerVirtualModel() {} };
+const modernApi = { registerProvider() {}, appendUsage() {} };
 const oldApi = { registerProvider() {} };
 
-it('accepts Pi 1.0.0 and newer', () => {
-  for (const version of ['1.0.0', '1.0.4', '1.5.2', '2.0.0', '1.0.0-rc.1', 'v1.2.3', 'dev']) expect(piVersionProblem(version)).toBeUndefined();
+it('accepts Pi 1.8.0 and newer', () => {
+  for (const version of ['1.8.0', '1.8.4', '1.12.0', '2.0.0', '1.8.0-rc.1', 'v1.9.1', 'dev']) expect(piVersionProblem(version)).toBeUndefined();
 });
 
 it('tells an older Pi to upgrade, naming both versions', () => {
-  for (const version of ['0.99.2', '0.80.10', '0.74.2', '0.0.0']) {
+  for (const version of ['1.7.0', '1.0.0', '0.99.2', '0.80.10']) {
     const problem = piVersionProblem(version);
     expect(problem).toContain(`this is Pi ${version}`);
     expect(problem).toContain(`Pi ${MIN_PI_VERSION} or newer`);
@@ -45,7 +45,7 @@ it('judges the running Pi by its version, even when its API looks current', asyn
   const root = await mkdtemp(path.join(tmpdir(), 'lemon-pi-version-'));
   try {
     expect(hostPiProblem(modernApi, await fakePi(path.join(root, 'a'), '0.99.2'))).toContain('this is Pi 0.99.2');
-    expect(hostPiProblem(oldApi, await fakePi(path.join(root, 'b'), '1.5.2'))).toBeUndefined();
+    expect(hostPiProblem(oldApi, await fakePi(path.join(root, 'b'), '1.8.0'))).toBeUndefined();
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 

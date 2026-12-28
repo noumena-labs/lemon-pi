@@ -50,8 +50,8 @@ it.each(['manual', 'threshold', 'overflow'] as const)('uses stock Pi %s compacti
     summary: 'Old checkpoint', fromHook: true, details: { readFiles: ['old.ts'], modifiedFiles: ['changed.ts'] } }];
   const result = await h.run();
   expect(result?.compaction).toMatchObject({ firstKeptEntryId: 'kept', tokensBefore: 11032, details: { readFiles: ['new.ts', 'old.ts'], modifiedFiles: ['changed.ts'] } });
-  // Pi bounds a summary by its reserve; a normal turn is bounded by the window alone.
-  expect(h.runtime.requests[0]).toMatchObject({ maxTokens: 7168, thinking: undefined, tools: [] });
+  // Like a normal turn, a summary is bounded by the window alone.
+  expect(h.runtime.requests[0]).toMatchObject({ maxTokens: undefined, thinking: undefined, tools: [] });
   expect(h.runtime.requests[0]?.systemPrompt).toContain('4000 characters');
   await h.saved();
   await h.normal();
@@ -80,7 +80,6 @@ it('retries a token-cap stop once and accepts a complete retry beyond the shorte
   expect((await h.run())?.compaction?.summary).toContain(checkpoint);
   expect(runtime.requests).toHaveLength(2);
   expect(runtime.requests[1]?.systemPrompt).toContain('2000 characters');
-  expect(runtime.requests.map(r => r.maxTokens)).toEqual([7168, 7168]);
   expect(h.abort).not.toHaveBeenCalled();
 });
 
@@ -239,7 +238,6 @@ it('divides the prose target across history and turn prefix, applying instructio
   expect((await h.run())?.compaction?.summary).toContain('Turn Context');
   expect(h.runtime.requests).toHaveLength(2);
   expect(h.runtime.requests.every(r => r.systemPrompt?.includes('2000 characters'))).toBe(true);
-  expect(h.runtime.requests.map(r => r.maxTokens)).toEqual([7168, 4480]);
 });
 
 it('leaves other active models to their own compaction policy', async () => {
