@@ -103,8 +103,8 @@ An overflow costs one tokenization, and no error reloads the model, so compact-a
 
 **Responses** have no limit of their own. Each turn measures its input with `prepareChat` and runs
 with the room left as `maxTokens`. An input that alone overflows still asks for one token, so Sipp's
-overflow error reaches Pi. Warp does not detect repetition, so a loop runs until the window is full
-(Esc stops it).
+overflow error reaches Pi. Reasoning that repeats itself is stopped (see below); a loop in the answer
+itself runs until the window is full (Esc stops it).
 
 **Compaction settings** are scaled to the window in Pi's `settings.json` by `compactionSettings()` in
 `src/provider/models.ts`. Above 16,384 tokens:
@@ -135,6 +135,16 @@ context, but keeps the goal, work in progress, blockers and next steps. If compa
 a tool call, an error), the history is kept, the run stops, and a gate blocks generation until
 `/compact` succeeds or a new session starts.
 
+### Reasoning that does not end
+
+Sampled reasoning can fall into a loop, and a reply cut off while thinking takes no step. In a
+request with tools, `complete()` in `src/runtime/sipp-warp.ts` stops reasoning that repeats itself
+(`src/runtime/repeated-lines.ts`: five lines in a row, each written three times) or passes a third of
+the room. The reasoning before the repeat goes on the last message, and a second run without
+reasoning, or at a lower level where it cannot be off, acts on it. A message alone does not help: the
+same reasoning leads back into the loop. Pi stores one reply without the repeat. The second run
+prefills the prompt again where the model has recurrent layers.
+
 ### Small windows
 
 In 32,768 tokens or less (`smallWindow()` in `src/provider/small-window.ts`), one reply can fill the
@@ -147,8 +157,8 @@ window, and Pi's stock recovery then stops the task. For requests with tools, th
 - **Replay cuts:** the largest replayed texts are cut in the middle with a `[Warp: …]` line, earlier
   reasoning and old call arguments first, until a reply has three eighths of the window (tool
   results only until a quarter). Tiny windows are never cut.
-- **Passes:** up to three runs per response. Reasoning past a third of the room is stopped and
-  handed to a run without reasoning. A run whose call the window cut off (`lostCall()`) runs again,
+- **Passes:** up to three runs per response. Reasoning is stopped as above and handed to a
+  run without reasoning. A run whose call the window cut off (`lostCall()`) runs again,
   asking for a part half the size.
 - **Repeats:** when a context comes back, the model is told which calls it already made from it.
 

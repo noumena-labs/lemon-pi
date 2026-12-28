@@ -31,6 +31,10 @@ describe('Pi stream contract', () => {
     expect(state.current).toBeUndefined();
     expect(state.last).toMatchObject({ status: 'stop', usage: { inputTokens: 12, outputTokens: 3 } });
   });
+  it('stores reasoning without a repeat the runtime took back', async () => {
+    const { result } = await collect(setup(new FakeRuntime([{ type: 'thinking', delta: 'Plan. Again. Again.' }, { type: 'thinking-cut', chars: 14 }, { type: 'thinking', delta: ' [Warp: stopped]' }, { type: 'text', delta: 'Done' }])).run());
+    expect(result.content).toEqual([{ type: 'thinking', thinking: 'Plan. [Warp: stopped]' }, { type: 'text', text: 'Done' }]);
+  });
   it('keeps native decode speed distinct from Pi request wall speed', async () => {
     const nativeStats = { inputTokens: 8, outputTokens: 4, cacheHits: 0, prefillTokens: 8,
       ttftMs: 20, e2eMs: 80, decodeTokensPerSecond: 70, decodeWindows: 1 };

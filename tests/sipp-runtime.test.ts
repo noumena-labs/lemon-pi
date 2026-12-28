@@ -192,9 +192,9 @@ it('stops reasoning at a third of a small window\'s room and acts on it in a pas
   const h = harness(declaring), onEvent = vi.fn(), options = { signal: new AbortController().signal, onEvent };
   h.prepareChat.mockResolvedValue({ inputTokens: 2864, outputTokens: 1, contextWindow: 8192, fits: true });
   // The room is 5,328 tokens (tiny window: 2.4 chars/token), so reasoning stops at 1,776 tokens (4,262 characters).
-  const chunk = 'Plan the parser, the tokens and the particles.\n'.repeat(20);
-  h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () { for (let i = 0; i < 20; i++) yield { kind: 'thinking', text: chunk }; })(),
-    response: Promise.resolve({ text: '', thinking: chunk.repeat(20), finishReason: 'cancelled', usage: { outputTokens: 4000 } }) }));
+  const chunks = Array.from({ length: 20 }, (_, i) => Array.from({ length: 20 }, (_, line) => `Plan part ${String(i * 20 + line).padStart(3, '0')} of the parser and tokens.\n`).join(''));
+  h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () { for (const text of chunks) yield { kind: 'thinking', text }; })(),
+    response: Promise.resolve({ text: '', thinking: chunks.join(''), finishReason: 'cancelled', usage: { outputTokens: 4000 } }) }));
   const write = { id: 'call-1', name: 'read', arguments: { path: 'index.html' } };
   h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () {})(),
     response: Promise.resolve({ text: '', thinking: '', toolCalls: [write], finishReason: 'tool_use', usage: { outputTokens: 900 } }) }));
@@ -207,7 +207,7 @@ it('stops reasoning at a third of a small window\'s room and acts on it in a pas
   expect(second.reasoning).toBe(false);
   const streamed = onEvent.mock.calls.filter(([event]) => event.type === 'thinking').map(([event]) => event.delta as string);
   const kept = streamed.slice(0, -1).join('');
-  expect(kept.length).toBeGreaterThanOrEqual(4262); expect(kept.length).toBeLessThan(4262 + chunk.length);
+  expect(kept.length).toBeGreaterThanOrEqual(4262); expect(kept.length).toBeLessThan(4262 + chunks[0]!.length);
   expect(streamed.at(-1)).toContain('[Warp: reasoning stopped at about 1,776 tokens, a third of the room this 8,192-token window leaves');
   expect(second.messages.at(-1)!.content).toBe(`again\n\n[Your reasoning for this response so far, stopped to leave room for the answer. Act on it now, without reasoning again:\n<reasoning>\n${kept}\n</reasoning>]\n\n`
     + '[Room for this reply: about 5,328 tokens; keep each tool call under about 2,664 tokens (about 200 lines). A call cut off at the limit is lost whole.]');
@@ -215,6 +215,35 @@ it('stops reasoning at a third of a small window\'s room and acts on it in a pas
   // Reasoning that finishes within its budget, and a request without reasoning, take one pass.
   h.chat.mockClear();
   await h.runtime.generate({ ...request, tools: [read] }, options);
+  expect(h.chat).toHaveBeenCalledTimes(1);
+  await h.runtime.dispose();
+});
+
+it('stops reasoning that repeats itself in a large window and acts on what came before the repeat', async () => {
+  const h = harness({ ...declaring, model: { ...declaring.model, contextWindow: 65536 } }), onEvent = vi.fn(), options = { signal: new AbortController().signal, onEvent };
+  h.prepareChat.mockResolvedValue({ inputTokens: 5536, outputTokens: 1, contextWindow: 65536, fits: true });
+  const stream = (thinking: string) => ({ cancel: h.cancel, tokens: (async function* () { for (const text of thinking.match(/[^]{1,50}/g)!) yield { kind: 'thinking', text }; })(),
+    response: Promise.resolve({ text: '', thinking, finishReason: 'stop', usage: { outputTokens: 4000 } }) });
+  const block = Array.from({ length: 6 }, (_, i) => `Then I would check part ${i} of the parser.\n`).join('');
+  // The loop's fifth line also came up before it: the reasoning is not cut back to there.
+  const start = `Read the file first.\n${block.split('\n')[4]}\nThen decide how to split the work.\n`;
+  h.chat.mockImplementationOnce(() => stream(`${start}${block.repeat(20)}`));
+  const call = { id: 'call-1', name: 'read', arguments: { path: 'index.html' } };
+  h.chat.mockImplementationOnce(() => ({ cancel: h.cancel, tokens: (async function* () {})(),
+    response: Promise.resolve({ text: '', thinking: '', toolCalls: [call], finishReason: 'tool_use', usage: { outputTokens: 900 } }) }));
+  expect((await h.runtime.generate({ ...request, tools: [read], thinking: 'high' }, options)).stopReason).toBe('toolUse');
+  expect(h.cancel).toHaveBeenCalledWith('caller_cancelled');
+  const second = h.chat.mock.calls[1]![0] as { reasoning?: boolean; messages: { content: string }[] };
+  expect(second.reasoning).toBe(false);
+  // Five repeated lines in a row are a loop; the reasoning is kept to where the last new one of them was first written.
+  const sound = `${start}${block.split('\n').slice(0, 4).join('\n')}\n`;
+  expect(second.messages.at(-1)!.content).toBe(`again\n\n[Your reasoning for this response so far, stopped to leave room for the answer. Act on it now, without reasoning again:\n<reasoning>\n${sound}\n</reasoning>]`);
+  const streamed = onEvent.mock.calls.map(([event]) => event).filter(event => event.type === 'thinking').slice(0, -1).map(event => event.delta).join('');
+  expect(onEvent).toHaveBeenCalledWith({ type: 'thinking-cut', chars: streamed.length - sound.length });
+  // Lines that differ, and one line that comes back alone, are sound reasoning.
+  h.chat.mockClear();
+  h.chat.mockImplementationOnce(() => stream(Array.from({ length: 60 }, (_, i) => `Step ${i} looks at another part.\nSo the next thing to check is:\n`).join('')));
+  await h.runtime.generate({ ...request, tools: [read], thinking: 'high' }, options);
   expect(h.chat).toHaveBeenCalledTimes(1);
   await h.runtime.dispose();
 });
