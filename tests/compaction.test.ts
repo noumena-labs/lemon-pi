@@ -163,22 +163,17 @@ it.each([19456, 65536])('keeps a cut-off checkpoint to its last complete line in
   const h = harness(runtime, true, { ...model, contextWindow });
   const summary = (await h.run())?.compaction?.summary;
   expect(runtime.requests).toHaveLength(1);
-  expect(summary).toContain('[This checkpoint was cut off at its output limit]\n\n## Goal\nBuild wordfreq.html.\n\n## Next Steps\n1. Write part 7.\n\n<read-files>');
+  expect(summary).toContain('## Goal\nBuild wordfreq.html.\n\n## Next Steps\n1. Write part 7.\n\n[… the rest of this checkpoint was cut off at its output limit]');
   expect(summary).not.toContain('`freeze');
   expect(h.abort).not.toHaveBeenCalled();
   expect(h.notify).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('cut off at its output limit'), 'warning');
 });
 
-it('takes the sections a cut-off checkpoint did not reach from the one before it', async () => {
-  const start = '## Goal\nBuild it.\n\n## Progress\n### Done\n- [x] Part 1.';
-  const rest = '### In Progress\n- [ ] Part 2.\n\n### Blocked\n- None.\n\n## Key Decisions\n- One file.\n\n## Next Steps\n1. Write part 2.\n\n## Critical Context\n- Port 80.';
-  // Repeats Done until the limit; the second one stops right after the next heading.
-  for (const written of [`${start}\n${'- [x] Part 2.\n'.repeat(500)}- [x] Pa`, `${start}\n- [x] Part 2.\n\n### In Progress\n- [ ] Pa`]) {
-    const h = harness(new FakeRuntime([{ type: 'text', delta: written }], { stopReason: 'length' }));
-    h.event.preparation.previousSummary = `${start}\n\n${rest}\n\n---\n\n**Turn Context (split turn):**\n\n## Original Request\nOld request.\n\n<read-files>\nold.ts\n</read-files>`;
-    expect((await h.run())?.compaction?.summary).toBe('[This checkpoint was cut off at its output limit]\n[From "### In Progress" on, this is the checkpoint before it and may be out of date]\n\n'
-      + `${start}\n- [x] Part 2.\n\n${rest}\n\n<read-files>\nnew.ts\n</read-files>`);
-  }
+it('ends a cut-off checkpoint with the marker when it is trimmed too', async () => {
+  const long = ['## Goal', 'Build it.', '## Critical Context', ...Array.from({ length: 2000 }, (_, i) => `- Fact ${i}.`), '- Fa'].join('\n');
+  const summary = (await harness(new FakeRuntime([{ type: 'text', delta: long }], { stopReason: 'length' })).run())?.compaction?.summary;
+  expect(summary).toContain('items cut to fit the 19,456-token window]');
+  expect(summary).toMatch(/- Fact \d+\.\n\n\[… the rest of this checkpoint was cut off at its output limit\]\n\n<read-files>/);
 });
 
 it.each(['length', 'empty', 'error', 'tool'] as const)('stops after %s failure, gates normal generation, and allows manual recovery', async failure => {
