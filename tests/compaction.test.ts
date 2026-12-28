@@ -66,6 +66,12 @@ it('leaves mandatory thinking at its native policy', async () => {
   expect(h.runtime.requests[0]).toMatchObject({ thinking: 'high', maxTokens: undefined });
 });
 
+it('limits the summary of a model that has no thinking', async () => {
+  const h = harness(undefined, false, { ...model, capabilities: { ...model.capabilities, thinking: false } });
+  await h.run();
+  expect(h.runtime.requests[0]).toMatchObject({ thinking: undefined, maxTokens: 0.8 * h.event.preparation.settings.reserveTokens });
+});
+
 it('trims a small window\'s checkpoint to an eighth of the window, oldest completed items and decisions first', () => {
   const items = (name: string, n: number) => Array.from({ length: n }, (_, i) => `- ${name} ${String(i + 1).padStart(2, '0')}: ${'detail '.repeat(13)}`);
   const checkpoint = ['## Goal', 'Build wordfreq.html in parts.', '', '## Constraints & Preferences', ...items('constraint', 4), '', '## Progress', '### Done', ...items('done', 12),
@@ -97,6 +103,11 @@ it('keeps a repeated item once, before it drops any other item', () => {
   const repeated = checkpoint([...once, ...once, ...once]);
   expect(fitCheckpoint(repeated, repeated.length, 65536)).toBe(checkpoint(once));
   expect(fitCheckpoint(repeated, checkpoint(once).length, 65536)).toBe(checkpoint(once));
+});
+
+it('keeps the repeated lines of code in a summary', () => {
+  const code = ['## Critical Context', '- The parser:', '```js', 'function a() {', '}', 'function b() {', '}', '```', '- Its output:', '```', '- 1', '- 1', '```', 'exit 0', 'exit 0'].join('\n');
+  expect(fitCheckpoint(code, code.length, 65536)).toBe(code);
 });
 
 it('trims a small window\'s summary before Pi saves it', async () => {

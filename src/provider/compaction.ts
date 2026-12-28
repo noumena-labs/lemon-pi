@@ -76,12 +76,15 @@ const trimmed: readonly { heading: string; keep: number; from: 'oldest' | 'last'
 export function fitCheckpoint(text: string, chars: number, window: number): string {
   const lines = text.split('\n');
   const sections: { heading: string; at: number; items: number[][] }[] = [];
+  let fenced = false;
   lines.forEach((line, at) => {
-    if (/^#{2,3} /.test(line)) sections.push({ heading: line.trim(), at, items: [] });
+    const code = fenced || line.startsWith('```');
+    if (line.startsWith('```')) fenced = !fenced;
+    if (!code && /^#{2,3} /.test(line)) sections.push({ heading: line.trim(), at, items: [] });
     else if (sections.length && line.trim()) {
       const items = sections.at(-1)!.items;
-      // An indented line continues the item above it.
-      if (/^\s/.test(line) && items.length) items.at(-1)!.push(at); else items.push([at]);
+      // An indented line or a code block continues the item above it.
+      if ((code || /^\s/.test(line)) && items.length) items.at(-1)!.push(at); else items.push([at]);
     }
   });
   if (!sections.length) return text;
@@ -89,12 +92,12 @@ export function fitCheckpoint(text: string, chars: number, window: number): stri
   const marker = (items: number) => `- [… ${items.toLocaleString('en-US')} ${items === 1 ? 'item' : 'items'} cut to fit the ${window.toLocaleString('en-US')}-token window]`;
   const markers = () => [...cut.values()].reduce((sum, items) => sum + marker(items).length + 1, 0);
   let length = text.length;
-  // A summary that repeats itself keeps each item once.
+  // A summary that repeats itself keeps each list item once. Other lines, such as program output, may repeat.
   for (const section of sections) {
     const seen = new Set<string>();
     for (const item of section.items) {
       const key = item.map(at => lines[at]!.trim()).join('\n');
-      if (!seen.has(key)) { seen.add(key); continue; }
+      if (!/^([-*]|\d+\.) /.test(key) || !seen.has(key)) { seen.add(key); continue; }
       for (const at of item) { dropped.add(at); length -= lines[at]!.length + 1; }
     }
   }
@@ -183,7 +186,7 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on' | 'getActiveT
       const parts = preparation.isSplitTurn && preparation.turnPrefixMessages.length > 0 && preparation.messagesToSummarize.length > 0 ? 2 : 1;
       const share = Math.floor(Math.max(0, checkpointChars(model.contextWindow) - state.length) / parts);
       const target = Math.max(1, Math.floor(Math.min(4000, responseReserve(model.contextWindow)) / parts));
-      const switchable = model.capabilities.thinkingSwitchable;
+      const withoutThinking = !model.capabilities.thinking || model.capabilities.thinkingSwitchable;
       const instructions = `Aim for ${target} characters of summary prose; prioritize a complete checkpoint over exact length. Preserve the task, constraints, verified findings, unresolved work, and next actions. Consolidate repeated material and superseded details; do not reproduce source files or repeated file inventories. File-operation lists are appended separately.${small ? smallInstructions : ''}`;
       const stream: StreamFn = async (piModel, context, options) => {
         event.signal.throwIfAborted();
@@ -192,7 +195,7 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on' | 'getActiveT
         const response = await integration.streamCompaction(piModel, {
           ...context, messages: [...context.messages, { role: 'system', content: instructions, timestamp: Date.now() }],
         }, { ...options, signal: event.signal, toolChoice: 'none',
-          ...(switchable ? { reasoning: undefined, maxTokens: Math.max(1, Math.floor(preparation.settings.reserveTokens * summaryShare)) } : {}) }).result();
+          ...(withoutThinking ? { reasoning: undefined, maxTokens: Math.max(1, Math.floor(preparation.settings.reserveTokens * summaryShare)) } : {}) }).result();
         event.signal.throwIfAborted();
         if (response.stopReason === 'aborted') throw new Error('Summary generation aborted');
         if (response.stopReason === 'error') throw new Error(response.errorMessage ?? 'Summary generation failed');
@@ -208,7 +211,7 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on' | 'getActiveT
         return events;
       };
       const result = await compact(preparation, ctx.model, undefined, undefined, event.customInstructions,
-        event.signal, switchable ? 'off' : ctx.thinkingLevel, stream);
+        event.signal, withoutThinking ? 'off' : ctx.thinkingLevel, stream);
       event.signal.throwIfAborted();
       return { compaction: { ...result, summary: result.summary + state } };
     } catch (error) {
