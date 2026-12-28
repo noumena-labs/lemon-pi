@@ -7,6 +7,7 @@ import { namedEffort } from './uma.js';
 import { createClient, gpuInfo, loadSipp, memoryBreakdown, sessionFixes, warpRuntimeConfig, type GpuInfo, type SippNative } from './sipp.js';
 import { assertWeightsFit } from './fitting.js';
 import { diagnosticTrace } from '../telemetry/trace.js';
+import { RepeatedLines } from './repeated-lines.js';
 import { charsPerToken, lostCall, reducedReasoning, smallWindow, tinyCharsPerToken, tinyWindow } from '../provider/small-window.js';
 export type SippModule = Pick<SippNative, 'SippClient' | 'Endpoint' | 'getActiveBackend' | 'backendObservabilityJson'>;
 /** What a runtime reports to its owner: the window a load fitted, when it was pending or its fitted window no longer fits. */
@@ -59,6 +60,13 @@ function lostNote(lost: number, tokens: number): string {
     : `Your previous attempt at this response was cut off after ${count(tokens)} output tokens while writing a tool call that did not fit, and the call was lost.`;
   return `[${attempts} Write less in one call this time: an outline with STUB lines, or one part now and the rest left as STUB lines. Put what you planned for each part you leave into its STUB line: what stays only in your reasoning is lost.]`;
 }
+/** The reasoning a stopped pass leaves the next, which acts on it. */
+const reasoningNote = (reasoning: string) => `[Your reasoning for this response so far, stopped to leave room for the answer. Act on it now, without reasoning again:\n<reasoning>\n${reasoning}\n</reasoning>]`;
+/** The chat with `notes` on its final user or tool message. */
+function withNotes<T extends { messages: ChatMessage[] }>(input: T, notes: readonly string[]): T {
+  const last = input.messages.at(-1)!;
+  return { ...input, messages: [...input.messages.slice(0, -1), { ...last, content: `${last.content}\n\n${notes.join('\n\n')}` }] };
+}
 /** Characters in a typical line of code, to state a part's size in lines. */
 const lineChars = 40;
 /**
@@ -69,18 +77,17 @@ const lineChars = 40;
  * prompt; Pi never stores them, so the requests that extend this one send them again (`continuing`).
  */
 function withOutputLimit<T extends { messages: ChatMessage[] }>(input: T, room: number, window: number, carried: Carried = {}): T {
-  const last = input.messages.at(-1)!;
   // Each lost call halves the part asked for, so a pass after one differs from the last and asks for less.
   const part = Math.max(1, Math.floor(room / 2 ** (1 + (carried.lost ?? 0)))), lines = Math.max(1, Math.round(part * charsPerToken / lineChars));
   const notes = [
     ...(carried.tried?.length ? [`[This exact context came up before in this session, and each step taken from it led back here:\n${carried.tried.map(call => `- ${call}`).join('\n')}\nRepeating one of them will loop again. Take a different step toward the task, or stop if it is done.]`] : []),
-    ...(carried.reasoning ? [`[Your reasoning for this response so far, stopped to leave room for the answer. Act on it now, without reasoning again:\n<reasoning>\n${carried.reasoning}\n</reasoning>]`] : []),
+    ...(carried.reasoning ? [reasoningNote(carried.reasoning)] : []),
     ...(carried.lostTokens ? [lostNote(carried.lost ?? 1, carried.lostTokens)] : []),
     tinyWindow(window)
       ? `[Room for this reply: about ${count(room)} tokens; keep each tool call under about ${count(part)} tokens (about ${count(lines)} lines). A call cut off at the limit is lost whole.]`
       : `[Output limit: this response has room for about ${count(room)} tokens (about ${count(room * charsPerToken)} characters), counting reasoning and tool-call arguments. A tool call cut off at the limit is lost entirely, so keep each call under about ${count(part)} tokens (about ${count(lines)} lines of code). For a larger file, first write its outline: every declaration, and each function or section as one line marked STUB that says what it must do; then replace the STUB lines with the real content, one or two per edit.]`,
   ];
-  return { ...input, messages: [...input.messages.slice(0, -1), { ...last, content: `${last.content}\n\n${notes.join('\n\n')}` }] };
+  return withNotes(input, notes);
 }
 /** The share of a small window a response needs to work in at all: a quarter. */
 const smallWindowShare = 4;
@@ -142,8 +149,10 @@ function withReplayCut<T extends { messages: ChatMessage[] }>(input: T, chars: n
   const messages = input.messages.map((message, at) => at === target.message ? replaced(message, target.path, content.slice(0, start) + marker + content.slice(end)) as ChatMessage : message);
   return { input: { ...input, messages }, cut: { message: target.message, path: target.path, lines, chars: end - start } };
 }
-/** Reasoning a small window's first pass may spend before it must act: a third of its room. */
+/** Reasoning a response's first pass may spend before it must act: a third of its room. */
 const reasoningShare = 3;
+/** What Pi shows where repeated reasoning was stopped. */
+const repeatedNotice = 'this reasoning began to repeat itself, so it was stopped and acted on.';
 /** Passes one small-window response may take: the first, one after its reasoning stops, one after a lost call. */
 const smallWindowPasses = 3;
 /** Contexts a small window remembers the calls of, across sessions, to recognize one that comes back exactly. */
@@ -159,8 +168,8 @@ function contextKey(sessionId: string, messages: readonly ChatMessage[]): string
     calls: toolCalls?.map(call => ({ name: call.name, arguments: call.arguments })) }));
   return createHash('sha256').update(sessionId).update('\0').update(JSON.stringify(acted)).digest('hex');
 }
-/** One Sipp run: Pi's result, the calls it made, and what a small window's next pass needs. */
-interface Pass { result: WarpResult; calls: string[]; thinking: string; reasoningStopped: boolean; lostTokens: number }
+/** One Sipp run: Pi's result, the calls it made, and what the response's next pass needs. `thinking` ends where a repeat began. */
+interface Pass { result: WarpResult; calls: string[]; thinking: string; reasoningStopped: boolean; repeated?: boolean; lostTokens: number }
 export class SippWarpRuntime implements WarpRuntime {
   readonly identity: { engine: string; backend: string };
   private client?: SippClient;
@@ -282,13 +291,24 @@ export class SippWarpRuntime implements WarpRuntime {
       // alone outgrows the window still asks for one token, so Sipp refuses it for Pi's overflow recovery.
       const window = this.configuration!.model.contextWindow;
       const limit = (room: number) => Math.max(1, Math.min(request.maxTokens ?? room, room));
-      const plain = async (chat: typeof input) => {
+      const once = async (chat: typeof input, stopReasoning = false) => {
         const budget = await this.client!.prepareChat(chat, { endpoint: this.endpoint, maxTokens: 1 }); guard();
+        const room = budget.contextWindow - budget.inputTokens;
         this.sent = { history: input.messages, chat };
-        return (await this.complete(chat, limit(budget.contextWindow - budget.inputTokens), request.temperature, guard, onEvent, traceId)).result;
+        return this.complete(chat, limit(room), request.temperature, guard, onEvent, traceId, stopReasoning ? Math.floor(room / reasoningShare) : undefined);
       };
+      const plain = async (chat: typeof input) => (await once(chat)).result;
       const last = input.messages.at(-1)?.role;
-      if (!input.tools || !smallWindow(window) || (last !== 'user' && last !== 'tool')) return await plain(input);
+      if (!input.tools || (last !== 'user' && last !== 'tool')) return await plain(input);
+      const reduced = reducedReasoning(this.capabilities, request.thinking);
+      if (!smallWindow(window)) {
+        // Reasoning that repeats itself, or takes a third of the room, does not end by itself, and the same prompt leads
+        // back into it. It is stopped, and a pass without reasoning acts on what came before the repeat.
+        const first = await once(input, reduced !== undefined);
+        if (!first.reasoningStopped) return first.result;
+        onEvent({ type: 'thinking', delta: `\n\n[Warp: ${first.repeated ? repeatedNotice : 'this reasoning took a third of the room this window leaves, so it was stopped and acted on.'}]\n` });
+        return await plain(withNotes({ ...this.chatInput({ ...request, thinking: reduced!.level }), messages: input.messages }, [reasoningNote(first.thinking)]));
+      }
       // A small window compacts often, and Warp decodes answers and calls greedily: a checkpoint the summarizer cannot
       // add to brings the same context back, and the task loops. A context that comes back exactly is answered with
       // the calls already made from it, so the next step differs.
@@ -330,7 +350,6 @@ export class SippWarpRuntime implements WarpRuntime {
       // third of the room is stopped and handed to a pass that acts on it without reasoning, and a pass whose tool
       // call the window cut off, which Sipp drops, runs again asking for a smaller part. Pi sees one response; its
       // usage is the last pass's, the context that pass ended with.
-      const reduced = reducedReasoning(this.capabilities, request.thinking);
       const reasoningChars = tinyWindow(window) ? tinyCharsPerToken : charsPerToken;
       for (let pass = 0; ; pass++) {
         const canStopReasoning = pass < smallWindowPasses - 1;
@@ -356,7 +375,7 @@ export class SippWarpRuntime implements WarpRuntime {
         } else if (run.thinking) {
           carried.reasoning = (carried.reasoning ? `${carried.reasoning}\n` : '') + run.thinking;
         }
-        onEvent({ type: 'thinking', delta: run.reasoningStopped
+        onEvent({ type: 'thinking', delta: run.repeated ? `\n\n[Warp: ${repeatedNotice}]\n` : run.reasoningStopped
           ? `\n\n[Warp: reasoning stopped at about ${count(reasoningBudget!)} tokens, ${pass === 0 ? 'a third' : 'a sixth'} of the room this ${count(window)}-token window leaves, so the answer fits.]\n`
           : `\n\n[Warp: a tool call of about ${count(run.lostTokens)} tokens did not fit this ${count(window)}-token window and was lost; writing it again in a smaller part.]\n` });
       }
@@ -389,8 +408,8 @@ export class SippWarpRuntime implements WarpRuntime {
     for (const oldest of this.tried.keys()) { if (this.tried.size <= rememberedContexts) break; this.tried.delete(oldest); }
   }
   /**
-   * One Sipp chat run, streamed to Pi as it decodes. With a reasoning budget, reasoning that reaches it before any
-   * answer is stopped there.
+   * One Sipp chat run, streamed to Pi as it decodes. With a reasoning budget, reasoning that reaches it or repeats
+   * itself before any answer is stopped there, and a repeat is taken back from Pi.
    */
   private async complete(input: ReturnType<SippWarpRuntime['chatInput']>, maxTokens: number, temperature: number | undefined, guard: () => void,
     onEvent: Parameters<WarpRuntime['generate']>[1]['onEvent'], traceId: string | undefined, reasoningBudget?: number, reasoningChars = charsPerToken): Promise<Pass> {
@@ -400,21 +419,25 @@ export class SippWarpRuntime implements WarpRuntime {
     this.run = run;
     const response = run.response;
     void response.catch(() => {});
-    let text = '', thinking = '', reasoningStopped = false;
+    let text = '', thinking = '', reasoningStopped = false, sound: number | undefined;
+    const repeats = new RepeatedLines();
     for await (const batch of run.tokens) {
       guard();
       if (batch.kind !== 'text' && batch.kind !== 'thinking') throw new Error(`Unknown Sipp stream kind: ${batch.kind}`);
       if (!batch.text) continue;
       if (batch.kind === 'thinking') { thinking += batch.text; onEvent({ type: 'thinking', delta: batch.text }); }
       else { text += batch.text; onEvent({ type: 'text', delta: batch.text }); }
-      if (reasoningBudget !== undefined && !text && thinking.length >= reasoningBudget * reasoningChars) { reasoningStopped = true; break; }
+      if (reasoningBudget === undefined || text) continue;
+      sound = repeats.add(batch.text);
+      if (sound !== undefined || thinking.length >= reasoningBudget * reasoningChars) { reasoningStopped = true; break; }
     }
     if (reasoningStopped) {
       run.cancel('caller_cancelled');
       const stopped = await response.catch(() => undefined); guard();
-      diagnosticTrace('sipp-response', { ...stopped, endpoint: undefined, reasoningStopped }, traceId);
+      diagnosticTrace('sipp-response', { ...stopped, endpoint: undefined, reasoningStopped, repeated: sound !== undefined }, traceId);
       // A pass that stops its reasoning is always followed by another pass, whose result is the one Pi sees.
-      return { result: { stopReason: 'length', usage: {} }, calls: [], thinking, reasoningStopped, lostTokens: 0 };
+      if (sound !== undefined) onEvent({ type: 'thinking-cut', chars: thinking.length - sound });
+      return { result: { stopReason: 'length', usage: {} }, calls: [], thinking: thinking.slice(0, sound), reasoningStopped, repeated: sound !== undefined, lostTokens: 0 };
     }
     const final = await response; guard();
     diagnosticTrace('sipp-response', { ...final, endpoint: undefined }, traceId);
