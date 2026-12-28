@@ -8,7 +8,7 @@ import { WarpCatalogService, executeWarpCommand } from '../src/provider/commands
 import { registerWarpCatalog } from '../src/provider/management.js';
 import { FakeRuntime } from './fake-runtime.js';
 import { parseRepoSpec, searchModels } from '../src/hub/hf-api.js';
-import { buildName, hostTargets, offeredBuilds, parseCudaCapability, unsupportedHost } from '../src/hub/target.js';
+import { buildName, hostTargets, offeredBuilds, parseNvidiaGpus, unsupportedHost } from '../src/hub/target.js';
 import { fitVerdict, resolvePull } from '../src/hub/pull.js';
 import { readRemoteUmaMetadata } from '../src/hub/remote-uma.js';
 import { downloadFile } from '../src/hub/download.js';
@@ -374,10 +374,22 @@ it('refuses a CUDA file before the download on a PC without a new enough NVIDIA 
   expect(verdict(undefined).level).toBe('ok');
 });
 
-it('reads the best compute capability that nvidia-smi lists', () => {
-  expect(parseCudaCapability('8.6\r\n')).toBe(86);
-  expect(parseCudaCapability('7.5\n12.0\n8.9\n')).toBe(120);
-  expect(parseCudaCapability('[N/A]\n')).toBeUndefined();
+it("reads NVIDIA's GPUs from nvidia-smi, or nothing when a value is missing", () => {
+  const card = { name: 'NVIDIA GeForce RTX 3090', totalBytes: 24576 * 2 ** 20, freeBytes: 22817 * 2 ** 20, cudaCapability: 86 };
+  expect(parseNvidiaGpus('NVIDIA GeForce RTX 3090, 24576, 22817, 8.6\r\n')).toEqual([card]);
+  expect(parseNvidiaGpus('NVIDIA GeForce RTX 3090, 24576, 22817, 8.6\nNVIDIA GeForce RTX 5090, 32607, 32000, 12.0\n')?.map(gpu => gpu.cudaCapability)).toEqual([86, 120]);
+  expect(parseNvidiaGpus('NVIDIA GeForce RTX 3090, 24576, 22817, 8.6\nNVIDIA Card, [N/A], [N/A], 9.0\n')).toBeUndefined();
+  expect(parseNvidiaGpus('')).toBeUndefined();
+});
+
+it('lets other work run while it checks a large metadata section', async () => {
+  // Bytes that are not a tokenizer, but as many: the check of 8 MB may not run in one go.
+  const file = path.join(dir, 'model.uma');
+  await writeFile(file, umaFixture({ checkpoint: 'x'.repeat(8 * 2 ** 20) }));
+  let turns = 0;
+  const count = setInterval(() => { turns++; }, 0);
+  try { await readUmaMetadata(file); } finally { clearInterval(count); }
+  expect(turns).toBeGreaterThan(8);
 });
 
 it.runIf(process.arch === 'x64' && process.platform !== 'darwin')('downloads nothing on a PC without an NVIDIA driver', async () => {

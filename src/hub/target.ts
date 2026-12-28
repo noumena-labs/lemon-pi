@@ -11,7 +11,7 @@ export type HubTarget = 'cuda' | keyof typeof metalBuilds;
 const metalTargets = Object.keys(metalBuilds) as (keyof typeof metalBuilds)[];
 const hubTargets: readonly HubTarget[] = ['cuda', ...metalTargets];
 
-/** `cudaCapability` is what `cudaCapability()` found, for a CUDA file that states what it needs. */
+/** `cudaCapability` is the best NVIDIA GPU's: 0 without one, and absent when it is not known. */
 export interface HostDescription { platform: NodeJS.Platform; arch: string; cpu: string; cudaCapability?: number | undefined }
 
 /** The CPU brand, e.g. `Apple M4 Pro`; macOS reports it through sysctl when Node's CPU list is empty. */
@@ -68,21 +68,27 @@ export function unsupportedHost(host = thisHost()): string | undefined {
   return isAppleSilicon(host) ? `Warp's GPU calculations are not supported on ${host.cpu}` : `Warp has no builds for ${host.platform}/${host.arch}`;
 }
 
-/** The highest compute capability that `nvidia-smi` lists, one `8.6` a line, as the number a file states: 86. */
-export function parseCudaCapability(output: string): number | undefined {
-  const found = [...output.matchAll(/^\s*(\d+)\.(\d)\s*$/gm)].map(([, major, minor]) => Number(major) * 10 + Number(minor));
-  return found.length ? Math.max(...found) : undefined;
+/** One GPU as NVIDIA's driver describes it. `cudaCapability` is the number a file states: 86 for compute capability 8.6. */
+export interface NvidiaGpu { name: string; totalBytes: number; freeBytes: number; cudaCapability: number }
+
+/** The GPUs in the answer of `nvidiaGpus`' query, or none when a line does not state every value. */
+export function parseNvidiaGpus(output: string): NvidiaGpu[] | undefined {
+  const lines = output.split('\n').map(line => line.trim()).filter(Boolean);
+  const gpus = lines.map(line => /^(.+), (\d+), (\d+), (\d+)\.(\d)$/.exec(line)).filter(match => match !== null)
+    .map(([, name, total, free, major, minor]) => ({ name: name!, totalBytes: Number(total) * 2 ** 20, freeBytes: Number(free) * 2 ** 20, cudaCapability: Number(major) * 10 + Number(minor) }));
+  return gpus.length && gpus.length === lines.length ? gpus : undefined;
 }
 
 /**
- * The compute capability of this machine's best NVIDIA GPU: 0 without NVIDIA's driver, which installs `nvidia-smi`, and
- * none when the tool gives no answer. Temporary: Sipp does not report the capability yet.
+ * This machine's NVIDIA GPUs: an empty list without NVIDIA's driver, which installs `nvidia-smi`, and none when the tool
+ * gives no full answer. It runs beside Pi, where loading Sipp to ask holds Pi's screen for up to a second. Temporary:
+ * Sipp does not report the capability yet.
  */
-export async function cudaCapability(): Promise<number | undefined> {
+export async function nvidiaGpus(): Promise<NvidiaGpu[] | undefined> {
   try {
-    const { stdout } = await promisify(execFile)('nvidia-smi', ['--query-gpu=compute_cap', '--format=csv,noheader'], { timeout: 5000, windowsHide: true });
-    return parseCudaCapability(stdout);
-  } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 0 : undefined; }
+    const { stdout } = await promisify(execFile)('nvidia-smi', ['--query-gpu=name,memory.total,memory.free,compute_cap', '--format=csv,noheader,nounits'], { timeout: 5000, windowsHide: true });
+    return parseNvidiaGpus(stdout);
+  } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? [] : undefined; }
 }
 
 /** What a build is called in menus: its file name without the target suffix, e.g. `qwen38-gsq-rco-iq3s-dflash2`. */

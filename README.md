@@ -16,8 +16,8 @@ Run local `.uma` models in [Pi](https://github.com/earendil-works/pi) on your ow
 
 Before a download, lemon-pi checks that your GPU can run the model.
 
-> **Note:** How lemon-pi reads your GPU is temporary. It asks `nvidia-smi` for the generation of an NVIDIA
-> GPU, and takes the generation of a Mac from its chip name. A later version will get both from the Warp
+> **Note:** How lemon-pi reads your GPU is temporary. It asks `nvidia-smi` about an NVIDIA GPU, and
+> takes the generation of a Mac from its chip name. A later version will get both from the Warp
 > engine.
 
 You also need:

@@ -12,7 +12,7 @@ import type { UmaFile } from '../hub/hf-api.js';
 import type { DownloadProgress } from '../hub/download.js';
 import { deleteArtifact, insideModelsDir, listLocalModels, readSidecar } from '../hub/models-dir.js';
 import { downloadingProcess } from '../hub/download.js';
-import { cudaCapability, thisHost } from '../hub/target.js';
+import { hostTargets, nvidiaGpus, thisHost, type NvidiaGpu } from '../hub/target.js';
 import { describeCandidate, fitVerdict, hubText, previewCandidate, pullCandidate, resolvePull } from '../hub/pull.js';
 
 /**
@@ -542,7 +542,8 @@ export interface HubEnvironment {
   choose?(files: UmaFile[]): Promise<UmaFile | undefined>;
   confirm?(message: string): Promise<boolean>;
   progress?(progress: DownloadProgress): void;
-  gpu?(): Promise<GpuInfo | undefined>;
+  /** The GPU a load would use, given what NVIDIA's driver lists. */
+  gpu?(nvidia: NvidiaGpu[] | undefined): Promise<GpuInfo | undefined>;
   signal?: AbortSignal;
 }
 export interface WarpCommandEnvironment {
@@ -740,9 +741,10 @@ async function download(spec: string, rest: string[], service: WarpCatalogServic
     if (!file) throw new Error(`${resolved.repo} has several variants; choose one with /warp hub ${resolved.repo}/<file>:\n${resolved.files.map(entry => `  ${entry.path} (${gib(entry.size)})`).join('\n')}`);
     candidate = resolved.candidate(file);
   }
-  const metadata = await previewCandidate(candidate, hub.signal);
-  const [gpu, capability] = await Promise.all([hub.gpu?.().catch(() => undefined), metadata.cudaCapability === undefined ? undefined : cudaCapability()]);
-  const verdict = fitVerdict(metadata, gpu, { ...thisHost(), cudaCapability: capability });
+  // The GPU is read while the file's metadata arrives.
+  const nvidia = hostTargets().includes('cuda') ? nvidiaGpus() : Promise.resolve(undefined);
+  const [metadata, cards, gpu] = await Promise.all([previewCandidate(candidate, hub.signal), nvidia, nvidia.then(found => hub.gpu?.(found)).catch(() => undefined)]);
+  const verdict = fitVerdict(metadata, gpu, { ...thisHost(), cudaCapability: cards && Math.max(0, ...cards.map(card => card.cudaCapability)) });
   const description = describeCandidate(candidate, metadata, verdict);
   if (verdict.level === 'refuse') throw new Error(description);
   if (hub.confirm && !await hub.confirm(description)) return 'Download cancelled; nothing was downloaded.';
