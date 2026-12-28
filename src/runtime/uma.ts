@@ -48,8 +48,25 @@ async function readUncached(filename: string): Promise<UmaMetadata> {
   } finally { await file.close(); }
 }
 
-/** The bounded, digest-checked metadata reader, over any byte source; the weight arena is never read. */
-export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
+/**
+ * The part of a model interface behind its tokenizer, from the section's last bytes, or nothing when they do not hold
+ * it. A quote inside a JSON string is escaped, so the key cannot match inside one; at another depth the rest does not parse.
+ */
+function modelTail(bytes: Buffer): any {
+  const text = bytes.toString('utf8'), start = text.indexOf(',"generation":{');
+  if (start < 0) return undefined;
+  try {
+    const model = JSON.parse(`{${text.slice(start + 1)}`);
+    return model.serving === undefined ? undefined : model;
+  } catch { return undefined; }
+}
+const tailBytes = 128 * 1024;
+
+/**
+ * The bounded, digest-checked metadata reader, over any byte source; the weight arena is never read. A `preview` leaves
+ * out the tokenizer, nearly all of the metadata's bytes, and so cannot check the digest of the section that holds it.
+ */
+export async function readUmaSource(source: UmaSource, options: { preview?: boolean } = {}): Promise<UmaMetadata> {
   const size = source.size;
   const read = async (offset: number, length: number) => {
     if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 1 || length > limit || offset + length > size) throw new Error('Invalid or oversized UMA metadata range');
@@ -77,7 +94,15 @@ export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
     if (Buffer.from(blake3(bytes)).toString('hex') !== row.blake3) throw new Error(`UMA ${kind} metadata digest mismatch`);
     return JSON.parse(bytes.toString('utf8'));
   };
-  const manifest = await section('manifest'), target = await section('target'), model = await section('model_interface');
+  const modelInterface = async () => {
+    const row = sections.get('model_interface');
+    const tail = options.preview && row?.codec === 'json' && row.len > tailBytes ? modelTail(await read(row.offset + row.len - tailBytes, tailBytes)) : undefined;
+    return tail ?? section('model_interface');
+  };
+  // Together, as each is a round trip when the file is remote. A weight marked sparse is a table that a run reads a few rows
+  // of, so Warp can leave it in system memory.
+  const [manifest, target, model, weightTable] = await Promise.all([section('manifest'), section('target'), modelInterface(),
+    sections.has('weight_table') ? section('weight_table') : []]);
   const text = (value: unknown, field: string): string => { if (typeof value !== 'string' || !value.trim()) throw new Error(`Missing UMA ${field}`); return value; };
   const appleFamily: unknown = target?.apple_family;
   if (appleFamily !== undefined && (!Number.isSafeInteger(appleFamily) || (appleFamily as number) < 1)) throw new Error('Invalid UMA Apple GPU family');
@@ -88,8 +113,6 @@ export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
   // The arena's range comes from the table; its bytes are never read here.
   const weights = sections.get('weights');
   if (!weights) throw new Error('Missing UMA weight arena');
-  // A weight marked sparse is a table that a run reads a few rows of, so Warp can leave it in system memory.
-  const weightTable: unknown = sections.has('weight_table') ? await section('weight_table') : [];
   if (!Array.isArray(weightTable)) throw new Error('Invalid UMA weight table');
   const sparseBytes = weightTable.reduce((total: number, entry) => {
     if (entry?.sparse !== true) return total;

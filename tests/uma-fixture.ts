@@ -1,10 +1,10 @@
 import { blake3 } from '@noble/hashes/blake3.js';
 import { writeFile } from 'node:fs/promises';
-export function umaFixture(overrides: { maximumContext?: number; backend?: string; appleFamily?: number; targetClass?: string; revision?: string; family?: string; build?: string; checkpoint?: string; tools?: boolean; thinking?: boolean; efforts?: string[]; defaultEffort?: string; continues?: boolean; bakedPrompts?: number[]; sampling?: Record<string, number>; tuning?: Record<string, { minimum: number; maximum: number; default: number }>; tuningImplementations?: Array<Record<string, { minimum: number; maximum: number; default: number }>>; servingTuning?: unknown[]; weightBytes?: number; sparseBytes?: number } = {}): Buffer {
+export function umaFixture(overrides: { maximumContext?: number; backend?: string; appleFamily?: number; targetClass?: string; tokenizerBytes?: number; revision?: string; family?: string; build?: string; checkpoint?: string; tools?: boolean; thinking?: boolean; efforts?: string[]; defaultEffort?: string; continues?: boolean; bakedPrompts?: number[]; sampling?: Record<string, number>; tuning?: Record<string, { minimum: number; maximum: number; default: number }>; tuningImplementations?: Array<Record<string, { minimum: number; maximum: number; default: number }>>; servingTuning?: unknown[]; weightBytes?: number; sparseBytes?: number } = {}): Buffer {
   const sections = {
     manifest: { identity: { model_family_id: overrides.family ?? 'fixture-family', model_revision_id: overrides.revision ?? 'registration-fixture', artifact_build_id: overrides.build ?? 'fixture-build', ...(overrides.checkpoint ? { source_checkpoint: { name: overrides.checkpoint, bytes: 4096 } } : {}) } },
     target: { backend: overrides.backend ?? 'cuda', ...(overrides.appleFamily ? { apple_family: overrides.appleFamily } : {}), ...(overrides.targetClass ? { class: overrides.targetClass } : {}) },
-    model_interface: { generation: { max_context: overrides.maximumContext ?? 32768 }, serving: {
+    model_interface: { ...(overrides.tokenizerBytes ? { tokenizer: 'x'.repeat(overrides.tokenizerBytes), chat_template: 'names "generation":{ itself' } : {}), generation: { max_context: overrides.maximumContext ?? 32768 }, serving: {
       template_kwargs: {}, system_prompt: null, sampling: overrides.sampling ?? null,
       ...(overrides.tools ? { tools: { family: 'hermes' } } : {}),
       ...(overrides.thinking ? { thinking: { open: '<think>', close: '</think>', switchable: true,

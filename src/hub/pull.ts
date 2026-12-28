@@ -69,7 +69,7 @@ export function describeCandidate(candidate: PullCandidate, metadata: UmaMetadat
     `${verdict.level === 'ok' ? 'Fits' : verdict.level === 'warn' ? 'Check' : 'Refused'}: ${verdict.message}`].join('\n');
 }
 
-/** Reads the candidate's sealed metadata with range requests: a few megabytes, never the weights. */
+/** Reads the candidate's sealed metadata with a few small range requests. */
 export function previewCandidate(candidate: PullCandidate, signal?: AbortSignal): Promise<UmaMetadata> {
   return readRemoteUmaMetadata(candidate.url, candidate.file.size, signal);
 }
