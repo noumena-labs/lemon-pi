@@ -7,7 +7,7 @@ import path from 'node:path';
  * name and a config, so the provider lemon-pi passes reads as a name and Pi fails reading `streamSimple` of a missing
  * config.
  */
-export const MIN_PI_VERSION = '1.0.0';
+export const MIN_PI_VERSION = '1.8.0';
 
 const PI_PACKAGES = new Set(['@earendil-works/pi-coding-agent', '@mariozechner/pi-coding-agent']);
 const UPGRADE = `Upgrade Pi to ${MIN_PI_VERSION} or newer (run \`pi update self\`), then start it again.`;
@@ -50,12 +50,12 @@ export function hostPiVersion(entry: string | undefined = process.argv[1]): stri
 
 /**
  * Why lemon-pi cannot run on the Pi that loaded it, or undefined when it can. When Pi's version cannot be found, such as
- * in a compiled Pi binary, the extension API tells a Pi older than 0.99 apart; 0.99 itself is let through.
+ * in a compiled Pi binary, `appendUsage` tells: Pi 1.8.0 added it to the extension API.
  */
 export function hostPiProblem(pi: object, entry: string | undefined = process.argv[1]): string | undefined {
   const version = hostPiVersion(entry);
   if (version !== undefined) return piVersionProblem(version);
-  if (typeof (pi as { registerVirtualModel?: unknown }).registerVirtualModel !== 'function') {
+  if (typeof (pi as { appendUsage?: unknown }).appendUsage !== 'function') {
     return `lemon-pi needs Pi ${MIN_PI_VERSION} or newer, and this Pi is older. ${UPGRADE}`;
   }
   return undefined;
