@@ -3,7 +3,7 @@ import type { WarpCapabilities, WarpContent, WarpMessage, WarpRequest } from '..
 import { convertTools } from './tools.js';
 import { leanTools } from './lean-prompt.js';
 import { replayedReasoning } from './small-window.js';
-import { refusedCallIds } from './tiny-guard.js';
+import { refusedCallIds, repeatedStep } from './tiny-guard.js';
 
 // Pi's own wording, so a Warp model reads an omitted image the way Pi's other text-only models do.
 const userImagePlaceholder = '(image omitted: model does not support images)';
@@ -72,11 +72,15 @@ export function convertContext(context: TranscriptContext, model: string, capabi
   if (tools.length && !capabilities.tools) throw new Error('Unsupported capability: runtime does not expose structured tools. This UMA artifact declares no tool-call family ([model] chat in its forge.toml); rebake it with one, or use npm run dev -- --safe-mode for text chat.');
   if (options.reasoning && !capabilities.thinking) throw new Error('Unsupported capability: reasoning');
   if (options.temperature !== undefined && (!Number.isFinite(options.temperature) || options.temperature < 0)) throw new Error('temperature must be finite and nonnegative');
+  // After a refused repeat, the next reply is written with reasoning the other way: the refusal alone leaves the model on
+  // the path that led to the repeat, and it repeats again.
+  const messages = context.messages, answered = messages.slice(messages.map(message => message.role).lastIndexOf('assistant') + 1);
+  const switched = capabilities.thinkingSwitchable && messages.at(-1)?.role === 'toolResult' && answered.some(message =>
+    message.role === 'toolResult' && message.content.some(block => block.type === 'text' && block.text.startsWith(repeatedStep)));
   return {
     // Sipp takes one leading prompt: every system message replayed in order, as Pi does for such models.
     model, systemPrompt: getCurrentSystemPrompt(context.messages) || undefined, messages: convertMessages(context, capabilities, model, leanWindow), tools,
     // Pi sets a limit only for summaries; a turn's response may use whatever the window leaves.
-    maxTokens: options.maxTokens, temperature: options.temperature, thinking: options.reasoning, toolChoice: options.toolChoice,
-    sessionId: options.sessionId,
+    maxTokens: options.maxTokens, temperature: options.temperature, thinking: switched ? (options.reasoning ? undefined : 'medium') : options.reasoning, toolChoice: options.toolChoice,
   };
 }

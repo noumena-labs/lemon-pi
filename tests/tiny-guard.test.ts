@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { actualReadRange, fitOutput, linesThatFit, readChars, readMatchesDisk, readRepeatCount, registerTinyGuards, sameRuns, shellReadRanges, turnChars } from '../src/provider/tiny-guard.js';
+import { actualReadRange, fitOutput, linesThatFit, readChars, readMatchesDisk, readRepeatCount, registerTinyGuards, shellReadRanges, turnChars } from '../src/provider/tiny-guard.js';
 import { model } from './fixtures.js';
 
 type Handler = (event: Record<string, unknown>, ctx: unknown) => { block?: boolean; reason?: string; content?: { type: string; text: string }[] } | undefined;
@@ -146,49 +146,32 @@ it('cuts other tools\' output to the turn\'s share, and refuses code that copies
   await rm(cwd, { recursive: true, force: true });
 });
 
-it('does not run a third time a call that twice returned the same with nothing changed, and runs it when asked again', async () => {
-  const cwd = await mkdtemp(join(tmpdir(), 'warp-guard-'));
-  const g = guards(cwd);
-  const entry = (message: unknown) => ({ type: 'message', message }) as never;
+it('refuses the call that starts the same steps a third time, at every window', async () => {
+  const g = guards('.'), entry = (message: unknown) => ({ type: 'message', message }) as never;
   let calls = 0;
-  const ran = (name: string, args: Record<string, unknown>, text: string, isError = false) => {
+  const ran = (command: string, text: string, isError = false) => {
     const id = `call-${calls++}`;
-    return [entry({ role: 'assistant', content: [{ type: 'toolCall', id, name, arguments: args }] }), entry({ role: 'toolResult', toolCallId: id, toolName: name, content: [{ type: 'text', text }], isError })];
+    return [entry({ role: 'assistant', content: [{ type: 'toolCall', id, name: 'bash', arguments: { command } }] }), entry({ role: 'toolResult', toolCallId: id, toolName: 'bash', content: [{ type: 'text', text }], isError })];
   };
-  const look = { command: 'ls -la traces' }, listing = 'total 0\n-rw-r--r-- 1 me 0 trace.jsonl';
-  const again = () => g.call('bash', { ...look });
-  // A run made 27 turns of this: the same command, the same output, the same reasoning. One earlier run is no loop.
-  const once = [entry({ role: 'user', content: 'Find the trace.' }), ...ran('bash', look, listing)];
-  g.state.entries = once;
-  expect(again()).toBeUndefined();
-  // Twice with the same output, and only a read between: the third is not run, and the refusal holds the output.
-  const twice = [...once, { type: 'compaction' } as never, ...ran('read', { path: 'notes.md' }, 'notes'), ...ran('bash', look, listing)];
-  g.state.entries = twice;
-  const refusal = '[Warp: not run. This same call ran 2 times and returned the same output each time, and no step of yours has changed anything in between or since. The output:\ntotal 0\n-rw-r--r-- 1 me 0 trace.jsonl\nAct on it, or take a different step.]';
-  expect(again()).toEqual({ block: true, reason: refusal });
-  // Another call passes, and so does this one for a larger window.
-  expect(g.call('bash', { command: 'ls -la' })).toBeUndefined(); expect(g.call('bash', { ...look }, 'large')).toBeUndefined();
-  // Asked again right after the refusal it runs: something outside the session may have changed.
-  const refused = [...twice, ...ran('bash', look, refusal, true)];
-  g.state.entries = refused;
-  expect(again()).toBeUndefined();
-  // The same output once more, and the next is refused again with the count.
-  g.state.entries = [...refused, ...ran('bash', look, listing)];
-  expect(again()?.reason).toContain('This same call ran 3 times and returned the same output each time');
-  // A different output ends it: the runs counted are the latest with one output.
-  expect(sameRuns([...twice, ...ran('bash', look, 'total 1')], 'bash', look)).toEqual({ times: 1, output: 'total 1', refused: false });
-  // So does anything that may have changed something: an edit that worked, another command, a request of the user's.
-  // An edit that failed changed nothing.
-  expect(sameRuns([...twice, ...ran('edit', { path: 'a.js' }, 'Could not find the exact text in a.js.', true)], 'bash', look).times).toBe(2);
-  expect(sameRuns([...twice, ...ran('edit', { path: 'a.js' }, 'Successfully replaced 1 block(s) in a.js.')], 'bash', look).times).toBe(0);
-  expect(sameRuns([...twice, ...ran('bash', { command: 'rm traces/trace.jsonl' }, '')], 'bash', look).times).toBe(0);
-  expect(sameRuns([...twice, entry({ role: 'user', content: 'Look again.' })], 'bash', look).times).toBe(0);
-  // A command that failed the same way twice is refused the same way; one that printed nothing says so.
-  g.state.entries = [...ran('bash', { command: 'del a.js' }, 'bash: del: command not found', true), ...ran('bash', { command: 'del a.js' }, 'bash: del: command not found', true)];
-  expect(g.call('bash', { command: 'del a.js' })?.reason).toContain('The output:\nbash: del: command not found\nAct on it');
-  g.state.entries = [...ran('bash', { command: 'true' }, ''), ...ran('bash', { command: 'true' }, '')];
-  expect(g.call('bash', { command: 'true' })?.reason).toBe('[Warp: not run. This same call ran 2 times and returned the same output each time, and no step of yours has changed anything in between or since. It printed nothing. Take a different step.]');
-  await rm(cwd, { recursive: true, force: true });
+  const asked = entry({ role: 'user', content: 'Find the trace.' }), look = ran('ls', 'trace.jsonl'), test = ran('make', 'Error 1', true);
+  const call = (entries: never[], command: string, window = 'large') => { g.state.entries = entries; return g.call('bash', { command }, window); };
+  const refusal = '[Warp: not run. This same call ran 2 times in a row and returned the same output each time. The output:\ntrace.jsonl\nAct on it, or take a different step.]';
+  // One step, across a compaction. A run made 27 of these.
+  const twice = [asked, ...ran('ls', 'trace.jsonl'), { type: 'compaction' } as never, ...look];
+  for (const window of ['tiny', 'small', 'large']) expect(call(twice, 'ls', window)).toEqual({ block: true, reason: refusal });
+  expect(call([asked, ...look], 'ls')).toBeUndefined();
+  expect(call(twice, 'ls -la')).toBeUndefined();
+  // Two steps: the third round is refused at its first call.
+  const rounds = [asked, ...ran('ls', 'trace.jsonl'), ...ran('make', 'Error 1', true), ...look, ...test];
+  expect(call(rounds, 'ls')?.reason).toContain('starts the same 2 steps again');
+  expect(call(rounds, 'make')).toBeUndefined();
+  // Asked again right after the refusal it runs, since something outside the session may have changed; then it is refused again.
+  const refused = [...twice, ...ran('ls', refusal, true)];
+  expect(call(refused, 'ls')).toBeUndefined();
+  expect(call([...refused, ...ran('ls', 'trace.jsonl')], 'ls')?.block).toBe(true);
+  // An output that changed, or a request of the user's, ends the cycle.
+  expect(call([...twice, ...ran('ls', 'other.jsonl')], 'ls')).toBeUndefined();
+  expect(call([...twice, entry({ role: 'user', content: 'Look again.' })], 'ls')).toBeUndefined();
 });
 
 it('catches shifted-offset repeated reads of lines already read twice since the last change, and allows immediate retry', async () => {

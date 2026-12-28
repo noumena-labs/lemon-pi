@@ -14,8 +14,18 @@ describe('context conversion', () => {
     expect(request.messages[1]).toMatchObject({ content: assistant().content });
     expect(request.messages[2]).toMatchObject({ toolCallId: 'call-1', toolName: 'read', isError: false, content: [{ type: 'text', text: 'hello' }] });
     expect(input).toEqual(before);
-    // Pi's session goes with the request.
-    expect(convertContext(input, model.id, model.capabilities, { sessionId: 'session-1' }).sessionId).toBe('session-1');
+  });
+  it('switches reasoning for the reply after a refused repeat only', () => {
+    // Each text is one result of the last reply.
+    const answered = (...texts: string[]) => transcript({ messages: [{ role: 'user', content: 'Go', timestamp: 1 }, assistant(),
+      ...texts.map((text, i) => ({ role: 'toolResult' as const, toolCallId: `call-${i + 1}`, toolName: 'read', content: [{ type: 'text' as const, text }], isError: true, timestamp: 2 }))] });
+    const thinking = (text: string, reasoning?: 'high', thinkingSwitchable = true) =>
+      convertContext(answered(text), model.id, { ...model.capabilities, thinking: true, thinkingSwitchable }, { reasoning }).thinking;
+    const refusal = '[Warp: not run. This same call ran 2 times in a row.]';
+    expect([thinking(refusal), thinking(refusal, 'high')]).toEqual(['medium', undefined]);
+    expect([thinking('ENOENT'), thinking('ENOENT', 'high')]).toEqual([undefined, 'high']);
+    expect(thinking(refusal, 'high', false)).toBe('high');
+    expect(convertContext(answered(refusal, 'ENOENT'), model.id, { ...model.capabilities, thinking: true, thinkingSwitchable: true }).thinking).toBe('medium');
   });
   it('replays Pi\'s system messages into one prompt and tool set, and sends none of them as a turn', () => {
     const request = convertContext(transcript({ systemPrompt: 'Base prompt.', tools: [tool], messages: [
