@@ -133,9 +133,11 @@ threshold is the backstop.
 **Summaries** use Pi's helper through `session_before_compact`, with reasoning off where it is
 switchable. The prose targets `min(4000, responseReserve)` characters. Pi sets no output limit,
 because thinking could use it up before the summary is written. With thinking off, Warp sets one:
-four fifths of the reserve, so a summary that repeats itself stops. A summary cut off there is kept
-to its last complete line. Pi refuses such a summary; Warp keeps it, marked, because a summary is
-decoded at temperature 0 and another attempt writes the same text. A list item repeated within a section
+four fifths of the reserve, so a summary that repeats itself stops. Pi refuses a summary cut off
+there, because what it lacks is lost without a word. Warp decodes a summary at temperature 0, so
+another attempt writes the same text and the session could not continue. Warp keeps it to its last
+complete line, takes the sections it did not reach from the checkpoint before it, marks it at the
+start, where trimming leaves the marker, and shows a warning. A list item repeated within a section
 is kept once. Pi's update prompt preserves every item, so each checkpoint grows; one longer than an
 eighth of the window (`checkpointChars()`) loses its oldest completed items, then decisions, then
 context, but keeps the goal, work in progress, blockers and next steps. If compaction fails (no text,

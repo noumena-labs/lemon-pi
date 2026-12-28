@@ -1,5 +1,4 @@
 import { createAssistantMessageEventStream } from '@earendil-works/pi-ai';
-import type { AssistantMessage } from '@earendil-works/pi-ai';
 import { compact, findCutPoint, sessionEntryToContextMessages } from '@earendil-works/pi-coding-agent';
 import type { ExtensionAPI, SessionBeforeCompactEvent, SessionEntry } from '@earendil-works/pi-coding-agent';
 import type { StreamFn } from '@earendil-works/pi-agent-core';
@@ -47,17 +46,44 @@ export function preparationForModel(event: SessionBeforeCompactEvent, model: War
   return preparation;
 }
 
+/** The sections of a checkpoint, with the lines of each item. */
+function sectionsOf(lines: readonly string[]): { heading: string; at: number; items: number[][] }[] {
+  const sections: { heading: string; at: number; items: number[][] }[] = [];
+  let fenced = false;
+  lines.forEach((line, at) => {
+    const code = fenced || line.startsWith('```');
+    if (line.startsWith('```')) fenced = !fenced;
+    if (!code && /^#{2,3} /.test(line)) sections.push({ heading: line.trim(), at, items: [] });
+    else if (sections.length && line.trim()) {
+      const items = sections.at(-1)!.items;
+      // An indented line or a code block continues the item above it.
+      if ((code || /^\s/.test(line)) && items.length) items.at(-1)!.push(at); else items.push([at]);
+    }
+  });
+  return sections;
+}
+
+/** What Pi and Warp add after the summary itself, written again for each checkpoint. */
+const checkpointEnd = /\n\n(?:---\n\n\*\*Turn Context|<(?:read|modified)-files>|## File State\n)/;
+
 /**
- * A checkpoint the output limit cut off, ended at its last complete line. Pi refuses a cut-off summary; Warp decodes
- * a summary at temperature 0, so another attempt writes the same text and the session could not continue. Undefined
- * when no line is complete.
+ * A summary the output limit cut off, ended at its last complete line, with the sections it did not reach taken from
+ * the checkpoint before it. Pi refuses a cut-off summary, because what it lacks is lost without a word: the next steps
+ * come near its end. Warp decodes a summary at temperature 0, so another attempt writes the same text and the session
+ * could not continue. The marker comes first, where trimming leaves it. Undefined when no line is complete.
  */
-function cutOffCheckpoint(message: AssistantMessage): AssistantMessage | undefined {
-  const prose = message.content.filter(block => block.type === 'text').map(block => block.text).join('');
-  const end = prose.trimEnd().lastIndexOf('\n');
-  const kept = (end > 0 ? prose.slice(0, end) : '').trimEnd();
+function cutOffCheckpoint(prose: string, previous = ''): string | undefined {
+  // A heading with nothing under it was not reached either.
+  let kept = prose.slice(0, Math.max(0, prose.trimEnd().lastIndexOf('\n'))).trimEnd().replace(/(?:(?:^|\n+)#{2,3} [^\n]*)+$/, '');
   if (!kept) return undefined;
-  return { ...message, stopReason: 'stop', content: [{ type: 'text', text: `${kept}\n\n${cutOffMarker}` }] };
+  if ((kept.match(/^```/gm)?.length ?? 0) % 2) kept += '\n```';
+  const reached = new Set(sectionsOf(kept.split('\n')).map(section => section.heading));
+  const lines = previous.split(checkpointEnd)[0]!.split('\n');
+  const sections = sectionsOf(lines);
+  const last = sections.map(section => reached.has(section.heading)).lastIndexOf(true);
+  const next = last < 0 ? undefined : sections[last + 1];
+  if (!next) return `${cutOffMarker}\n\n${kept}`;
+  return `${cutOffMarker}\n[From "${next.heading}" on, this is the checkpoint before it and may be out of date]\n\n${kept}\n\n${lines.slice(next.at).join('\n').trimEnd()}`;
 }
 
 /** Sections of Pi's checkpoint whose items go when it outgrows its share of the window, in order, and how many stay. */
@@ -75,18 +101,7 @@ const trimmed: readonly { heading: string; keep: number; from: 'oldest' | 'last'
  */
 export function fitCheckpoint(text: string, chars: number, window: number): string {
   const lines = text.split('\n');
-  const sections: { heading: string; at: number; items: number[][] }[] = [];
-  let fenced = false;
-  lines.forEach((line, at) => {
-    const code = fenced || line.startsWith('```');
-    if (line.startsWith('```')) fenced = !fenced;
-    if (!code && /^#{2,3} /.test(line)) sections.push({ heading: line.trim(), at, items: [] });
-    else if (sections.length && line.trim()) {
-      const items = sections.at(-1)!.items;
-      // An indented line or a code block continues the item above it.
-      if ((code || /^\s/.test(line)) && items.length) items.at(-1)!.push(at); else items.push([at]);
-    }
-  });
+  const sections = sectionsOf(lines);
   if (!sections.length) return text;
   const dropped = new Set<number>(), cut = new Map<number, number>();
   const marker = (items: number) => `- [… ${items.toLocaleString('en-US')} ${items === 1 ? 'item' : 'items'} cut to fit the ${window.toLocaleString('en-US')}-token window]`;
@@ -188,6 +203,7 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on' | 'getActiveT
       const target = Math.max(1, Math.floor(Math.min(4000, responseReserve(model.contextWindow)) / parts));
       const withoutThinking = !model.capabilities.thinking || model.capabilities.thinkingSwitchable;
       const instructions = `Aim for ${target} characters of summary prose; prioritize a complete checkpoint over exact length. Preserve the task, constraints, verified findings, unresolved work, and next actions. Consolidate repeated material and superseded details; do not reproduce source files or repeated file inventories. File-operation lists are appended separately.${small ? smallInstructions : ''}`;
+      let cutOff = false;
       const stream: StreamFn = async (piModel, context, options) => {
         event.signal.throwIfAborted();
         // A later system message adds instructions to the prompt from that point on. Pi sets no limit, because thinking
@@ -200,19 +216,21 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on' | 'getActiveT
         if (response.stopReason === 'aborted') throw new Error('Summary generation aborted');
         if (response.stopReason === 'error') throw new Error(response.errorMessage ?? 'Summary generation failed');
         if (response.content.some(block => block.type === 'toolCall')) throw new Error('Summary attempted to call a tool');
-        const message = response.stopReason === 'length' ? cutOffCheckpoint(response) : response;
-        if (!message) throw new Error('Summary was cut off before its first complete line');
-        const prose = message.content.filter(block => block.type === 'text').map(block => block.text).join('');
+        const text = response.content.filter(block => block.type === 'text').map(block => block.text).join('');
+        cutOff ||= response.stopReason === 'length';
+        const prose = response.stopReason === 'length' ? cutOffCheckpoint(text, preparation.previousSummary) : text;
+        if (prose === undefined) throw new Error('Summary was cut off before its first complete line');
         if (!prose.trim()) throw new Error('Summary generation returned no text');
         // The checkpoint must leave the work after it room: it is trimmed to its share.
         const events = createAssistantMessageEventStream();
-        events.push({ type: 'done', reason: 'stop', message: { ...message, content: [{ type: 'text', text: fitCheckpoint(prose, share, model.contextWindow) }] } });
+        events.push({ type: 'done', reason: 'stop', message: { ...response, stopReason: 'stop', content: [{ type: 'text', text: fitCheckpoint(prose, share, model.contextWindow) }] } });
         events.end();
         return events;
       };
       const result = await compact(preparation, ctx.model, undefined, undefined, event.customInstructions,
         event.signal, withoutThinking ? 'off' : ctx.thinkingLevel, stream);
       event.signal.throwIfAborted();
+      if (cutOff) ctx.ui.notify('The summary of the earlier conversation was cut off at its output limit. Its last part is missing or comes from the summary before it, so check that the next steps are still right.', 'warning');
       return { compaction: { ...result, summary: result.summary + state } };
     } catch (error) {
       // Throwing from a hook lets Pi fall through to its default summarizer.
