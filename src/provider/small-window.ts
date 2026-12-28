@@ -25,7 +25,7 @@ export function tinyWindow(contextWindow: number): boolean {
   return contextWindow <= tinyWindowTokens;
 }
 
-/** Marker appended to a small-window compaction summary that hit its output limit (compaction.ts). */
+/** Marker appended to a compaction summary that hit its output limit (compaction.ts). */
 export const cutOffMarker = '[… the rest of this checkpoint was cut off at its output limit]';
 
 /** Objective signals that a 16K–32K session hit output/truncation pressure and should engage Warp's guards and gate. */

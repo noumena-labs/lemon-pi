@@ -75,7 +75,7 @@ export function convertContext(context: TranscriptContext, model: string, capabi
   return {
     // Sipp takes one leading prompt: every system message replayed in order, as Pi does for such models.
     model, systemPrompt: getCurrentSystemPrompt(context.messages) || undefined, messages: convertMessages(context, capabilities, model, leanWindow), tools,
-    // Pi sets a limit only for summaries; a turn's response may use whatever the window leaves.
+    // Only summaries set a limit; a turn's response may use whatever the window leaves.
     maxTokens: options.maxTokens, temperature: options.temperature, thinking: options.reasoning, toolChoice: options.toolChoice,
     sessionId: options.sessionId,
   };
