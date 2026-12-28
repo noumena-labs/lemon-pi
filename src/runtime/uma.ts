@@ -1,6 +1,5 @@
 import { open, stat } from 'node:fs/promises';
 import path from 'node:path';
-import { setImmediate } from 'node:timers/promises';
 import { blake3 } from '@noble/hashes/blake3.js';
 import type { WarpCapabilities } from './types.js';
 
@@ -49,16 +48,6 @@ async function readUncached(filename: string): Promise<UmaMetadata> {
   } finally { await file.close(); }
 }
 
-/** The BLAKE3 of a section, in steps: a tokenizer of 8 MB in one go would hold Pi's screen for a fifth of a second. */
-async function digest(bytes: Buffer): Promise<string> {
-  const hash = blake3.create(), step = 256 * 1024;
-  for (let at = 0; at < bytes.length; at += step) {
-    if (at) await setImmediate();
-    hash.update(bytes.subarray(at, at + step));
-  }
-  return Buffer.from(hash.digest()).toString('hex');
-}
-
 /** The bounded, digest-checked metadata reader, over any byte source; the weight arena is never read. */
 export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
   const size = source.size;
@@ -85,13 +74,10 @@ export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
     const row = sections.get(kind);
     if (!row || row.codec !== 'json' || !/^[a-f0-9]{64}$/.test(row.blake3)) throw new Error(`Missing or invalid UMA ${kind} metadata`);
     const bytes = await read(row.offset, row.len);
-    if (await digest(bytes) !== row.blake3) throw new Error(`UMA ${kind} metadata digest mismatch`);
+    if (Buffer.from(blake3(bytes)).toString('hex') !== row.blake3) throw new Error(`UMA ${kind} metadata digest mismatch`);
     return JSON.parse(bytes.toString('utf8'));
   };
-  // Together, as each is a round trip when the file is remote. A weight marked sparse is a table that a run reads a few rows
-  // of, so Warp can leave it in system memory.
-  const [manifest, target, model, weightTable] = await Promise.all([section('manifest'), section('target'), section('model_interface'),
-    sections.has('weight_table') ? section('weight_table') : []]);
+  const manifest = await section('manifest'), target = await section('target'), model = await section('model_interface');
   const text = (value: unknown, field: string): string => { if (typeof value !== 'string' || !value.trim()) throw new Error(`Missing UMA ${field}`); return value; };
   const appleFamily: unknown = target?.apple_family;
   if (appleFamily !== undefined && (!Number.isSafeInteger(appleFamily) || (appleFamily as number) < 1)) throw new Error('Invalid UMA Apple GPU family');
@@ -102,6 +88,8 @@ export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
   // The arena's range comes from the table; its bytes are never read here.
   const weights = sections.get('weights');
   if (!weights) throw new Error('Missing UMA weight arena');
+  // A weight marked sparse is a table that a run reads a few rows of, so Warp can leave it in system memory.
+  const weightTable: unknown = sections.has('weight_table') ? await section('weight_table') : [];
   if (!Array.isArray(weightTable)) throw new Error('Invalid UMA weight table');
   const sparseBytes = weightTable.reduce((total: number, entry) => {
     if (entry?.sparse !== true) return total;

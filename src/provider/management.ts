@@ -18,7 +18,8 @@ import { syncCompactionSettings } from './compaction-settings.js';
 import { inspectNativeReadiness } from '../runtime/readiness.js';
 import { activePiProcesses, markPiActive } from '../runtime/live-process.js';
 import { traceProblem } from '../telemetry/trace.js';
-import { gpuBudget, gpuInfo, loadSipp, memoryBreakdown, minimumReserveBytes, type GpuInfo } from '../runtime/sipp.js';
+import { readHostGpu } from '../hub/gpu.js';
+import { gpuInfo, loadSipp, memoryBreakdown, minimumReserveBytes, type GpuInfo } from '../runtime/sipp.js';
 import { gib } from '../runtime/bytes.js';
 import type { TuneProgress } from '../runtime/tune.js';
 import { formatProgress } from '../hub/pull.js';
@@ -115,11 +116,7 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     let shown = 0;
     const hub: HubEnvironment = {
       signal: controller.signal,
-      gpu: async nvidia => {
-        const reserve = service.settings().gpuReserveBytes, [card, ...others] = nvidia ?? [];
-        // With several GPUs, only Sipp knows which one is CUDA's first.
-        return card && !others.length ? gpuBudget(0, card.name, card.totalBytes, card.freeBytes, reserve) : gpuInfo(await loadSipp(), 0, reserve);
-      },
+      gpu: () => readHostGpu(service.settings().gpuReserveBytes),
       progress: progress => {
         if (download) download.percent = progress.total ? Math.floor(progress.received * 100 / progress.total) : undefined;
         if (Date.now() - shown < 500 && progress.received < progress.total) return;

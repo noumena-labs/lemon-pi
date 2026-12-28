@@ -2,10 +2,10 @@ import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import type { UmaMetadata } from '../runtime/uma.js';
-import type { GpuInfo } from '../runtime/sipp.js';
 import { memoryBreakdown, memoryFixes } from '../runtime/sipp.js';
 import { gib } from '../runtime/bytes.js';
 import { listUmaFiles, parseRepoSpec, resolveRevision, resolveUrl, searchModels, defaultOrg, type UmaFile } from './hf-api.js';
+import type { HostGpu } from './gpu.js';
 import { readRemoteUmaMetadata } from './remote-uma.js';
 import { downloadFile, type DownloadProgress } from './download.js';
 import { modelPath, readSidecar } from './models-dir.js';
@@ -36,13 +36,13 @@ export async function resolvePull(spec: string, options: { revision?: string; mo
 }
 
 /** Whether an artifact can run on this GPU and its weights fit, judged from sealed metadata before any download. */
-export function fitVerdict(metadata: UmaMetadata, gpu: GpuInfo | undefined, host = thisHost()): FitVerdict {
+export function fitVerdict(metadata: UmaMetadata, { gpu, cudaCapability }: HostGpu = {}, host = thisHost()): FitVerdict {
   const supported = metadata.backend === 'metal' ? host.platform === 'darwin' && host.arch === 'arm64'
     : metadata.backend === 'cuda' && ((host.platform === 'win32' || host.platform === 'linux') && host.arch === 'x64');
   if (!supported) return { level: 'refuse', message: `The artifact targets ${metadata.backend}; this host needs a matching vendored Warp runtime.` };
   if (metadata.appleFamily !== undefined && metadata.appleFamily > appleFamily(host)) return { level: 'refuse', message: `This model's GPU calculations are not supported on ${host.cpu || 'this Mac'}.` };
-  if (metadata.cudaCapability !== undefined && host.cudaCapability !== undefined && metadata.cudaCapability > host.cudaCapability) {
-    if (host.cudaCapability) return { level: 'refuse', message: `This model's GPU calculations are not supported on ${gpu?.description ?? 'this NVIDIA GPU'}: they need compute capability ${(metadata.cudaCapability / 10).toFixed(1)} or higher.` };
+  if (metadata.cudaCapability !== undefined && cudaCapability !== undefined && metadata.cudaCapability > cudaCapability) {
+    if (cudaCapability) return { level: 'refuse', message: `This model's GPU calculations are not supported on ${gpu?.description ?? 'this NVIDIA GPU'}: they need compute capability ${(metadata.cudaCapability / 10).toFixed(1)} or higher.` };
     // Without `nvidia-smi`, as in some containers, a GPU that Sipp reports still counts.
     if (!gpu) return { level: 'refuse', message: 'This model needs an NVIDIA GPU, and none was found.' };
   }
