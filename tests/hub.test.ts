@@ -20,7 +20,7 @@ import { fixtureRevision, startHubFixture, type HubFixture } from './hf-server.j
 
 let hub: HubFixture, dir: string;
 const small = umaFixture({ family: 'tiny-model', tools: true, weightBytes: 64 * 1024 });
-const large = umaFixture({ family: 'large-model', weightBytes: 8 * 2 ** 20 });
+const large = umaFixture({ family: 'large-model', tokenizerBytes: 4 * 2 ** 20, tools: true, weightBytes: 8 * 2 ** 20 });
 const other = umaFixture({ family: 'tiny-model', build: 'q8-build', weightBytes: 32 * 1024 });
 const gpu = { ordinal: 0, description: 'Fixture GPU', totalBytes: 24 * 2 ** 30, freeBytes: 23 * 2 ** 30, budgetBytes: 19 * 2 ** 30, reserveBytes: 4 * 2 ** 30 };
 
@@ -60,12 +60,12 @@ it('parses repository specs and lists only repositories with .uma files', async 
   expect(await executeWarpCommand(['hub'], catalog, { cwd: dir })).toContain('Download one with /warp hub <org/repo>');
 });
 
-it('previews sealed metadata with range requests, reading a small fraction of the artifact', async () => {
+it('previews sealed metadata with range requests, reading neither the tokenizer nor the weights', async () => {
   const url = `${hub.url}/noumenalabs/large-uma/resolve/${fixtureRevision}/large-cuda.uma`;
   const local = path.join(dir, 'large.uma');
   await writeFile(local, large);
   expect(await readRemoteUmaMetadata(url, large.length)).toEqual(await readUmaMetadata(local));
-  expect(hub.served()).toBeLessThan(64 * 1024);
+  expect(hub.served()).toBeLessThan(512 * 1024);
   hub.faults.ignoreRange = true;
   await expect(readRemoteUmaMetadata(url, large.length)).rejects.toThrow('must support byte ranges');
 });
