@@ -74,9 +74,12 @@ export function gpuInfo(native: Pick<SippNative, 'backendObservabilityJson'>, or
   if (!gpu) throw new Error(ordinal ? `Sipp reports no GPU ${ordinal}` : 'Sipp reports no GPU');
   const totalBytes = gpu.memoryTotalBytes ?? 0, freeBytes = gpu.memoryFreeBytes ?? 0;
   if (totalBytes <= 0) throw new Error(`Sipp could not read the memory of ${gpu.name}`);
-  const reserve = reserveBytes ?? minimumReserveBytes;
-  return { ordinal, description: gpu.description ?? gpu.name ?? `GPU ${ordinal}`, totalBytes, freeBytes,
-    budgetBytes: Math.max(0, freeBytes - reserve), reserveBytes: reserve };
+  return gpuBudget(ordinal, gpu.description ?? gpu.name ?? `GPU ${ordinal}`, totalBytes, freeBytes, reserveBytes);
+}
+
+/** A device with the budget that its free memory leaves beside the reserve. */
+export function gpuBudget(ordinal: number, description: string, totalBytes: number, freeBytes: number, reserveBytes = minimumReserveBytes): GpuInfo {
+  return { ordinal, description, totalBytes, freeBytes, budgetBytes: Math.max(0, freeBytes - reserveBytes), reserveBytes };
 }
 
 /** Where a GPU's memory goes, for errors and `/warp info`: what others use, the reserve, the weights, and the rest. */

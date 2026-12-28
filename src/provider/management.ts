@@ -18,6 +18,7 @@ import { syncCompactionSettings } from './compaction-settings.js';
 import { inspectNativeReadiness } from '../runtime/readiness.js';
 import { activePiProcesses, markPiActive } from '../runtime/live-process.js';
 import { traceProblem } from '../telemetry/trace.js';
+import { readHostGpu } from '../hub/gpu.js';
 import { gpuInfo, loadSipp, memoryBreakdown, minimumReserveBytes, type GpuInfo } from '../runtime/sipp.js';
 import { gib } from '../runtime/bytes.js';
 import type { TuneProgress } from '../runtime/tune.js';
@@ -115,7 +116,7 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
     let shown = 0;
     const hub: HubEnvironment = {
       signal: controller.signal,
-      gpu: async () => gpuInfo(await loadSipp(), 0, service.settings().gpuReserveBytes),
+      gpu: () => readHostGpu(service.settings().gpuReserveBytes),
       progress: progress => {
         if (download) download.percent = progress.total ? Math.floor(progress.received * 100 / progress.total) : undefined;
         if (Date.now() - shown < 500 && progress.received < progress.total) return;
@@ -131,6 +132,7 @@ export function registerWarpCatalog(pi: ExtensionAPI, filename: string, initial:
         confirm: message => ctx.ui.confirm('Download from Hugging Face?', message),
       } : {}),
     };
+    setStatus(ctx, `Warp · checking ${label}`, 'warp-download');
     notify(ctx, `Downloading ${label}. Progress shows in the footer; /warp hub cancel stops it and keeps the partial download. When it finishes, Warp sets it up and switches to it.`);
     void (async () => {
       try {

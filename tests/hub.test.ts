@@ -8,7 +8,9 @@ import { WarpCatalogService, executeWarpCommand } from '../src/provider/commands
 import { registerWarpCatalog } from '../src/provider/management.js';
 import { FakeRuntime } from './fake-runtime.js';
 import { parseRepoSpec, searchModels } from '../src/hub/hf-api.js';
-import { buildName, detectTarget, matchesTarget } from '../src/hub/target.js';
+import { buildName, hostTargets, unsupportedHost } from '../src/hub/target.js';
+import { parseNvidiaGpus } from '../src/hub/gpu.js';
+import { fitVerdict, resolvePull } from '../src/hub/pull.js';
 import { readRemoteUmaMetadata } from '../src/hub/remote-uma.js';
 import { downloadFile } from '../src/hub/download.js';
 import { modelPath, partialPath } from '../src/hub/models-dir.js';
@@ -31,6 +33,7 @@ beforeEach(async () => {
     'noumenalabs/gguf-only': {},
     'noumenalabs/multi-uma': { 'tiny/tiny-cuda.uma': small, 'tiny/tiny-m4-metal.uma': small, 'tiny/tiny-m5-metal.uma': small },
     'noumenalabs/metal-only': { 'tiny/tiny-m5-metal.uma': small },
+    'noumenalabs/older-only': { 'tiny/tiny-m4-metal.uma': small },
   });
   vi.stubEnv('HF_ENDPOINT', hub.url);
   vi.stubEnv('WARP_HUB_TARGET', 'cuda');
@@ -172,7 +175,7 @@ it('downloads into the shared models folder and sets it up without loading it, r
   const { service: catalog } = await service();
   const confirm = vi.fn(async (_message: string) => true);
   const useDownloaded = vi.fn(async (id: string) => `Now using ${id}.`);
-  const result = await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir, useDownloaded, hub: { confirm, gpu: async () => gpu } });
+  const result = await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir, useDownloaded, hub: { confirm, gpu: async () => ({ gpu }) } });
   const target = path.join(dir, 'models/noumenalabs/tiny-uma/tiny-cuda.uma');
   expect(result).toBe(`Downloaded and verified tiny-cuda.uma (0.00 GiB) to ${path.dirname(target)}. Now using tiny-model.`);
   expect(confirm.mock.calls[0]![0]).toContain('Fits: Weights');
@@ -196,7 +199,7 @@ it('asks for a variant, honors a declined confirmation, and refuses weights the 
   expect(await executeWarpCommand(['hub', 'noumenalabs/variants-uma', '--revision', 'main'], catalog, { cwd: dir, hub: { choose } })).toContain('Downloaded and verified tiny-q8-cuda.uma');
   expect(await executeWarpCommand(['hub', 'noumenalabs/tiny-uma'], catalog, { cwd: dir, hub: { confirm: async () => false } })).toContain('nothing was downloaded');
   const tinyGpu = { ...gpu, totalBytes: 4 * 2 ** 20, freeBytes: 4 * 2 ** 20, budgetBytes: 2 ** 20 };
-  await expect(executeWarpCommand(['hub', 'noumenalabs/large-uma'], catalog, { cwd: dir, hub: { gpu: async () => tinyGpu } })).rejects.toThrow('Refused');
+  await expect(executeWarpCommand(['hub', 'noumenalabs/large-uma'], catalog, { cwd: dir, hub: { gpu: async () => ({ gpu: tinyGpu }) } })).rejects.toThrow('Refused');
   await expect(executeWarpCommand(['hub', 'noumenalabs/tiny-uma', '--bogus'], catalog, { cwd: dir })).rejects.toThrow('Usage: /warp hub');
   await expect(executeWarpCommand(['hub', 'cancel'], catalog, { cwd: dir })).rejects.toThrow('press Ctrl+C');
   hub.faults.rateLimit = true;
@@ -320,22 +323,49 @@ it('keeps two spaces between a long model or file name and the next column', asy
   expect(await executeWarpCommand(['models'], catalog, { cwd: dir })).toMatch(/ 1 {3}qwen38-gsq-rco-iq3s-dflash2-cuda\.uma {2}0\.00 GiB/);
 });
 
-it('detects the build a host runs from its platform and Apple chip generation', () => {
-  expect(detectTarget({ platform: 'win32', arch: 'x64', cpu: 'AMD Ryzen 9 7950X' })).toBe('cuda');
-  expect(detectTarget({ platform: 'linux', arch: 'x64', cpu: 'Intel(R) Xeon(R)' })).toBe('cuda');
-  expect(detectTarget({ platform: 'linux', arch: 'arm64', cpu: '' })).toBeUndefined();
-  expect(detectTarget({ platform: 'darwin', arch: 'arm64', cpu: 'Apple M4' })).toBe('m4-metal');
-  expect(detectTarget({ platform: 'darwin', arch: 'arm64', cpu: 'Apple M4 Pro' })).toBe('m4-metal');
-  expect(detectTarget({ platform: 'darwin', arch: 'arm64', cpu: 'Apple M5 Max' })).toBe('m5-metal');
-  expect(detectTarget({ platform: 'darwin', arch: 'arm64', cpu: 'Apple M1' })).toBe('m4-metal');
-  expect(detectTarget({ platform: 'darwin', arch: 'arm64', cpu: 'Apple M2 Ultra' })).toBe('m4-metal');
-  expect(detectTarget({ platform: 'darwin', arch: 'x64', cpu: 'VirtualApple @ 2.50GHz' })).toBeUndefined();
-  expect(matchesTarget('qwen/qwen-m5-metal.uma', 'm5-metal')).toBe(true);
-  expect(matchesTarget('qwen/qwen-m5-metal.uma', 'm4-metal')).toBe(false);
-  expect(matchesTarget('qwen-cuda.uma', undefined)).toBe(false);
+const mac = (cpu: string) => ({ platform: 'darwin' as const, arch: 'arm64', cpu });
+
+it('detects the builds a host runs from its platform and Apple GPU family', () => {
+  vi.stubEnv('WARP_HUB_TARGET', '');
+  expect(hostTargets({ platform: 'win32', arch: 'x64', cpu: 'AMD Ryzen 9 7950X' })).toEqual(['cuda']);
+  expect(hostTargets({ platform: 'linux', arch: 'x64', cpu: 'Intel(R) Xeon(R)' })).toEqual(['cuda']);
+  expect(hostTargets({ platform: 'linux', arch: 'arm64', cpu: '' })).toEqual([]);
+  expect(hostTargets({ platform: 'darwin', arch: 'x64', cpu: 'VirtualApple @ 2.50GHz' })).toEqual([]);
+  for (const cpu of ['Apple M1', 'Apple M2 Ultra']) {
+    expect(hostTargets(mac(cpu))).toEqual([]);
+    expect(unsupportedHost(mac(cpu))).toBe(`Warp's GPU calculations are not supported on ${cpu}`);
+  }
+  for (const cpu of ['Apple M3', 'Apple M4', 'Apple M4 Pro', 'Apple processor']) expect(hostTargets(mac(cpu))).toEqual(['m4-metal']);
+  for (const cpu of ['Apple M5 Max', 'Apple M6', 'Apple M10 Pro']) expect(hostTargets(mac(cpu))).toEqual(['m5-metal', 'm4-metal']);
+  expect(unsupportedHost(mac('Apple M4'))).toBeUndefined();
+  expect(unsupportedHost({ platform: 'linux', arch: 'arm64', cpu: '' })).toBe('Warp has no builds for linux/arm64');
   expect(buildName('qwen38/qwen38-gsq-m5-metal.uma')).toBe('qwen38-gsq');
   expect(buildName('tiny-CUDA.uma')).toBe('tiny');
   expect(buildName('plain.uma')).toBe('plain');
+});
+
+it('refuses a file before the download when the GPU cannot run its kernels', async () => {
+  vi.stubEnv('WARP_HUB_TARGET', '');
+  const file = path.join(dir, 'model.uma');
+  const sealed = async (states: Parameters<typeof umaFixture>[0]) => { await writeFile(file, umaFixture(states)); return readUmaMetadata(file); };
+  const m4 = await sealed({ backend: 'metal', appleFamily: 9, build: 'm4' }), m5 = await sealed({ backend: 'metal', appleFamily: 10, build: 'm5-metal' });
+  expect(fitVerdict(m4, { gpu }, mac('Apple M2'))).toEqual({ level: 'refuse', message: "This model's GPU calculations are not supported on Apple M2." });
+  expect(fitVerdict(m5, { gpu }, mac('Apple M4')).level).toBe('refuse');
+  for (const metadata of [m4, m5]) expect(fitVerdict(metadata, { gpu }, mac('Apple M5')).level).toBe('ok');
+
+  const cuda = await sealed({ targetClass: 'cuda-ptx80' }), pc = { platform: 'linux' as const, arch: 'x64', cpu: '' };
+  expect(fitVerdict(cuda, { gpu, cudaCapability: 75 }, pc)).toEqual({ level: 'refuse', message: "This model's GPU calculations are not supported on Fixture GPU: they need compute capability 8.0 or higher." });
+  expect(fitVerdict(cuda, { cudaCapability: 0 }, pc)).toEqual({ level: 'refuse', message: 'This model needs an NVIDIA GPU, and none was found.' });
+  expect(fitVerdict(cuda, { gpu, cudaCapability: 80 }, pc).level).toBe('ok');
+  // What is not known refuses nothing.
+  expect(fitVerdict(cuda, { gpu }, pc).level).toBe('ok');
+});
+
+it("reads NVIDIA's GPUs from nvidia-smi, or nothing when a value is missing", () => {
+  const card = { name: 'NVIDIA GeForce RTX 3090', totalBytes: 24576 * 2 ** 20, freeBytes: 22817 * 2 ** 20, cudaCapability: 86 };
+  expect(parseNvidiaGpus('NVIDIA GeForce RTX 3090, 24576, 22817, 8.6\r\n')).toEqual([card]);
+  expect(parseNvidiaGpus('NVIDIA GeForce RTX 3090, 24576, 22817, 8.6\nNVIDIA GeForce RTX 5090, 32607, 32000, 12.0\n')?.map(gpu => gpu.cudaCapability)).toEqual([86, 120]);
+  expect(parseNvidiaGpus('NVIDIA GeForce RTX 3090, 24576, 22817, 8.6\nNVIDIA Card, [N/A], [N/A], 9.0\n')).toBeUndefined();
 });
 
 it("lists this host's builds by model name in Pi's hub menu and downloads the one picked", async () => {
@@ -370,6 +400,11 @@ it("lists and downloads only this host's build", async () => {
   vi.stubEnv('WARP_HUB_TARGET', 'm5-metal');
   expect((await listed())['noumenalabs/multi-uma']).toEqual(['tiny/tiny-m5-metal.uma']);
   expect((await listed())['noumenalabs/metal-only']).toEqual(['tiny/tiny-m5-metal.uma']);
+  // An M5 Mac also runs an M4 build: it is offered where there is no M5 build, and accepted by name.
+  expect((await listed())['noumenalabs/older-only']).toEqual(['tiny/tiny-m4-metal.uma']);
+  const resolved = async (spec: string) => (await resolvePull(spec, { modelsDir: dir })).chosen?.file.path;
+  expect(await resolved('noumenalabs/multi-uma')).toBe('tiny/tiny-m5-metal.uma');
+  expect(await resolved('noumenalabs/multi-uma/tiny/tiny-m4-metal.uma')).toBe('tiny/tiny-m4-metal.uma');
   vi.stubEnv('WARP_HUB_TARGET', 'm4-metal');
   expect(await listed()).not.toHaveProperty('noumenalabs/metal-only');
   vi.stubEnv('WARP_HUB_TARGET', 'cuda');

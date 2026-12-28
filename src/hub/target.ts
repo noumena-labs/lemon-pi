@@ -2,11 +2,13 @@ import { execFileSync } from 'node:child_process';
 import { cpus } from 'node:os';
 
 /**
- * The build a host runs, named by the suffix of a hub file: `<model>-cuda.uma`, `<model>-m4-metal.uma`, `<model>-m5-metal.uma`.
- * An M5 Mac runs the M5 build; earlier Apple Silicon (M1 to M4) runs the M4 build.
+ * The Metal builds, named by the suffix of a hub file, each with the oldest Apple GPU family its kernels are correct on.
+ * A newer GPU runs an older build too, so the newest comes first. Each file also states its family, which decides.
  */
-const hubTargets = ['cuda', 'm4-metal', 'm5-metal'] as const;
-export type HubTarget = typeof hubTargets[number];
+const metalBuilds = { 'm5-metal': 10, 'm4-metal': 9 } as const;
+export type HubTarget = 'cuda' | keyof typeof metalBuilds;
+const metalTargets = Object.keys(metalBuilds) as (keyof typeof metalBuilds)[];
+const hubTargets: readonly HubTarget[] = ['cuda', ...metalTargets];
 
 export interface HostDescription { platform: NodeJS.Platform; arch: string; cpu: string }
 
@@ -17,29 +19,51 @@ function cpuBrand(): string {
   try { return execFileSync('sysctl', ['-n', 'machdep.cpu.brand_string'], { encoding: 'utf8', timeout: 2000 }).trim(); } catch { return ''; }
 }
 
-/** The target a host needs, or none: CUDA on x64 Windows and Linux, a Metal build on native arm64 macOS. */
-export function detectTarget(host: HostDescription): HubTarget | undefined {
-  if ((host.platform === 'win32' || host.platform === 'linux') && host.arch === 'x64') return 'cuda';
-  // Under Rosetta the arch is x64 and the brand reads VirtualApple; the Metal runtime needs native arm64 anyway.
-  if (host.platform !== 'darwin' || host.arch !== 'arm64') return undefined;
-  return /\bApple M5\b/i.test(host.cpu) ? 'm5-metal' : 'm4-metal';
+let detected: HostDescription | undefined;
+/** This machine, read once. */
+export function thisHost(): HostDescription {
+  return detected ??= { platform: process.platform, arch: process.arch, cpu: cpuBrand() };
 }
 
-let detected: { target: HubTarget | undefined } | undefined;
-/** This host's target, detected once; `WARP_HUB_TARGET` overrides it, e.g. to fetch another machine's build or to test. */
-export function hostTarget(): HubTarget | undefined {
+/** `WARP_HUB_TARGET` picks the builds of another machine, e.g. to fetch them or to test. */
+function forcedTarget(): HubTarget | undefined {
   const forced = process.env.WARP_HUB_TARGET?.trim().toLowerCase();
-  if (forced) {
-    if (!(hubTargets as readonly string[]).includes(forced)) throw new Error(`WARP_HUB_TARGET must be one of ${hubTargets.join(', ')}; got ${forced}`);
-    return forced as HubTarget;
-  }
-  detected ??= { target: detectTarget({ platform: process.platform, arch: process.arch, cpu: cpuBrand() }) };
-  return detected.target;
+  if (!forced) return undefined;
+  if (!(hubTargets as readonly string[]).includes(forced)) throw new Error(`WARP_HUB_TARGET must be one of ${hubTargets.join(', ')}; got ${forced}`);
+  return forced as HubTarget;
 }
 
-/** Why the hub offers nothing on a host without a build, e.g. `Warp has no builds for linux/arm64`; none when the host has one. */
-export function unsupportedHost(target = hostTarget()): string | undefined {
-  return target ? undefined : `Warp has no builds for ${process.platform}/${process.arch}`;
+/**
+ * The Apple GPU family a host's Metal builds are chosen for, from Apple's Metal feature set tables: M1 is 7, M2 is 8, M3
+ * and M4 are 9, M5 is 10. A later chip has at least the family of the M5. A chip that is not named, as in a virtual
+ * machine, counts as an M4; Warp checks the real family when it loads a model.
+ */
+export function appleFamily(host = thisHost()): number {
+  const forced = forcedTarget();
+  if (forced && forced !== 'cuda') return metalBuilds[forced];
+  const chip = Number(/\bApple M(\d+)\b/i.exec(host.cpu)?.[1] ?? 4);
+  return chip >= 5 ? 10 : chip >= 3 ? 9 : chip + 6;
+}
+
+const isAppleSilicon = (host: HostDescription) => host.platform === 'darwin' && host.arch === 'arm64';
+
+/** The builds a host can run, best first: CUDA on x64 Windows and Linux, Metal by GPU family on native arm64 macOS. */
+export function hostTargets(host = thisHost()): HubTarget[] {
+  const forced = forcedTarget();
+  if (forced === 'cuda') return ['cuda'];
+  if (!forced) {
+    if ((host.platform === 'win32' || host.platform === 'linux') && host.arch === 'x64') return ['cuda'];
+    // Under Rosetta the arch is x64 and the brand reads VirtualApple; the Metal runtime needs native arm64 anyway.
+    if (!isAppleSilicon(host)) return [];
+  }
+  const family = appleFamily(host);
+  return metalTargets.filter(target => metalBuilds[target] <= family);
+}
+
+/** Why a host has no builds, e.g. `Warp has no builds for linux/arm64`; none when it has some. */
+export function unsupportedHost(host = thisHost()): string | undefined {
+  if (hostTargets(host).length) return undefined;
+  return isAppleSilicon(host) ? `Warp's GPU calculations are not supported on ${host.cpu}` : `Warp has no builds for ${host.platform}/${host.arch}`;
 }
 
 /** What a build is called in menus: its file name without the target suffix, e.g. `qwen38-gsq-rco-iq3s-dflash2`. */
@@ -47,7 +71,18 @@ export function buildName(file: string): string {
   return (file.split('/').pop() ?? file).replace(new RegExp(`(-(${hubTargets.join('|')}))?\\.uma$`, 'i'), '');
 }
 
-/** Whether a repository file is the build for a target: its file name ends in `-<target>.uma`. */
-export function matchesTarget(file: string, target: HubTarget | undefined): boolean {
-  return target !== undefined && (file.split('/').pop() ?? '').toLowerCase().endsWith(`-${target}.uma`);
+const targetOf = (file: string) => hubTargets.find(target => file.toLowerCase().endsWith(`-${target}.uma`));
+
+/** Whether a file's name says that it is a build for one of these targets. */
+export function matchesTarget(file: string, targets: readonly HubTarget[]): boolean {
+  const target = targetOf(file);
+  return target !== undefined && targets.includes(target);
+}
+
+/** The files a host is offered: of each model, the best build it can run. */
+export function offeredBuilds(files: string[], targets: readonly HubTarget[]): string[] {
+  const rank = (file: string) => targets.indexOf(targetOf(file)!);
+  const model = (file: string) => file.slice(0, -`-${targetOf(file)}.uma`.length);
+  const builds = files.filter(file => matchesTarget(file, targets));
+  return builds.filter(file => !builds.some(other => model(other) === model(file) && rank(other) < rank(file)));
 }

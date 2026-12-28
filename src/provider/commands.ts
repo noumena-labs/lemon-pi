@@ -6,12 +6,13 @@ import { readUmaMetadata, type UmaMetadata } from '../runtime/uma.js';
 import { chooseTrial, currentGpuKey, measureTuning, readTuneRecords, saveTuneRecord, windowCandidates, type TuneOptions } from '../runtime/tune.js';
 import { modelSettings, tuningGuidance, tuningSummary } from './config-options.js';
 import { modelsDir } from '../runtime/paths.js';
-import { minimumReserveBytes, type GpuInfo } from '../runtime/sipp.js';
+import { minimumReserveBytes } from '../runtime/sipp.js';
 import { gib, parseBytes } from '../runtime/bytes.js';
 import type { UmaFile } from '../hub/hf-api.js';
 import type { DownloadProgress } from '../hub/download.js';
 import { deleteArtifact, insideModelsDir, listLocalModels, readSidecar } from '../hub/models-dir.js';
 import { downloadingProcess } from '../hub/download.js';
+import type { HostGpu } from '../hub/gpu.js';
 import { describeCandidate, fitVerdict, hubText, previewCandidate, pullCandidate, resolvePull } from '../hub/pull.js';
 
 /**
@@ -541,7 +542,7 @@ export interface HubEnvironment {
   choose?(files: UmaFile[]): Promise<UmaFile | undefined>;
   confirm?(message: string): Promise<boolean>;
   progress?(progress: DownloadProgress): void;
-  gpu?(): Promise<GpuInfo | undefined>;
+  gpu?(): Promise<HostGpu>;
   signal?: AbortSignal;
 }
 export interface WarpCommandEnvironment {
@@ -739,8 +740,8 @@ async function download(spec: string, rest: string[], service: WarpCatalogServic
     if (!file) throw new Error(`${resolved.repo} has several variants; choose one with /warp hub ${resolved.repo}/<file>:\n${resolved.files.map(entry => `  ${entry.path} (${gib(entry.size)})`).join('\n')}`);
     candidate = resolved.candidate(file);
   }
-  const metadata = await previewCandidate(candidate, hub.signal);
-  const verdict = fitVerdict(metadata, await hub.gpu?.().catch(() => undefined));
+  const [metadata, gpu] = await Promise.all([previewCandidate(candidate, hub.signal), hub.gpu?.()]);
+  const verdict = fitVerdict(metadata, gpu);
   const description = describeCandidate(candidate, metadata, verdict);
   if (verdict.level === 'refuse') throw new Error(description);
   if (hub.confirm && !await hub.confirm(description)) return 'Download cancelled; nothing was downloaded.';

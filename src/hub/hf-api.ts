@@ -1,4 +1,4 @@
-import { hostTarget, matchesTarget } from './target.js';
+import { hostTargets, offeredBuilds } from './target.js';
 
 /** Hugging Face Hub access for public `.uma` distributions: one repository per model, one file per variant. */
 
@@ -45,11 +45,11 @@ async function request(url: string, signal?: AbortSignal): Promise<Response> {
 
 /** Repositories in an organization that hold a `.uma` build for this host, listing only those builds. */
 export async function searchModels(options: { author?: string; search?: string; limit?: number; signal?: AbortSignal } = {}): Promise<HubRepo[]> {
-  const target = hostTarget();
+  const targets = hostTargets();
   const query = new URLSearchParams({ author: options.author ?? defaultOrg, full: 'true', limit: String(options.limit ?? 100) });
   if (options.search) query.set('search', options.search);
   const rows = await (await request(`${hfEndpoint()}/api/models?${query}`, options.signal)).json() as { id?: string; modelId?: string; siblings?: { rfilename: string }[]; lastModified?: string; downloads?: number }[];
-  return rows.map(row => ({ id: row.id ?? row.modelId ?? '', files: (row.siblings ?? []).map(sibling => sibling.rfilename).filter(name => matchesTarget(name, target)),
+  return rows.map(row => ({ id: row.id ?? row.modelId ?? '', files: offeredBuilds((row.siblings ?? []).map(sibling => sibling.rfilename), targets),
     ...(row.lastModified ? { lastModified: row.lastModified } : {}), ...(row.downloads === undefined ? {} : { downloads: row.downloads }) }))
     .filter(repo => repo.id && repo.files.length);
 }

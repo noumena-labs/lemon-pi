@@ -10,9 +10,15 @@ Run local `.uma` models in [Pi](https://github.com/earendil-works/pi) on your ow
 
 | Platform | GPU |
 | --- | --- |
-| Windows x64 | NVIDIA, driver 580 or newer |
-| Linux x64 (glibc) | NVIDIA, driver 580 or newer |
-| macOS, Apple Silicon | Built in (Metal) |
+| Windows x64 | NVIDIA RTX 30 series or newer, driver 580 or newer |
+| Linux x64 (glibc) | NVIDIA RTX 30 series or newer, driver 580 or newer |
+| macOS, Apple M3 or newer | Built in (Metal) |
+
+Before a download, lemon-pi checks that your GPU can run the model.
+
+> **Note:** How lemon-pi reads your GPU is temporary. It asks `nvidia-smi` about an NVIDIA GPU, and
+> takes the generation of a Mac from its chip name. A later version will get both from the Warp
+> engine.
 
 You also need:
 
