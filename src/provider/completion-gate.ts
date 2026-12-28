@@ -17,12 +17,18 @@ import { escalationReason, smallWindowEscalated } from './small-window.js';
  * work unfinished on disk left it so; both are certain. Cut-off recoveries are counted separately from unfinished-file
  * gates and reset after a successful file edit, so an early cut-off never disables the completion gate later in a long
  * session (docs/DESIGN.md).
+ *
+ * In a larger window a cut-off reply is nearly always reasoning that never reached a step. Pi retries it at most
+ * once, and not at all when the reply hit the model's own output limit or there is nothing to compact. Warp then
+ * leaves the reply out of the context, says what happened and continues the run.
  */
 
 const gateType = 'warp-gate';
 const cutoffGateType = 'warp-gate-cutoff';
 /** Times one user request may be sent back to finish its files, or consecutively after cut-off replies without progress. */
 const gateLimit = 2;
+const lostStep = '[Warp: the step your last reply was writing did not happen. Take it again, in smaller parts.]';
+const thoughtTooLong = '[Warp: your last reply reached its length limit while still thinking, so it was cut off and removed, and no step was taken. Think briefly, then take the next step with a tool call. Work out the rest in later steps.]';
 
 /**
  * The files written or edited since the last user message, the unfinished-file gates sent since, and the cut-off
@@ -56,6 +62,16 @@ function sinceLastRequest(entries: readonly SessionEntry[]): { files: string[]; 
   return { files: [...files], unfinishedGates, cutoffGates };
 }
 
+/** The cut-off recoveries sent since the last tool call that ran, or since the last user message. */
+function recoveriesInARow(entries: readonly SessionEntry[]): number {
+  let sent = 0;
+  for (const entry of [...entries].reverse()) {
+    if (entry.type === 'custom_message' && entry.customType === cutoffGateType) sent++;
+    else if (entry.type === 'message' && (entry.message.role === 'user' || entry.message.role === 'toolResult')) break;
+  }
+  return sent;
+}
+
 /** What is unfinished in `files` on disk, one line per file, or nothing when they are done as far as Warp can tell. */
 export function unfinished(cwd: string, files: readonly string[], written: ReadonlySet<string>): string | undefined {
   const lines = files.flatMap(file => {
@@ -75,10 +91,19 @@ export function registerCompletionGate(pi: Pick<ExtensionAPI, 'on'>, model: (id:
     if (!configured) return;
     // The branch, not the context: Pi's retry leaves the reply it could not recover out of the context.
     const branch = ctx.sessionManager.getBranch();
-    if (!smallWindowEscalated(branch, configured.contextWindow)) return;
     const last = [...branch].reverse().find(entry => entry.type === 'message');
     if (last?.type !== 'message' || last.message.role !== 'assistant' || last.message.content.some(part => part.type === 'toolCall')) return;
     const cut = cutOffReply(branch);
+    if (!smallWindowEscalated(branch, configured.contextWindow)) {
+      // Text without a lost call is an answer the user has read in part: it stays.
+      const answered = last.message.content.some(part => part.type === 'text' && part.text.trim());
+      if (!cut || (answered && cut.lost === undefined) || recoveriesInARow(branch) >= gateLimit) return;
+      return {
+        entries: [...event.entries, { type: 'context_edit', targetId: last.id, replacement: null },
+          { type: 'custom_message', customType: cutoffGateType, display: true, content: cut.lost === undefined ? thoughtTooLong : lostStep }],
+        continue: true,
+      };
+    }
     if (!cut && last.message.stopReason !== 'stop') return;
     const { files, unfinishedGates, cutoffGates } = sinceLastRequest(branch);
     if (cut ? cutoffGates >= gateLimit : unfinishedGates >= gateLimit) return;
@@ -90,7 +115,7 @@ export function registerCompletionGate(pi: Pick<ExtensionAPI, 'on'>, model: (id:
     return {
       entries: [...event.entries, ...checkpoint, { type: 'custom_message', customType: cut ? cutoffGateType : gateType, display: true,
         content: left ? `[Warp: the work is not finished. On disk:\n${left}\nFinish these, then say you are done.]`
-          : '[Warp: the step your last reply was writing did not happen. Take it again, in smaller parts.]' }],
+          : lostStep }],
       continue: true,
     };
   });

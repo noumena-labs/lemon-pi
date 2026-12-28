@@ -36,7 +36,7 @@ async function tinySession(run: (session: Awaited<ReturnType<typeof createAgentS
   try {
     const filename = path.join(directory, 'agent/extensions/warp.json');
     await mkdir(path.dirname(filename), { recursive: true });
-    await writeUmaFixture(path.join(directory, 'model.uma'), { tools: true, thinking: true });
+    await writeUmaFixture(path.join(directory, 'model.uma'), { tools: true, thinking: true, maximumContext: 65536 });
     await writeFile(filename, JSON.stringify({ version: 2, models: [{ id: 'tiny-fixture', artifactPath: '../../model.uma', contextWindow }] }));
     const catalog = await readCatalog(filename);
     const settings = SettingsManager.inMemory({ compaction, retry: { enabled: false } });
@@ -269,6 +269,52 @@ it.each([[0, 'the gate'], [3, 'Pi']] as const)('continues a cut-off run after %i
   expect(await readFile(path.join(directory, 'app.js'), 'utf8')).not.toContain('STUB');
   expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop' });
 }, { enabled: true, ...compactionSettings(6144) }), 30_000);
+
+// A larger window has no passes: a reply that only reasons runs to its limit, and Pi retries it once at most.
+it.each([['off', { enabled: false }], ['on', { enabled: true, ...compactionSettings(65536) }]] as const)('continues a 64K run whose reply was cut off while thinking, with compaction %s', (_name, compaction) => tinySession(async (session, runtime, directory) => {
+  const cut = (thinking: string) => ({ steps: [{ type: 'thinking' as const, delta: thinking }], stopReason: 'length' as const });
+  runtime.replies = [
+    cut('First long thought.'), cut('Second long thought.'),
+    call('write-1', 'write', { path: 'app.js', content: 'run();\n' }),
+    // The call that ran starts the count again.
+    cut('Third long thought.'), cut('Fourth long thought.'),
+    say('Done.'),
+  ];
+  await session.prompt('Write app.js.');
+  const requests = runtime.requests, branch = session.sessionManager.getBranch();
+  expect(requests).toHaveLength(6);
+  // The model does not see the reply again; it reads what happened after everything it saw before.
+  expect(requests[1]!.messages.slice(0, 1)).toEqual(requests[0]!.messages);
+  expect(requests[1]!.messages).toHaveLength(2);
+  expect(text(requests[1]!.messages[1])).toContain('while still thinking, so it was cut off and removed, and no step was taken');
+  expect(JSON.stringify(requests.at(-1)!.messages)).not.toContain('long thought');
+  expect(branch.filter(entry => entry.type === 'custom_message' && entry.customType === 'warp-gate-cutoff')).toHaveLength(4);
+  expect(branch.filter(entry => entry.type === 'compaction')).toEqual([]);
+  expect(await readFile(path.join(directory, 'app.js'), 'utf8')).toBe('run();\n');
+  expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'stop' });
+}, compaction, 65536), 30_000);
+
+it('stops a 64K run after two recoveries in a row, and keeps a text answer the limit cut off', async () => {
+  const cut = { steps: [{ type: 'thinking' as const, delta: 'Too long.' }], stopReason: 'length' as const };
+  await tinySession(async (session, runtime) => {
+    runtime.replies = [cut, cut, cut, say('Never asked for.')];
+    await session.prompt('Go.');
+    expect(runtime.requests).toHaveLength(3);
+  }, undefined, 65536);
+  await tinySession(async (session, runtime) => {
+    runtime.replies = [{ steps: [{ type: 'text', delta: 'A long answer' }], stopReason: 'length' }, say('Never asked for.')];
+    await session.prompt('Go.');
+    expect(runtime.requests).toHaveLength(1);
+    expect(session.messages.at(-1)).toMatchObject({ role: 'assistant', stopReason: 'length', content: [{ type: 'text', text: 'A long answer' }] });
+  }, undefined, 65536);
+  // Text before a call the limit cut off is not an answer: the call is asked for again.
+  await tinySession(async (session, runtime) => {
+    runtime.replies = [{ steps: [{ type: 'text', delta: 'Now I write it.' }], stopReason: 'length', lostTokens: 30000 }, say('Done.')];
+    await session.prompt('Go.');
+    expect(runtime.requests).toHaveLength(2);
+    expect(text(runtime.requests[1]!.messages.at(-1))).toContain('the step your last reply was writing did not happen');
+  }, undefined, 65536);
+}, 30_000);
 
 it('keeps multiple recent reads together across a tiny-window checkpoint so cross-section edits stay in view', () => tinySession(async (session, runtime, directory) => {
   const lines = Array.from({ length: 180 }, (_, i) => `const v${i + 1} = ${i + 1}; // line ${i + 1} value definition for cross-section check`);
