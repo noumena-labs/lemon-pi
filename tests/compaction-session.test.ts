@@ -57,13 +57,13 @@ it('stock Pi stops a growing read loop on summary failure and resumes after manu
     await session.prompt('Read fixture.txt and audit it.');
     expect(errors).toEqual([]);
     expect(normalCalls).toBe(2);
-    expect(summaryCalls).toBe(2);
+    expect(summaryCalls).toBe(1);
     expect(session.sessionManager.getBranch().filter(e => e.type === 'compaction')).toHaveLength(0);
     expect(session.sessionManager.getBranch().some(e => e.type === 'message' && e.message.role === 'toolResult')).toBe(true);
     // A fresh prompt has a fresh abort signal; it must still not reach native generation.
     await session.prompt('Continue.');
     expect(normalCalls).toBe(2);
-    expect(summaryCalls).toBe(2);
+    expect(summaryCalls).toBe(1);
     failSummary = false;
     await session.compact();
     expect(session.sessionManager.getBranch().filter(e => e.type === 'compaction')).toHaveLength(1);

@@ -11,8 +11,6 @@ import { readOnlyFiles, renderFileView, touchedFiles } from './file-view.js';
 import { writtenStubs } from './outline.js';
 import { charsPerToken, cutOffMarker, smallWindow, tinyWindow } from './small-window.js';
 
-class SummaryTokenLimit extends Error {}
-
 /** Re-cut retained history through Pi's public boundary logic when switching to a smaller window. */
 export function preparationForModel(event: SessionBeforeCompactEvent, model: WarpModel): SessionBeforeCompactEvent['preparation'] {
   const original = event.preparation;
@@ -50,22 +48,9 @@ export function preparationForModel(event: SessionBeforeCompactEvent, model: War
 }
 
 /**
- * The same compaction with the previous checkpoint handed over as history instead of as a summary to update.
- * Pi's update prompt preserves every previous item and adds the new ones, so in a fixed output limit each
- * checkpoint is longer than the last until one cannot be written; asked again for a shorter one, it still must
- * keep all of it. Summarised as history under Pi's initial prompt, the checkpoint is rewritten and can shrink.
- */
-export function consolidating(preparation: SessionBeforeCompactEvent['preparation']): SessionBeforeCompactEvent['preparation'] {
-  const { previousSummary } = preparation;
-  if (previousSummary === undefined) return preparation;
-  return { ...preparation, previousSummary: undefined, messagesToSummarize: [
-    { role: 'compactionSummary', summary: previousSummary, tokensBefore: preparation.tokensBefore, timestamp: 0 },
-    ...preparation.messagesToSummarize] };
-}
-
-/**
- * A checkpoint the output limit cut off, ended at its last complete line: a small window's model writes past
- * any length it is asked for, and failing the compaction would stop the task. Undefined when no line is complete.
+ * A checkpoint the output limit cut off, ended at its last complete line. Pi refuses a cut-off summary; Warp decodes
+ * a summary at temperature 0, so another attempt writes the same text and the session could not continue. Undefined
+ * when no line is complete.
  */
 function cutOffCheckpoint(message: AssistantMessage): AssistantMessage | undefined {
   const prose = message.content.filter(block => block.type === 'text').map(block => block.text).join('');
@@ -75,7 +60,7 @@ function cutOffCheckpoint(message: AssistantMessage): AssistantMessage | undefin
   return { ...message, stopReason: 'stop', content: [{ type: 'text', text: `${kept}\n\n${cutOffMarker}` }] };
 }
 
-/** Sections of Pi's checkpoint whose items go when it outgrows a small window, in order, and how many stay. */
+/** Sections of Pi's checkpoint whose items go when it outgrows its share of the window, in order, and how many stay. */
 const trimmed: readonly { heading: string; keep: number; from: 'oldest' | 'last' }[] = [
   { heading: '### Done', keep: 1, from: 'oldest' },
   { heading: '## Key Decisions', keep: 0, from: 'oldest' },
@@ -84,12 +69,11 @@ const trimmed: readonly { heading: string; keep: number; from: 'oldest' | 'last'
 ];
 
 /**
- * A small window's checkpoint trimmed toward `chars`. Each update adds to Pi's checkpoint until it fills the window
- * it is meant to free, so completed items and older decisions go first, each section saying how many it lost; the
- * goal, the work in progress, what blocks it and the next steps stay whole. Text not in Pi's format is unchanged.
+ * A checkpoint trimmed toward `chars`. Pi's update prompt preserves every item, so each update adds to the checkpoint
+ * until it fills the window it is meant to free: completed items and older decisions go first, each section saying
+ * how many it lost; the goal, the work in progress, what blocks it and the next steps stay whole. Text not in Pi's format is unchanged.
  */
 export function fitCheckpoint(text: string, chars: number, window: number): string {
-  if (text.length <= chars) return text;
   const lines = text.split('\n');
   const sections: { heading: string; at: number; items: number[][] }[] = [];
   lines.forEach((line, at) => {
@@ -105,6 +89,15 @@ export function fitCheckpoint(text: string, chars: number, window: number): stri
   const marker = (items: number) => `- [… ${items.toLocaleString('en-US')} ${items === 1 ? 'item' : 'items'} cut to fit the ${window.toLocaleString('en-US')}-token window]`;
   const markers = () => [...cut.values()].reduce((sum, items) => sum + marker(items).length + 1, 0);
   let length = text.length;
+  // A summary that repeats itself keeps each item once.
+  for (const section of sections) {
+    const seen = new Set<string>();
+    for (const item of section.items) {
+      const key = item.map(at => lines[at]!.trim()).join('\n');
+      if (!seen.has(key)) { seen.add(key); continue; }
+      for (const at of item) { dropped.add(at); length -= lines[at]!.length + 1; }
+    }
+  }
   for (const rule of trimmed) {
     const section = sections.find(found => found.heading === rule.heading);
     if (!section) continue;
@@ -119,10 +112,13 @@ export function fitCheckpoint(text: string, chars: number, window: number): stri
   return lines.flatMap((line, at) => dropped.has(at) ? [] : cut.has(at) ? [line, marker(cut.get(at)!)] : [line]).join('\n');
 }
 
-/** Characters a small window's checkpoint keeps: an eighth of the window, as the kept history is. */
+/** Characters a checkpoint keeps: an eighth of the window, as the kept history is. */
 export function checkpointChars(contextWindow: number): number {
   return keepRecentTokens(contextWindow) * charsPerToken;
 }
+
+/** The share of the compaction reserve a summary may write. */
+const summaryShare = 0.8;
 
 const smallInstructions = ' Keep each item to one short line, and list only the latest 3 items under Done. Under In Progress, list the parts of each file still to write or fill.';
 
@@ -182,52 +178,39 @@ export function registerWarpCompaction(pi: Pick<ExtensionAPI, 'on' | 'getActiveT
           if (Array.isArray(files)) for (const file of files) if (typeof file === 'string') target.add(file);
         }
       }
-      // The checkpoint's share of a small window holds the file state first, then the summary.
+      // The checkpoint's share of the window holds a small window's file state first, then the summary.
       const state = small ? fileState(ctx.cwd, event.branchEntries, preparation.fileOps, Math.floor(checkpointChars(model.contextWindow) / 2)) : '';
-      const share = Math.max(0, checkpointChars(model.contextWindow) - state.length);
-      for (let attempt = 0; attempt < 2; attempt++) {
+      const parts = preparation.isSplitTurn && preparation.turnPrefixMessages.length > 0 && preparation.messagesToSummarize.length > 0 ? 2 : 1;
+      const share = Math.floor(Math.max(0, checkpointChars(model.contextWindow) - state.length) / parts);
+      const target = Math.max(1, Math.floor(Math.min(4000, responseReserve(model.contextWindow)) / parts));
+      const switchable = model.capabilities.thinkingSwitchable;
+      const instructions = `Aim for ${target} characters of summary prose; prioritize a complete checkpoint over exact length. Preserve the task, constraints, verified findings, unresolved work, and next actions. Consolidate repeated material and superseded details; do not reproduce source files or repeated file inventories. File-operation lists are appended separately.${small ? smallInstructions : ''}`;
+      const stream: StreamFn = async (piModel, context, options) => {
         event.signal.throwIfAborted();
-        const target = Math.max(1, Math.floor(Math.min(4000, responseReserve(model.contextWindow)) / (attempt + 1)));
-        const parts = preparation.isSplitTurn && preparation.turnPrefixMessages.length > 0 && preparation.messagesToSummarize.length > 0 ? 2 : 1;
-        const perPart = Math.max(1, Math.floor(target / parts));
-        const stream: StreamFn = async (piModel, context, options) => {
-          event.signal.throwIfAborted();
-          const instructions = `Aim for ${perPart} characters of summary prose; prioritize a complete checkpoint over exact length. Preserve the task, constraints, verified findings, unresolved work, and next actions. Consolidate repeated material and superseded details; do not reproduce source files or repeated file inventories. File-operation lists are appended separately. ${attempt ? 'The previous attempt hit its output token limit; produce a substantially shorter complete checkpoint.' : ''}${small ? smallInstructions : ''}`;
-          // A later system message adds instructions to the prompt from that point on.
-          const responseStream = integration.streamCompaction(piModel, {
-            ...context, messages: [...context.messages, { role: 'system', content: instructions, timestamp: Date.now() }],
-          }, { ...options, signal: event.signal, toolChoice: 'none',
-            ...(model.capabilities.thinkingSwitchable ? { reasoning: undefined } : {}) });
-          const response = await responseStream.result();
-          event.signal.throwIfAborted();
-          if (response.stopReason === 'aborted') throw new Error('Summary generation aborted');
-          if (response.stopReason === 'error') throw new Error(response.errorMessage ?? 'Summary generation failed');
-          if (response.content.some(block => block.type === 'toolCall')) throw new Error('Summary attempted to call a tool');
-          let message = response;
-          if (response.stopReason === 'length') {
-            const kept = attempt && small ? cutOffCheckpoint(response) : undefined;
-            if (!kept) throw new SummaryTokenLimit('Summary reached its output token limit');
-            message = kept;
-          }
-          const prose = message.content.filter(block => block.type === 'text').map(block => block.text).join('');
-          if (!prose.trim()) throw new Error('Summary generation returned no text');
-          // A small window's checkpoint must leave the next reply room: it is trimmed to its share.
-          const fitted = small ? fitCheckpoint(prose, Math.floor(share / parts), model.contextWindow) : prose;
-          if (message === response && fitted === prose) return responseStream;
-          const events = createAssistantMessageEventStream();
-          events.push({ type: 'done', reason: 'stop', message: { ...message, content: [{ type: 'text', text: fitted }] } });
-          events.end();
-          return events;
-        };
-        try {
-          const result = await compact(attempt ? consolidating(preparation) : preparation, ctx.model, undefined, undefined, event.customInstructions,
-            event.signal, model.capabilities.thinkingSwitchable ? 'off' : ctx.thinkingLevel, stream);
-          event.signal.throwIfAborted();
-          return { compaction: { ...result, summary: result.summary + state } };
-        } catch (error) {
-          if (!(error instanceof SummaryTokenLimit) || attempt === 1 || event.signal.aborted) throw error;
-        }
-      }
+        // A later system message adds instructions to the prompt from that point on. Pi sets no limit, because thinking
+        // could spend it before the summary is written; without thinking, a limit stops a summary that repeats itself.
+        const response = await integration.streamCompaction(piModel, {
+          ...context, messages: [...context.messages, { role: 'system', content: instructions, timestamp: Date.now() }],
+        }, { ...options, signal: event.signal, toolChoice: 'none',
+          ...(switchable ? { reasoning: undefined, maxTokens: Math.max(1, Math.floor(preparation.settings.reserveTokens * summaryShare)) } : {}) }).result();
+        event.signal.throwIfAborted();
+        if (response.stopReason === 'aborted') throw new Error('Summary generation aborted');
+        if (response.stopReason === 'error') throw new Error(response.errorMessage ?? 'Summary generation failed');
+        if (response.content.some(block => block.type === 'toolCall')) throw new Error('Summary attempted to call a tool');
+        const message = response.stopReason === 'length' ? cutOffCheckpoint(response) : response;
+        if (!message) throw new Error('Summary was cut off before its first complete line');
+        const prose = message.content.filter(block => block.type === 'text').map(block => block.text).join('');
+        if (!prose.trim()) throw new Error('Summary generation returned no text');
+        // The checkpoint must leave the work after it room: it is trimmed to its share.
+        const events = createAssistantMessageEventStream();
+        events.push({ type: 'done', reason: 'stop', message: { ...message, content: [{ type: 'text', text: fitCheckpoint(prose, share, model.contextWindow) }] } });
+        events.end();
+        return events;
+      };
+      const result = await compact(preparation, ctx.model, undefined, undefined, event.customInstructions,
+        event.signal, switchable ? 'off' : ctx.thinkingLevel, stream);
+      event.signal.throwIfAborted();
+      return { compaction: { ...result, summary: result.summary + state } };
     } catch (error) {
       // Throwing from a hook lets Pi fall through to its default summarizer.
       integration.setCompactionBlocked(true);

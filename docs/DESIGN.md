@@ -131,11 +131,16 @@ edits. At 16K or less, `reserveTokens` is only an eighth: Warp writes checkpoint
 threshold is the backstop.
 
 **Summaries** use Pi's helper through `session_before_compact`, with reasoning off where it is
-switchable. The prose targets `min(4000, responseReserve)` characters. A summary that hits its token
-limit is retried once at half the target, with the previous checkpoint passed as history, so it can
-shrink. Empty output, tool calls, errors and cancellation are not retried. If compaction fails, the
-history is kept, the run stops, and a gate blocks generation until `/compact` succeeds or a new
-session starts.
+switchable. The prose targets `min(4000, responseReserve)` characters. Pi sets no output limit,
+because thinking could use it up before the summary is written. With thinking off, Warp sets one:
+four fifths of the reserve, so a summary that repeats itself stops. A summary cut off there is kept
+to its last complete line. Pi refuses such a summary; Warp keeps it, marked, because a summary is
+decoded at temperature 0 and another attempt writes the same text. An item repeated within a section
+is kept once. Pi's update prompt preserves every item, so each checkpoint grows; one longer than an
+eighth of the window (`checkpointChars()`) loses its oldest completed items, then decisions, then
+context, but keeps the goal, work in progress, blockers and next steps. If compaction fails (no text,
+a tool call, an error), the history is kept, the run stops, and a gate blocks generation until
+`/compact` succeeds or a new session starts.
 
 ### Small windows
 
@@ -168,11 +173,9 @@ What Warp says about files (`src/provider/outline.ts`, `src/provider/file-check.
   matched nothing gets the closest file lines. Checkpoints in 16K–32K windows add a `## File State`
   section built from disk.
 
-In 16K–32K windows (`src/provider/compaction.ts`), the summary and File State share an eighth of the
-window (`checkpointChars()`); an overlong summary loses its oldest completed items, then decisions,
-then context, but keeps the goal, work in progress, blockers and next steps. A summary cut off on
-its retry is kept to its last complete line instead of stopping the task. Partial edits, the
-output and repeat guards, and the continuation gates stay off until the current request hits a trigger (`smallWindowEscalated()`): a `length` stop, a cut-off
+In 16K–32K windows (`src/provider/compaction.ts`), the summary shares its eighth of the window with
+File State. Partial edits, the output and repeat guards, and the continuation gates stay off until the
+current request hits a trigger (`smallWindowEscalated()`): a `length` stop, a cut-off
 summary (`cutOffMarker`) or a session-written STUB.
 
 ### Tiny windows

@@ -50,8 +50,8 @@ it.each(['manual', 'threshold', 'overflow'] as const)('uses stock Pi %s compacti
     summary: 'Old checkpoint', fromHook: true, details: { readFiles: ['old.ts'], modifiedFiles: ['changed.ts'] } }];
   const result = await h.run();
   expect(result?.compaction).toMatchObject({ firstKeptEntryId: 'kept', tokensBefore: 11032, details: { readFiles: ['new.ts', 'old.ts'], modifiedFiles: ['changed.ts'] } });
-  // Like a normal turn, a summary is bounded by the window alone.
-  expect(h.runtime.requests[0]).toMatchObject({ maxTokens: undefined, thinking: undefined, tools: [] });
+  // Four fifths of the reserve bound a summary; a normal turn is bounded by the window alone.
+  expect(h.runtime.requests[0]).toMatchObject({ maxTokens: 0.8 * h.event.preparation.settings.reserveTokens, thinking: undefined, tools: [] });
   expect(h.runtime.requests[0]?.systemPrompt).toContain('4000 characters');
   await h.saved();
   await h.normal();
@@ -62,46 +62,8 @@ it.each(['manual', 'threshold', 'overflow'] as const)('uses stock Pi %s compacti
 it('leaves mandatory thinking at its native policy', async () => {
   const h = harness(undefined, false);
   await h.run();
-  expect(h.runtime.requests[0]?.thinking).toBe('high');
-});
-
-it('retries a token-cap stop once and accepts a complete retry beyond the shorter target', async () => {
-  const checkpoint = 'Verified finding. '.repeat(180);
-  const runtime = new FakeRuntime();
-  const generate = runtime.generate.bind(runtime);
-  runtime.generate = async (request, options) => {
-    const first = runtime.requests.length === 0;
-    runtime.steps = [{ type: 'text', delta: first ? 'Partial checkpoint' : checkpoint }];
-    runtime.result = { stopReason: first ? 'length' : 'stop' };
-    return generate(request, options);
-  };
-  const h = harness(runtime);
-  expect(checkpoint.length).toBeGreaterThan(2000);
-  expect((await h.run())?.compaction?.summary).toContain(checkpoint);
-  expect(runtime.requests).toHaveLength(2);
-  expect(runtime.requests[1]?.systemPrompt).toContain('2000 characters');
-  expect(h.abort).not.toHaveBeenCalled();
-});
-
-it('rewrites rather than extends the previous checkpoint when an update reaches the token cap', async () => {
-  const runtime = new FakeRuntime();
-  const generate = runtime.generate.bind(runtime);
-  runtime.generate = async (request, options) => {
-    const first = runtime.requests.length === 0;
-    runtime.steps = [{ type: 'text', delta: first ? 'Partial checkpoint' : 'Consolidated checkpoint.' }];
-    runtime.result = { stopReason: first ? 'length' : 'stop' };
-    return generate(request, options);
-  };
-  const h = harness(runtime);
-  expect((await h.run())?.compaction?.summary).toContain('Consolidated checkpoint.');
-  const [update, rewrite] = runtime.requests.map(request => JSON.stringify(request.messages));
-  expect(update).toContain('<previous-summary>');
-  expect(update).toContain('PRESERVE all existing information');
-  // The retry still summarises the previous checkpoint and the new messages, as history to condense.
-  expect(rewrite).not.toContain('<previous-summary>');
-  expect(rewrite).not.toContain('PRESERVE all existing information');
-  expect(rewrite).toContain('Previously read old.ts.');
-  expect(rewrite).toContain('Audit the source files.');
+  // Thinking could spend a limit before the summary is written, so it gets none.
+  expect(h.runtime.requests[0]).toMatchObject({ thinking: 'high', maxTokens: undefined });
 });
 
 it('trims a small window\'s checkpoint to an eighth of the window, oldest completed items and decisions first', () => {
@@ -129,6 +91,14 @@ it('trims a small window\'s checkpoint to an eighth of the window, oldest comple
   expect(tight).toContain('### In Progress\n- [ ] Part 3: update loop.');
 });
 
+it('keeps a repeated item once, before it drops any other item', () => {
+  const checkpoint = (done: string[]) => ['## Goal', 'Build it.', '', '## Progress', '### Done', ...done, '', '## Next Steps', '1. Next part.'].join('\n');
+  const once = ['- [x] Step 1.', '- [x] Step 2.\n  - with a detail', '- [x] Step 3.'];
+  const repeated = checkpoint([...once, ...once, ...once]);
+  expect(fitCheckpoint(repeated, repeated.length, 65536)).toBe(checkpoint(once));
+  expect(fitCheckpoint(repeated, checkpoint(once).length, 65536)).toBe(checkpoint(once));
+});
+
 it('trims a small window\'s summary before Pi saves it', async () => {
   const long = ['## Goal', 'Build it.', '## Progress', '### Done', ...Array.from({ length: 600 }, (_, i) => `- [x] Step ${i}.`), '### In Progress', '- [ ] Next part.'].join('\n');
   const h = harness(new FakeRuntime([{ type: 'text', delta: long }]));
@@ -138,10 +108,18 @@ it('trims a small window\'s summary before Pi saves it', async () => {
   expect(summary).not.toContain('- [x] Step 0.');
   expect(summary).toContain('### In Progress\n- [ ] Next part.');
   expect(h.runtime.requests[0]?.systemPrompt).toContain('list only the latest 3 items under Done');
-  // A large window keeps the whole summary.
+  // A large window's share holds all of it.
   const large = harness(new FakeRuntime([{ type: 'text', delta: long }]), true, { ...model, contextWindow: 65536 });
   expect((await large.run())?.compaction?.summary).toContain('- [x] Step 0.');
   expect(large.runtime.requests[0]?.systemPrompt).not.toContain('latest 3 items');
+});
+
+it('trims a large window\'s summary to an eighth of the window too', async () => {
+  const contextWindow = 65536, long = ['## Goal', 'Build it.', '## Progress', '### Done', ...Array.from({ length: 3000 }, (_, i) => `- [x] Step ${i}.`), '## Next Steps', '1. Next part.'].join('\n');
+  const summary = (await harness(new FakeRuntime([{ type: 'text', delta: long }]), true, { ...model, contextWindow }).run())?.compaction?.summary ?? '';
+  expect(long.length).toBeGreaterThan(checkpointChars(contextWindow));
+  expect(summary.slice(0, summary.indexOf('\n\n<read-files>')).length).toBeLessThanOrEqual(checkpointChars(contextWindow));
+  expect(summary).toContain('- [x] Step 2999.\n## Next Steps\n1. Next part.');
 });
 
 it('states what a small window\'s written files hold on disk in the checkpoint, within its share', async () => {
@@ -168,19 +146,16 @@ it('states what a small window\'s written files hold on disk in the checkpoint, 
   expect((await large.run())?.compaction?.summary).not.toContain('File State');
 });
 
-it('keeps a small window\'s cut-off checkpoint to its last complete line when the shorter retry is cut off too', async () => {
+it.each([19456, 65536])('keeps a cut-off checkpoint to its last complete line in a %i-token window', async contextWindow => {
   const checkpoint = '## Goal\nBuild wordfreq.html.\n\n## Next Steps\n1. Write part 7.\n- `slow` is a seconds timer; `freeze';
   const runtime = new FakeRuntime([{ type: 'text', delta: checkpoint }], { stopReason: 'length' });
-  const h = harness(runtime);
+  const h = harness(runtime, true, { ...model, contextWindow });
   const summary = (await h.run())?.compaction?.summary;
-  expect(runtime.requests).toHaveLength(2);
+  expect(runtime.requests).toHaveLength(1);
   expect(summary).toContain('## Goal\nBuild wordfreq.html.\n\n## Next Steps\n1. Write part 7.\n\n[… the rest of this checkpoint was cut off at its output limit]');
   expect(summary).not.toContain('`freeze');
   expect(h.abort).not.toHaveBeenCalled();
   expect(h.notify).not.toHaveBeenCalled();
-  // A cut-off attempt with no complete line still fails.
-  runtime.steps = [{ type: 'text', delta: 'Partial checkpoint' }];
-  expect(await harness(runtime).run()).toEqual({ cancel: true });
 });
 
 it.each(['length', 'empty', 'error', 'tool'] as const)('stops after %s failure, gates normal generation, and allows manual recovery', async failure => {
@@ -188,14 +163,13 @@ it.each(['length', 'empty', 'error', 'tool'] as const)('stops after %s failure, 
     ? [{ type: 'tool-call', id: 'call', name: 'read', arguments: { path: 'x' } }]
     : [{ type: 'text', delta: failure === 'empty' ? '' : 'Partial checkpoint' }],
   { stopReason: failure === 'length' ? 'length' : failure === 'tool' ? 'toolUse' : 'stop' });
-  // A small window keeps a cut-off checkpoint instead; a large one fails as Pi would.
-  const h = harness(runtime, true, failure === 'length' ? { ...model, contextWindow: 65536 } : model);
+  // A cut-off checkpoint with no complete line has nothing to keep.
+  const h = harness(runtime);
   expect(await h.run()).toEqual({ cancel: true });
-  const attempts = failure === 'length' ? 2 : 1;
-  expect(runtime.requests).toHaveLength(attempts);
+  expect(runtime.requests).toHaveLength(1);
   expect(h.abort).toHaveBeenCalledOnce();
   expect((await h.normal()).errorMessage).toContain('Run /compact');
-  expect(runtime.requests).toHaveLength(attempts);
+  expect(runtime.requests).toHaveLength(1);
   runtime.steps = [{ type: 'text', delta: 'Recovered.' }]; runtime.result = { stopReason: 'stop' };
   h.event.reason = 'manual';
   expect((await h.run())?.compaction?.summary).toContain('Recovered.');
