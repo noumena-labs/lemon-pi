@@ -12,7 +12,7 @@ Run local `.uma` models in [Pi](https://github.com/earendil-works/pi) on your ow
 | --- | --- |
 | Windows x64 | NVIDIA, driver 580 or newer |
 | Linux x64 (glibc) | NVIDIA, driver 580 or newer |
-| macOS, Apple Silicon | Built in (Metal) |
+| macOS, Apple M3 or newer | Built in (Metal) |
 
 You also need:
 

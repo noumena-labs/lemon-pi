@@ -5,8 +5,11 @@ import type { WarpCapabilities } from './types.js';
 
 /** `description` is the artifact's own explanation of the tunable, when its package declared one. */
 export interface UmaTuningDomain { minimum: number; maximum: number; default: number; description?: string }
-/** `weightBytes` is the part of the weight arena that must fit on the device; Warp can keep the rest in system memory. */
-export interface UmaMetadata { modelRevision: string; family: string; sourceCheckpoint?: string; artifactIdentity: string; backend: string; maximumContext: number; weightBytes: number; tools: boolean; thinking: boolean; thinkingSwitchable?: boolean; reasoningEfforts?: string[]; defaultReasoningEffort?: string; continues: boolean; bakedPrompts?: number[]; samplingDefaults?: Record<string, unknown>; tuningDomains: Record<string, UmaTuningDomain> }
+/**
+ * `appleFamily` is the oldest Apple GPU family that a Metal artifact's kernels are correct on, when it states one.
+ * `weightBytes` is the part of the weight arena that must fit on the device; Warp can keep the rest in system memory.
+ */
+export interface UmaMetadata { modelRevision: string; family: string; sourceCheckpoint?: string; artifactIdentity: string; backend: string; appleFamily?: number; maximumContext: number; weightBytes: number; tools: boolean; thinking: boolean; thinkingSwitchable?: boolean; reasoningEfforts?: string[]; defaultReasoningEffort?: string; continues: boolean; bakedPrompts?: number[]; samplingDefaults?: Record<string, unknown>; tuningDomains: Record<string, UmaTuningDomain> }
 const limit = 32 * 1024 * 1024;
 
 /**
@@ -75,6 +78,8 @@ export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
   };
   const manifest = await section('manifest'), target = await section('target'), model = await section('model_interface');
   const text = (value: unknown, field: string): string => { if (typeof value !== 'string' || !value.trim()) throw new Error(`Missing UMA ${field}`); return value; };
+  const appleFamily: unknown = target?.apple_family;
+  if (appleFamily !== undefined && (!Number.isSafeInteger(appleFamily) || (appleFamily as number) < 1)) throw new Error('Invalid UMA Apple GPU family');
   const maximumContext: unknown = model?.generation?.max_context;
   if (!Number.isSafeInteger(maximumContext) || (maximumContext as number) < 1) throw new Error('Invalid UMA maximum context');
   // The arena's range comes from the table; its bytes are never read here.
@@ -135,7 +140,7 @@ export async function readUmaSource(source: UmaSource): Promise<UmaMetadata> {
   if (defaultEffort !== undefined && !(typeof defaultEffort === 'string' && Array.isArray(efforts) && efforts.includes(defaultEffort))) throw new Error('Invalid UMA default reasoning effort');
   return { modelRevision: text(manifest?.identity?.model_revision_id, 'model revision'), family: text(manifest?.identity?.model_family_id, 'family'),
     ...(typeof manifest?.identity?.source_checkpoint?.name === 'string' ? { sourceCheckpoint: manifest.identity.source_checkpoint.name } : {}),
-    artifactIdentity: text(manifest?.identity?.artifact_build_id, 'artifact identity'), backend: text(target?.backend, 'backend target'), maximumContext: maximumContext as number, weightBytes: weights.len - sparseBytes,
+    artifactIdentity: text(manifest?.identity?.artifact_build_id, 'artifact identity'), backend: text(target?.backend, 'backend target'), ...(appleFamily === undefined ? {} : { appleFamily: appleFamily as number }), maximumContext: maximumContext as number, weightBytes: weights.len - sparseBytes,
     tools: serving?.tools != null, thinking: serving?.thinking != null, thinkingSwitchable: serving?.thinking?.switchable === true,
     ...(efforts?.length ? { reasoningEfforts: efforts as string[] } : {}), ...(defaultEffort ? { defaultReasoningEffort: defaultEffort as string } : {}),
     continues: serving?.continues === true, ...(bakedPrompts.length ? { bakedPrompts } : {}),

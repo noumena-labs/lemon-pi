@@ -9,7 +9,7 @@ import { listUmaFiles, parseRepoSpec, resolveRevision, resolveUrl, searchModels,
 import { readRemoteUmaMetadata } from './remote-uma.js';
 import { downloadFile, type DownloadProgress } from './download.js';
 import { modelPath, readSidecar } from './models-dir.js';
-import { hostTarget, matchesTarget, unsupportedHost } from './target.js';
+import { appleFamily, hostTargets, matchesTarget, offeredBuilds, thisHost, unsupportedHost } from './target.js';
 
 
 export interface PullCandidate { repo: string; revision: string; file: UmaFile; url: string; target: string }
@@ -18,27 +18,29 @@ export interface FitVerdict { level: 'ok' | 'warn' | 'refuse'; message: string }
 /** Resolves `org/repo[/file.uma]` at a revision to its pinned commit and the `.uma` files there. */
 export async function resolvePull(spec: string, options: { revision?: string; modelsDir: string; signal?: AbortSignal }) {
   const { repo, file } = parseRepoSpec(spec);
-  // Each build runs on one target, so only this host's are offered or accepted.
-  const target = hostTarget();
-  const unsupported = unsupportedHost(target);
+  // Only builds that this host can run are accepted, and of each model only the best one is offered.
+  const targets = hostTargets();
+  const unsupported = unsupportedHost();
   if (unsupported) throw new Error(`${unsupported}.`);
   const revision = await resolveRevision(repo, options.revision, options.signal);
   const all = await listUmaFiles(repo, revision, options.signal);
   if (!all.length) throw new Error(`${repo} has no .uma files at ${options.revision ?? 'main'}`);
-  const files = all.filter(entry => matchesTarget(entry.path, target));
-  if (file !== undefined && !matchesTarget(file, target)) throw new Error(`${file} is built for a different machine${files.length ? `; download ${repo}/${files[0]!.path}${files.length > 1 ? ' or another of its builds' : ''} instead` : ''}.`);
+  const offered = offeredBuilds(all.map(entry => entry.path), targets);
+  const files = all.filter(entry => offered.includes(entry.path));
+  if (file !== undefined && !matchesTarget(file, targets)) throw new Error(`${file} is built for a different machine${files.length ? `; download ${repo}/${files[0]!.path}${files.length > 1 ? ' or another of its builds' : ''} instead` : ''}.`);
   if (!files.length) throw new Error(`${repo} has no build for this machine.`);
-  const chosen = file === undefined ? files.length === 1 ? files[0] : undefined : files.find(entry => entry.path === file);
+  const chosen = file === undefined ? files.length === 1 ? files[0] : undefined : all.find(entry => entry.path === file);
   if (file !== undefined && !chosen) throw new Error(`${repo} has no ${file}; it has ${files.map(entry => entry.path).join(', ')}`);
   const candidate = (entry: UmaFile): PullCandidate => ({ repo, revision, file: entry, url: resolveUrl(repo, revision, entry.path), target: modelPath(options.modelsDir, repo, entry.path) });
   return { repo, revision, files, candidate, chosen: chosen && candidate(chosen) };
 }
 
-/** Whether an artifact's weights can load on this GPU, judged from sealed metadata before any download. */
-export function fitVerdict(metadata: UmaMetadata, gpu: GpuInfo | undefined): FitVerdict {
-  const supported = metadata.backend === 'metal' ? process.platform === 'darwin' && process.arch === 'arm64'
-    : metadata.backend === 'cuda' && ((process.platform === 'win32' || process.platform === 'linux') && process.arch === 'x64');
+/** Whether an artifact can run on this GPU and its weights fit, judged from sealed metadata before any download. */
+export function fitVerdict(metadata: UmaMetadata, gpu: GpuInfo | undefined, host = thisHost()): FitVerdict {
+  const supported = metadata.backend === 'metal' ? host.platform === 'darwin' && host.arch === 'arm64'
+    : metadata.backend === 'cuda' && ((host.platform === 'win32' || host.platform === 'linux') && host.arch === 'x64');
   if (!supported) return { level: 'refuse', message: `The artifact targets ${metadata.backend}; this host needs a matching vendored Warp runtime.` };
+  if (metadata.appleFamily !== undefined && metadata.appleFamily > appleFamily(host)) return { level: 'refuse', message: `This model's GPU calculations are not supported on ${host.cpu || 'this Mac'}.` };
   const weights = gib(metadata.weightBytes);
   if (!gpu) return { level: 'warn', message: `Weights ${weights}; the GPU was not checked.` };
   // The same reserve a load keeps: weights that cannot fit even an otherwise empty card are refused, and
