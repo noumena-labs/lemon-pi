@@ -1,0 +1,28 @@
+// A step verifies a tree of drafts (dflash.metal df_select).
+#pragma once
+#include "qwen4.metalh"
+
+static_assert(ROWS <= 16u, "a tree word holds 16 ancestor bits");
+inline uint tree_word(uint anc, uint depth, uint parent) { return anc | (depth << 16) | (parent << 24); }
+inline uint tree_anc(device const uint* tree, uint r) { return tree[r] & 0xffffu; }
+inline uint tree_depth(device const uint* tree, uint r) { return (tree[r] >> 16) & 0xffu; }
+inline uint tree_parent(device const uint* tree, uint r) { return tree[r] >> 24; }
+// The row `back` places before row r on its path, or ROWS when that position is before the step.
+inline uint tree_back(device const uint* tree, uint r, uint back) {
+    if (back > tree_depth(tree, r)) return ROWS;
+    for (uint j = 0u; j < back; ++j) r = tree_parent(tree, r);
+    return r;
+}
+
+// The step before's accepted rows to their positions.
+template <class F>
+inline void tree_moves(device const uint* cursor, device const uint* gdn_prev, device const uint* tree_path, uint elements, uint at, uint threads, thread F& move) {
+    const uint prev = gdn_prev[0], n = min(cursor[0] - prev, ROWS);
+    uint path[ROWS];
+    bool any = false;
+    for (uint k = 1u; k < ROWS; ++k) { path[k] = tree_path[k]; any = any || (k < n && path[k] > k); }
+    if (!any) return;
+    for (uint e = at; e < elements; e += threads)
+        for (uint k = 1u; k < ROWS; ++k)
+            if (k < n && path[k] > k) move(e, prev + path[k], prev + k);
+}

@@ -1,0 +1,418 @@
+#pragma once
+#include "hc.metalh"
+#include "lanes.metalh"
+
+#define NO_CHOICE 0xffffffffu
+#define CHOICES (ROWS * EXPERTS_USED)
+#define ENTRY_WORDS 3u  // a table entry in `moe_ids`
+static_assert(ROWS <= 16u, "a table entry holds 16 rows' slots");
+// `mid` is expert-major
+#define MID_SHARED CHOICES
+
+// Routing (moe.cuh `route`): one simdgroup a row, a lane the eight experts 8 lane .. 8 lane + 7.
+inline void moe_route(device const long* router_sum, threadgroup uchar (*ids)[EXPERTS_USED], threadgroup float (*p)[EXPERT_SLOTS],
+                      uint r, uint live, uint lane) {
+    float v[8], top = 0.0f, w = 0.0f, total = 0.0f;
+    for (uint j = 0u; j < 8u; ++j) v[j] = r < live ? fix_get(router_sum[r * (EXPERTS + 1u) + 8u * lane + j], FIX) : 0.0f;
+    for (uint k = 0u; k < EXPERTS_USED; ++k) {
+        float b = v[0];
+        for (uint j = 1u; j < 8u; ++j) b = fmax(b, v[j]);
+        const uint kb = as_type<uint>(b), key = simd_max(kb ^ (uint(int(kb) >> 31) | 0x80000000u));
+        const float m = as_type<float>((key & 0x80000000u) ? key ^ 0x80000000u : ~key);
+        uint j0 = 8u;
+        for (uint j = 8u; j-- > 0u;) if (v[j] == m) j0 = j;
+        const uint id = simd_min(j0 < 8u ? 8u * lane + j0 : EXPERTS);
+        if (j0 < 8u && 8u * lane + j0 == id) v[j0] = -3.402823466e38f;
+        if (k == 0u) top = m;
+        const float e = fast::exp(m - top);
+        total += e;
+        if (lane == k) { w = e; if (r < live) ids[r][k] = uchar(id); }
+    }
+    if (r < live) {
+        if (lane < EXPERTS_USED) p[r][lane] = w / total;
+        if (lane == EXPERTS_USED) p[r][EXPERTS_USED] = sigmoidf(fix_get(router_sum[r * (EXPERTS + 1u) + EXPERTS], FIX));
+    } else if (lane < EXPERT_SLOTS) p[r][lane] = 0.0f;
+}
+
+static_assert(EXPERTS == 256u && EXPERTS_USED == 8u, "an expert a thread of 256; a row's ids two words");
+struct MoeTableTg {
+    uint3 ent[CHOICES];
+    uchar first[CHOICES];
+};
+inline void moe_table_clear(threadgroup MoeTableTg& tt, uint lid) { if (lid < CHOICES) tt.first[lid] = uchar(0); }
+template <ushort R>
+inline void moe_table_scan(threadgroup const uchar (*ids)[EXPERTS_USED], uint live, threadgroup MoeTableTg& tt, uint e) {
+    uint lo = ~0u, hi = ~0u, key = ~0u;  // every nibble 15 (not chosen)
+    const uint rows = min(live, uint(R));
+    for (uint r = 0u; r < rows; ++r) {
+        uint slot = 15u;
+        threadgroup const uint* w = reinterpret_cast<threadgroup const uint*>(ids[r]);
+        const uint a = w[0] ^ (e * 0x01010101u), b = w[1] ^ (e * 0x01010101u);
+        const uint za = (a - 0x01010101u) & ~a & 0x80808080u, zb = (b - 0x01010101u) & ~b & 0x80808080u;  // the lowest set bit: a zero byte
+        if (za) slot = ctz(za) >> 3u;
+        else if (zb) slot = 4u + (ctz(zb) >> 3u);
+        if (slot != 15u && key == ~0u) key = r * EXPERTS_USED + slot;
+        if (r < 8u) lo ^= (15u ^ slot) << (4u * r);
+        else hi ^= (15u ^ slot) << (4u * (r - 8u));
+    }
+    if (key != ~0u) { tt.ent[key] = uint3(e, lo, hi); tt.first[key] = uchar(1); }
+}
+// Returns the count on every thread.
+template <ushort R>
+inline uint moe_table_place(threadgroup const MoeTableTg& tt, threadgroup uint3* table, uint lid) {
+    constexpr uint G = R * EXPERTS_USED / 32u;  // simdgroups of choices
+    const uint lane = lid & 31u, sid = lid >> 5u;
+    uint before = 0u, total = 0u;
+    for (uint g = 0u; g < G; ++g) {
+        const uint n = popcount(uint(ulong(simd_ballot(tt.first[32u * g + lane] != uchar(0)))));
+        if (g < sid) before += n;
+        total += n;
+    }
+    if (sid < G) {
+        const bool mine = tt.first[lid] != uchar(0);
+        const uint at = before + simd_prefix_exclusive_sum(mine ? 1u : 0u);
+        if (mine) table[at] = tt.ent[lid];
+    }
+    return total;
+}
+inline uint moe_slot(uint3 entry, uint r) { return ((r < 8u ? entry.y : entry.z) >> (4u * (r & 7u))) & 15u; }
+// The 8-row groups of a 16-row tile that chose the entry: bit 0 rows 0..7, bit 1 rows 8..15.
+inline uint moe_groups(uint3 entry) { return (entry.y != ~0u ? 1u : 0u) | (entry.z != ~0u ? 2u : 0u); }
+inline uint moe_chose(uint w) { const uint t = ~w; return (t | (t >> 1u) | (t >> 2u) | (t >> 3u)) & 0x11111111u; }
+inline uint moe_mask8(uint w) {  // the chosen rows of a slot word, bit r for row r
+    uint t = moe_chose(w);
+    t = (t | (t >> 3u)) & 0x03030303u;
+    t = (t | (t >> 6u)) & 0x000F000Fu;
+    return (t | (t >> 12u)) & 0xFFu;
+}
+inline uint moe_mask(uint3 entry) { return moe_mask8(entry.y) | (moe_mask8(entry.z) << 8u); }
+inline bool moe_packs(uint3 entry) { return entry.z != ~0u && popcount(moe_mask(entry)) <= 8u; }
+inline uint moe_pos(uint3 entry, uint r) { return moe_packs(entry) ? popcount(moe_mask(entry) & ((1u << r) - 1u)) : r; }
+// The row at position p of an entry `moe_packs` or only rows 0..7 chose, or ROWS when no row is there.
+inline uint moe_row(uint3 entry, uint p) {
+    if (entry.z == ~0u) return moe_slot(entry, p) != 15u ? p : ROWS;
+    uint m = moe_mask(entry);
+    for (uint i = 0u; i < p; ++i) m &= m - 1u;
+    return m != 0u ? ctz(m) : ROWS;
+}
+inline void moe_put_entry(device uint* moe_ids, uint i, uint total, threadgroup const uint3* table) {
+    if (i < total) { moe_ids[ENTRY_WORDS * i] = table[i].x; moe_ids[ENTRY_WORDS * i + 1u] = table[i].y; moe_ids[ENTRY_WORDS * i + 2u] = table[i].z; }
+    else moe_ids[ENTRY_WORDS * i] = NO_CHOICE;
+}
+
+// The routing as its own launch.
+struct RouteShared {
+    uchar ids[ROWS][EXPERTS_USED];
+    float p[ROWS][EXPERT_SLOTS];
+    uint3 table[CHOICES];
+    uint total;
+    MoeTableTg tt;
+};
+
+template <ushort R>
+inline void moe_route_rows(threadgroup RouteShared& st, device const uint* verify_rows, device const long* router_sum,
+                           device uint* moe_ids, device float* moe_p, uint lid) {
+    const uint live = verify_rows[0], lane = lid & 31u, sid = lid >> 5u;
+    moe_route(router_sum, st.ids, st.p, sid, live, lane);
+    if constexpr (R > 8u) moe_route(router_sum, st.ids, st.p, sid + 8u, live, lane);
+    moe_table_clear(st.tt, lid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    moe_table_scan<R>(st.ids, live, st.tt, lid);
+    for (uint i = lid; i < R * EXPERT_SLOTS; i += 256u) moe_p[i] = st.p[i / EXPERT_SLOTS][i % EXPERT_SLOTS];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    { const uint t = moe_table_place<R>(st.tt, st.table, lid); if (lid == 0u) st.total = t; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < CHOICES) moe_put_entry(moe_ids, lid, st.total, st.table);
+}
+
+// The step's table from `moe_ids`: an entry a thread; the last valid one (or an empty table) sets the count.
+inline void moe_load_table(device const uint* moe_ids, threadgroup uint3* table, threadgroup uint& total, uint lid) {
+    if (lid < CHOICES) {
+        device const uint* at = moe_ids + ENTRY_WORDS * lid;
+        const uint3 t = uint3(at[0], at[1], at[2]);
+        const bool next = lid + 1u < CHOICES && at[ENTRY_WORDS] != NO_CHOICE;
+        table[lid] = t;
+        if (t.x != NO_CHOICE && !next) total = lid + 1u;
+        if (lid == 0u && t.x == NO_CHOICE) total = 0u;
+    }
+}
+
+// Gate/up: Grid 80 (4 x 20 M5 GPU cores), 256 threads (8 simdgroups): a threadgroup a tile pair, K over its simdgroups.
+#define GU_THREADS 256u
+#define GU_SH_TILES 16u
+
+template <bool ROUTES> struct GuRouting { uchar ids[ROWS][EXPERTS_USED]; float p[ROWS][EXPERT_SLOTS]; MoeTableTg tt; };
+template <> struct GuRouting<false> {};
+
+template <uint F, bool ROUTES = false>
+struct GuShared {
+    GuRouting<ROUTES> route;
+    uint3 table[CHOICES];
+    uint total;
+    float part[2][8][8][32];
+    A10Tab<A10<F>::TAB> tab;
+};
+
+// ROUTES reads `router_sum` and, up to 8 rows, writes `moe_ids` and `moe_p`.
+template <uint F, bool ROUTES, ushort R>
+inline void moe_gate_up(threadgroup GuShared<F, ROUTES>& st, device const uint* verify_rows, device const long* router_sum,
+                        device uint* moe_ids, device float* moe_p, device const half* mix_h, device const uchar* w, device const uchar* ws, device half* mid,
+                        device const char* mix_q8, device const float* mix_d,
+                        device uint* mid_amax, device const half* mix_hx, uint lid, uint c, uint grid) {
+    constexpr uint NO = A10_O(R);
+    const uint live = verify_rows[0], lane = lid & 31u, sid = lid >> 5u;
+    const uint r0 = l32_r0(lane), c0 = l32_c0(lane), c1 = c0 + 16u;
+    if constexpr (ROUTES && R <= 8u) {
+        moe_route(router_sum, st.route.ids, st.route.p, sid, live, lane);
+        moe_table_clear(st.route.tt, lid);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        moe_table_scan<R>(st.route.ids, live, st.route.tt, lid);
+        if (c == 0u) for (uint i = lid; i < R * EXPERT_SLOTS; i += GU_THREADS) moe_p[i] = st.route.p[i / EXPERT_SLOTS][i % EXPERT_SLOTS];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        { const uint t = moe_table_place<R>(st.route.tt, st.table, lid); if (lid == 0u) st.total = t; }
+    } else {
+        moe_load_table(moe_ids, st.table, st.total, lid);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint total = st.total;
+    if constexpr (ROUTES && R <= 8u) {
+        if (c == 0u && lid < CHOICES) moe_put_entry(moe_ids, lid, total, st.table);
+    }
+
+    // A threadgroup an item, an item a tile pair (gate tile t, up tile 16 + t) of one expert.
+    if constexpr (A10<F>::TAB > 0u && !I8<F>::ON) {
+        A10<F>::table(st.tab.ptr(), lid, GU_THREADS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const auto src8 = i8_rows<R>(reinterpret_cast<device int8_t*>(const_cast<device char*>(mix_q8)), mix_d, HIDDEN);
+    const uint is_up = sid >> 2u, q = sid & 3u;
+    const uint routed_items = total * GU_SH_TILES, items = (live > 0u ? GU_SH_TILES : 0u) + routed_items;
+    const ulong exp_bytes = A10Mat<F>(w, 2u * EXPERT_WIDTH, HIDDEN).bytes();
+    const uint pub0 = (c0 ^ ((r0 & 1u) << 4u)), pub1 = (c1 ^ ((r0 & 1u) << 4u)), col_sw = lane ^ ((sid & 1u) << 4u);
+    uint k = 0u;  // phases so far
+    for (uint it = c; it < items; it += grid) {
+        const uint item = it < routed_items ? GU_SH_TILES + it : it - routed_items;
+        float4 o[NO];
+        uint3 entry = uint3(0u);  // the shared expert's: every row (slot 0)
+        uint tile, mid_e = MID_SHARED;
+        uint gs = R > 8u ? 3u : 1u;  // the row groups the item finishes: bit g, rows 8 g .. 8 g + 7
+        bool packed = false;
+        if (item < GU_SH_TILES) {
+            tile = item;
+            const A10Mat<FMT_Q80> MS(ws, 2u * EXPERT_WIDTH, HIDDEN);
+            a10_matrix_dev<FMT_Q80, R>(MS, is_up * GU_SH_TILES + tile, const_cast<device half*>(mix_h), HIDDEN,
+                                          (device const float*)nullptr, q * 16u, q * 16u + 16u, lane, nullptr, o);
+        } else {
+            const uint pair = item - GU_SH_TILES;
+            mid_e = pair >> 4u;
+            entry = st.table[mid_e];
+            tile = pair & 15u;
+            const A10Mat<F> M(w + ulong(entry.x) * exp_bytes, 2u * EXPERT_WIDTH, HIDDEN);
+            if constexpr (R > 8u) gs = moe_groups(entry);
+            if constexpr (I8<F>::ON && R > 8u) packed = popcount(moe_mask(entry)) <= 8u;
+            if (packed) {
+                if constexpr (I8<F>::ON)
+                    a10_i8_rows<F>(M, is_up * GU_SH_TILES + tile, reinterpret_cast<device const int8_t*>(mix_q8), mix_d, HIDDEN,
+                                   moe_row(entry, r0), 2u * q, 2u * q + 2u, lane, o);
+            } else if (R > 8u && gs != 3u) {  // a half format's entry one 8-row group chose
+                if constexpr (!I8<F>::ON) {
+                    const uint gg = gs >> 1u;
+                    a10_matrix_dev<F, 8>(M, is_up * GU_SH_TILES + tile, const_cast<device half*>(mix_hx) + gg * 8u * HIDDEN, HIDDEN,
+                                         (device const float*)nullptr, q * 16u, q * 16u + 16u, lane, st.tab.ptr(), o);
+                }
+            } else if constexpr (I8<F>::ON) {
+                auto src = src8;
+                a10_i8<F, R>(M, is_up * GU_SH_TILES + tile, src, HIDDEN, 2u * q, 2u * q + 2u, lane, o);
+            } else {
+                a10_matrix_dev<F, R>(M, is_up * GU_SH_TILES + tile, const_cast<device half*>(mix_hx), HIDDEN,
+                                        (device const float*)nullptr, q * 16u, q * 16u + 16u, lane, st.tab.ptr(), o);
+            }
+        }
+        const bool routed = mid_e != MID_SHARED;  // a routed entry's mids are its down's operand: X order
+        device half* base = mid + ulong(mid_e * ROWS) * EXPERT_WIDTH + tile * 32u + (routed ? l32_x(lane) : lane);
+        // One phase: a tile row's sums published, then the tile row sid's finished: row r at position pos.
+        auto phase = [&](uint r, uint pos, float4 a, float4 b) {
+            threadgroup float (*part)[8][32] = st.part[k & 1u];
+            *reinterpret_cast<threadgroup float4*>(&part[sid][r0][pub0]) = a;
+            *reinterpret_cast<threadgroup float4*>(&part[sid][r0][pub1]) = b;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            ++k;
+            if (r < live && moe_slot(entry, r) != 15u) {
+                float gt = part[0][sid][col_sw], ut = part[4][sid][col_sw];
+                for (uint s = 1u; s < 4u; ++s) { gt += part[s][sid][col_sw]; ut += part[4u + s][sid][col_sw]; }
+                const half h = half(silu(gt) * ut);
+                if (pos == ~0u) pos = moe_pos(entry, r);
+                base[ulong(pos) * EXPERT_WIDTH] = h;
+                // The routed rows' |mid| maxima a superblock, with which moe_mid_q8 puts the mids under Q8_K for the integer downs.
+                if (routed) {
+                    const float m = simd_max(abs(float(h)));
+                    if (lane == 0u && m > 0.0f) amax_put(mid_amax + (mid_e * ROWS + pos) * 2u + (tile >> 3u), m);
+                }
+            }
+        };
+        if (packed) {
+            phase(moe_row(entry, sid), sid, o[0], o[1]);
+        } else {
+            if (gs & 1u) phase(sid, ~0u, o[0], o[1]);
+            if constexpr (R > 8u) {
+                if (gs == 3u) phase(8u + sid, ~0u, o[2], o[3]);
+                else if (gs == 2u) phase(8u + sid, ~0u, o[0], o[1]);
+            }
+        }
+    }
+}
+
+inline void mid_quantize(device const uint* moe_ids, device const half* mid, device const uint* mid_amax, device char* mid_q8,
+                   device float* mid_d, uint lid, uint tg) {
+    const uint e = tg >> 1u, sb = tg & 1u, lane = lid & 31u;
+    if (moe_ids[ENTRY_WORDS * e] == NO_CHOICE) return;
+    for (uint r = lid >> 5u; r < ROWS; r += 8u) {
+    const uint at = (e * ROWS + r) * 2u + sb;
+    const float am = as_type<float>(mid_amax[at]);
+    const float isc = q8k_iscale(-am);
+    const ulong off = ulong(e * ROWS + r) * EXPERT_WIDTH + sb * 256u + 8u * lane;
+    char4 qa = char4(0), qb = char4(0);
+    if (am > 0.0f) {
+        const half4 a = *reinterpret_cast<device const half4*>(mid + off), b = *reinterpret_cast<device const half4*>(mid + off + 4u);
+        qa = char4(q8k_value(a.x, isc), q8k_value(a.y, isc), q8k_value(a.z, isc), q8k_value(a.w, isc));
+        qb = char4(q8k_value(b.x, isc), q8k_value(b.y, isc), q8k_value(b.z, isc), q8k_value(b.w, isc));
+    }
+    *reinterpret_cast<device uint2*>(mid_q8 + off) = uint2(as_type<uint>(qa), as_type<uint>(qb));
+    if (lane == 0u) mid_d[at] = q8k_step(isc);
+    }
+}
+
+// Down: Grid HIDDEN_BLOCKS (64), 256 threads (8 simdgroups): a threadgroup the 32 hidden columns it adds to the streams.
+#define DOWN_THREADS HC_THREADS
+
+template <uint F>
+struct DownShared {
+    uint3 table[CHOICES];
+    uint total;
+    A10Tab<A10<F>::TAB> tab;
+    float4 sums[8 * ROWS * 32 / 4];
+};
+
+// An entry's routed mids against the down's tile hb: positions 0..RT-1 of entry e, A10_O(RT) sums a lane.
+template <uint F, ushort RT>
+inline void moe_down_tile(A10Mat<F> M, uint hb, uint e, device const half* mid, device const char* mid_q8, device const float* mid_d,
+                          uint lane, threadgroup uchar* tab, thread float4* eo) {
+    if constexpr (I8<F>::ON) {
+        auto src = i8_rows<RT>(reinterpret_cast<device int8_t*>(const_cast<device char*>(mid_q8)) + ulong(e * ROWS) * EXPERT_WIDTH,
+                               mid_d + e * ROWS * (EXPERT_WIDTH / 256u), EXPERT_WIDTH);
+        a10_i8<F, RT>(M, hb, src, EXPERT_WIDTH, 0u, EXPERT_WIDTH / 256u, lane, eo);
+    } else {
+        a10_matrix_dev<F, RT>(M, hb, const_cast<device half*>(mid + ulong(e * ROWS) * EXPERT_WIDTH), EXPERT_WIDTH,
+                              (device const float*)nullptr, 0u, EXPERT_WIDTH / 32u, lane, tab, eo);
+    }
+}
+
+struct DownOut {
+    threadgroup const float (*out)[HIDDEN_BLOCK];
+    float operator()(uint r, uint, uint i) const { return out[r][i]; }
+};
+
+template <uint F, bool COLS, bool BF, ushort R>
+inline void moe_down(threadgroup DownShared<F>& st, device const uint* verify_rows, device const uint* moe_ids, device const float* moe_p,
+                     device const half* mid, device const uchar* w, device const uchar* ws,
+                     device const float* gains, device float* res, device const float* norm_next, device half* hy,
+                     device float* ss, device const char* mid_q8, device const float* mid_d, uint lid, uint hb) {
+    const uint live = verify_rows[0], lane = lid & 31u, sid = lid >> 5u;
+    const uint r0 = l32_r0(lane), c0 = l32_c0(lane), c1 = c0 + 16u;
+    if constexpr (!I8<F>::ON) A10<F>::table(st.tab.ptr(), lid, DOWN_THREADS);
+    moe_load_table(moe_ids, st.table, st.total, lid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint total = st.total;
+
+    // Shared expert (`q80.m4`), split-K=8 (2 blocks per SG) directly on its entry of `mid` (MID_SHARED).
+    constexpr uint NO = A10_O(R);
+    const A10Mat<FMT_Q80> MS(ws, HIDDEN, EXPERT_WIDTH);
+    const ulong exp_bytes = A10Mat<F>(w, HIDDEN, EXPERT_WIDTH).bytes();
+    threadgroup float (*out)[HIDDEN_BLOCK] = reinterpret_cast<threadgroup float (*)[HIDDEN_BLOCK]>(R <= 8u ? st.sums + 8u * 32u : st.sums);
+    // The shared expert's K slice sid, its sums in so.
+    auto shared_tile = [&](thread float4* so) {
+        a10_matrix_dev<FMT_Q80, R>(MS, hb, const_cast<device half*>(mid + ulong(MID_SHARED * ROWS) * EXPERT_WIDTH),
+                                   EXPERT_WIDTH, (device const float*)nullptr, sid * 2u, sid * 2u + 2u, lane, nullptr, so);
+    };
+    if constexpr (R <= 8u) {
+        // DR: a thread holds its row's sums in registers; every entry is an 8-row tile at the rows' own positions.
+        float4 acc[2] = {float4(0.0f), float4(0.0f)};
+        for (uint e = sid; e < total; e += 8u) {
+            const uint3 entry = st.table[e];
+            const A10Mat<F> M(w + ulong(entry.x) * exp_bytes, HIDDEN, EXPERT_WIDTH);
+            float4 eo[2];
+            moe_down_tile<F, 8>(M, hb, e, mid, mid_q8, mid_d, lane, st.tab.ptr(), eo);
+            const uint slot = moe_slot(entry, r0);
+            if (slot != 15u) {
+                const float p = moe_p[r0 * EXPERT_SLOTS + slot];
+                acc[0] = fma(eo[0], float4(p), acc[0]); acc[1] = fma(eo[1], float4(p), acc[1]);
+            }
+        }
+        if (live > 0u) {
+            float4 so[NO];
+            shared_tile(so);
+            if (r0 < live) {
+                const float ps = moe_p[r0 * EXPERT_SLOTS + EXPERTS_USED];
+                acc[0] = fma(so[0], float4(ps), acc[0]); acc[1] = fma(so[1], float4(ps), acc[1]);
+            }
+        }
+        // The eight simdgroups' sums, half the columns at a time through a 4 KiB stage: the adds in a10_reduce's order.
+        for (uint i = 0u; i < 2u; ++i) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            st.sums[sid * 32u + lane] = acc[i];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sid == 0u) {
+                float4 v = acc[i];
+                for (uint q = 1u; q < 8u; ++q) v += st.sums[q * 32u + lane];
+                const uint col = i ? c1 : c0;
+                for (uint k = 0u; k < 4u; ++k) out[r0][col + k] = v[k];
+            }
+        }
+    } else {
+        threadgroup float (*sums)[ROWS][32] = reinterpret_cast<threadgroup float (*)[ROWS][32]>(st.sums);
+        for (uint g = 0u; g < 2u; ++g) {
+            *reinterpret_cast<threadgroup float4*>(&sums[sid][r0 + 8u * g][c0]) = 0.0f;
+            *reinterpret_cast<threadgroup float4*>(&sums[sid][r0 + 8u * g][c1]) = 0.0f;
+        }
+        auto add = [&](uint r, float4 v0, float4 v1, uint slot) {
+            const float p = moe_p[r * EXPERT_SLOTS + slot];
+            threadgroup float4* a = reinterpret_cast<threadgroup float4*>(&sums[sid][r][c0]);
+            threadgroup float4* b = reinterpret_cast<threadgroup float4*>(&sums[sid][r][c1]);
+            *a = fma(v0, float4(p), *a); *b = fma(v1, float4(p), *b);
+        };
+        for (uint e = sid; e < total; e += 8u) {
+            const uint3 entry = st.table[e];
+            const A10Mat<F> M(w + ulong(entry.x) * exp_bytes, HIDDEN, EXPERT_WIDTH);
+            if (popcount(moe_mask(entry)) <= 8u) {
+                float4 eo[2];
+                moe_down_tile<F, 8>(M, hb, e, mid, mid_q8, mid_d, lane, st.tab.ptr(), eo);
+                const uint r = moe_row(entry, r0);
+                if (r < ROWS) add(r, eo[0], eo[1], moe_slot(entry, r));
+            } else {
+                float4 eo[NO];
+                moe_down_tile<F, R>(M, hb, e, mid, mid_q8, mid_d, lane, st.tab.ptr(), eo);
+                for (uint g = 0u; g < 2u; ++g) {
+                    const uint slot = moe_slot(entry, r0 + 8u * g);
+                    if (slot != 15u) add(r0 + 8u * g, eo[2u * g], eo[2u * g + 1u], slot);
+                }
+            }
+        }
+        if (live > 0u) {
+            float4 so[NO];
+            shared_tile(so);
+            for (uint g = 0u; g < 2u; ++g)
+                if (r0 + 8u * g < live) add(r0 + 8u * g, so[2u * g], so[2u * g + 1u], EXPERTS_USED);
+        }
+        // One barrier, then a thread two of the tile's 512 sums, the simdgroups added in order.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = 2u * lid; i < 2u * lid + 2u; ++i) {
+            const uint r = i >> 5u, col = i & 31u;
+            float v = sums[0][r][col];
+            for (uint q = 1u; q < 8u; ++q) v += sums[q][r][col];
+            out[r][col] = v;  // sums[0][r][col], read by this thread only
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const DownOut o{out};
+    hc_write<COLS, BF>(o, live, hb, res, res, gains, norm_next, hy, ss, lid);
+}

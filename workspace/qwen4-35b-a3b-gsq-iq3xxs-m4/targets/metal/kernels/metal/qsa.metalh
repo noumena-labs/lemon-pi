@@ -1,0 +1,594 @@
+// QSA attention, one layer, ROWS token rows on Apple10 matmul2d (lanes.metalh).
+#pragma once
+#include "hc.metalh"
+#include "kv.metalh"
+#include "rope.metalh"
+
+#define HEADS 16u
+#define HEADS_A_KV 8u
+#define IDX_HEADS 4u
+#define QSA_THREADS 256u
+
+// hc_up_attn: grid HIDDEN_BLOCKS, HC_THREADS.
+inline void hc_up_attn_body(threadgroup UpShared& sh, uint rows, device const float* attn_lo, device const float* res,
+                            device const float* hc_attn_norm, device const uchar* hc_attn_up, device float* hc_gains, device long* router_sum,
+                            device half* mix_h, device float* mix_xsum, device bfloat* mix_bf,
+                            device const uint* cursor, device const uint* gdn_prev, device const uint* tree_path, device char* kv_k,
+                            device char* kv_v, device float* kv_d, device float* idx_raw, uint lid, uint hb) {
+    auto move = [&](uint e, uint from, uint to) {
+        if (e < 128u) {
+            const uint kv = e >> 6, w = e & 63u;
+            reinterpret_cast<device uint*>(kv_k + kv_at(to, kv))[w] = reinterpret_cast<device const uint*>(kv_k + kv_at(from, kv))[w];
+        } else if (e < 256u) {
+            const uint kv = (e - 128u) >> 6, w = e & 63u;
+            reinterpret_cast<device uint*>(kv_v + kv_at(to, kv))[w] = reinterpret_cast<device const uint*>(kv_v + kv_at(from, kv))[w];
+        } else if (e < 260u) {
+            const uint kv = (e - 256u) >> 1, w = e & 1u;
+            kv_d[kv_step(to, kv) + w] = kv_d[kv_step(from, kv) + w];
+        } else idx_raw[raw_at(to) + e - 260u] = idx_raw[raw_at(from) + e - 260u];
+    };
+    const uint at = hb * HC_THREADS + lid, threads = HIDDEN_BLOCKS * HC_THREADS;
+    tree_moves(cursor, gdn_prev, tree_path, 260u + IDX_DIM, at, threads, move);
+    clear_for_attn(router_sum, rows, at, threads);
+    // The mix as bfloats too, once, for qsa_in's BF16 tiles (attn_kv, the indexer).
+    auto emit = [&](uint r, uint c, float4 x, thread const auto& sum8) {
+        const float v = sum8(dot(float4(half4(x)), float4(1.0f)));
+        if (c == 0u) mix_xsum[hb * ROWS + r] = v;
+        *reinterpret_cast<device bfloat4*>(mix_bf + r * HIDDEN + hb * HIDDEN_BLOCK + c) = bfloat4(x);
+    };
+    BY_ROWS(rows, (hc_up<UP_PLAIN, false, R>(sh, rows, hb, attn_lo, res, hc_attn_norm, hc_attn_up, nullptr, mix_h, hc_gains, nullptr, lid, emit)));
+}
+
+#define QI_X 8192u
+template <uint F>
+struct QsaInShared {
+    union {
+        struct {
+            float val[ROWS][HEAD_DIM];  // 16 KiB at 16 rows
+            A10Tab<A10<F>::TAB> tab;  // 4 B or 1 KiB
+        } f;
+        float4 part[8 * 32 * A10_O(ROWS)];  // 16 KiB at 16 rows (TG 36 split-K=2 reduction)
+    } u;
+};
+
+template <uint J> inline float sg_sumsq(thread const float (&x)[J]) {
+    float s = xor_sum(x[0] * x[0]);
+    for (uint j = 1u; j < J; ++j) s += xor_sum(x[j] * x[j]);
+    return s;
+}
+template <uint J> inline float sg_amax(thread const float (&x)[J]) {
+    float m = fabs(x[0]);
+    for (uint j = 1u; j < J; ++j) m = fmax(m, fabs(x[j]));
+    return xor_max(m);
+}
+// The partial rotation of dims (i, i + 32), i = lane < 32: a lane's own pair.
+template <uint J> inline void sg_rope(thread float (&x)[J], uint pos, uint lane) {
+    float c, s;
+    rope_cs(pos, lane, c, s);
+    const float a = x[0], b = x[1];
+    x[0] = a * c - b * s;
+    x[1] = a * s + b * c;
+}
+inline void qsa_finish_rows(threadgroup const float (&val)[ROWS][HEAD_DIM], uint U, uint rows, uint p0, uint shift, device const uint* tree,
+                            device const float* q_norm, device const float* k_norm, device char* aq, device float* aq_d,
+                            device char* kv_k, device char* kv_v, device float* kv_d, uint lid) {
+    const bool query = U < HEADS, key = U >= HEADS && U < HEADS + 2u;
+    const uint lane = lid & 31u;
+    for (uint r = lid >> 5u; r < rows; r += QSA_THREADS / 32u) {
+        float x[HEAD_DIM / 32u];
+        for (uint j = 0u; j < HEAD_DIM / 32u; ++j) x[j] = val[r][lane + 32u * j];
+        if (query || key) {
+            const float inv = rsqrt(sg_sumsq(x) * (1.0f / HEAD_DIM) + RMS_EPS);
+            device const float* n = query ? q_norm : k_norm;
+            for (uint j = 0u; j < HEAD_DIM / 32u; ++j) x[j] *= inv * n[lane + 32u * j];
+            sg_rope(x, p0 + tree_depth(tree, r) - shift, lane);
+        }
+        const uint bits = as_type<uint>(sg_amax(x));
+        const float qi = q8_inv(bits);
+        device char* dst = query ? aq + (((U >> 3) * ROWS + r) * HEADS_A_KV + (U & 7u)) * HEAD_DIM  // [kv][row][head][256]
+                                 : (key ? kv_k : kv_v) + kv_at(p0 + r, U & 1u);
+        for (uint j = 0u; j < HEAD_DIM / 32u; ++j) dst[lane + 32u * j] = q8_byte(x[j], qi);
+        if (lane == 0u) {
+            if (query) aq_d[((U >> 3) * ROWS + r) * HEADS_A_KV + (U & 7u)] = q8_step(bits);
+            else kv_d[kv_step(p0 + r, U & 1u) + (key ? 0u : 1u)] = q8_step(bits);
+        }
+    }
+}
+#define IDX_J (IDX_DIM / 32u)
+inline void idx_rows(thread float (&x)[IDX_J], uint pos, device const float* n, uint lane) {
+    const float inv = rsqrt(sg_sumsq(x) * (1.0f / IDX_DIM) + RMS_EPS);
+    for (uint j = 0u; j < IDX_J; ++j) x[j] = x[j] * inv * n[lane + 32u * j];
+    sg_rope(x, pos, lane);
+}
+inline void idx_key_rows(threadgroup const float (&val)[ROWS][HEAD_DIM], uint rows, uint p0, uint shift, device const uint* tree,
+                         device const uint* gdn_prev, device const float* ik_norm, device float* idx_raw, device half* idx_pool,
+                         device half* idx_vpool, uint lid) {
+    const uint lane = lid & 31u, w = lid >> 5u;
+    uint vx[4], nv = 0u;  // the blocks the step before's accepted rows completed
+    for (uint x = gdn_prev[1] + 1u; x < p0 && nv < 4u; ++x) if ((x & 3u) == 3u) vx[nv++] = x;
+    float y[IDX_J];  // simdgroup w < nv
+    if (w < nv)
+        for (uint j = 0u; j < IDX_J; ++j) {
+            const uint d = lane + 32u * j;
+            float s = idx_raw[raw_at(vx[w]) + d];
+            for (uint k = 1u; k < 4u; ++k) s += idx_raw[raw_at(vx[w] - k) + d];
+            y[j] = s * 0.25f;
+        }
+    threadgroup_barrier(mem_flags::mem_device);
+    for (uint r = w; r < rows; r += QSA_THREADS / 32u) {
+        const uint dr = min(tree_depth(tree, r), r), at = p0 + dr;
+        float x[IDX_J];
+        for (uint j = 0u; j < IDX_J; ++j) {
+            const uint d = lane + 32u * j;
+            const float a = val[r][d];
+            idx_raw[raw_at(p0 + r) + d] = a;
+            float pa = a;
+            for (uint k = 1u; k < 4u; ++k)
+                pa += dr >= k ? val[tree_back(tree, r, k) & (ROWS - 1u)][d] : idx_raw[raw_at(p0 + RING - 3u + 3u + dr - k) + d];
+            x[j] = pa * 0.25f;
+        }
+        idx_rows(x, at - 3u - shift, ik_norm, lane);
+        if ((at & 3u) != 3u) continue;
+        device half* dst = dr ? idx_vpool + r * IDX_DIM : idx_pool + pool_at(at >> 2);
+        for (uint j = 0u; j < IDX_J; ++j) dst[lane + 32u * j] = half(x[j]);
+    }
+    if (w >= nv) return;
+    idx_rows(y, vx[w] - 3u - shift, ik_norm, lane);
+    for (uint j = 0u; j < IDX_J; ++j) idx_pool[pool_at(vx[w] >> 2) + lane + 32u * j] = half(y[j]);
+}
+inline void idx_query_rows(threadgroup const float (&val)[ROWS][HEAD_DIM], uint c0, uint rows, uint p0, uint shift, device const uint* tree,
+                           device const float* iq_norm, device half* idx_q, uint lid) {
+    const uint lane = lid & 31u;
+    for (uint u = lid >> 5u; u < 2u * rows; u += QSA_THREADS / 32u) {
+        const uint r = u >> 1, h = u & 1u, off = h * IDX_DIM;
+        float x[IDX_J];
+        for (uint j = 0u; j < IDX_J; ++j) x[j] = val[r][off + lane + 32u * j];
+        idx_rows(x, p0 + min(tree_depth(tree, r), r) - shift, iq_norm, lane);
+        for (uint j = 0u; j < IDX_J; ++j) idx_q[(r * IDX_HEADS + c0 + h - 1u) * IDX_DIM + lane + 32u * j] = half(x[j]);
+    }
+}
+
+template <uint F, ushort R>
+inline void qsa_in_body(threadgroup QsaInShared<F>& sh, uint rows, device const bfloat* mix_bf, device const half* mix_h,
+                        device const float* mix_xsum, device const uchar* qkv, device const ushort* kvw, device const float* q_norm,
+                        device const float* k_norm, device const ushort* index, device const float* iq_norm, device const float* ik_norm,
+                        uint p0, uint shift, device char* aq, device float* aq_d, device float* agz, device char* kv_k, device char* kv_v,
+                        device float* kv_d, device float* idx_raw, device half* idx_pool, device half* idx_vpool, device half* idx_q,
+                        device const uint* tree, device const uint* gdn_prev, uint lid, uint tg) {
+    constexpr uint NO = A10_O(R), KC = QI_X / R, NB = KC / 32u, CHUNKS = HIDDEN / KC;
+    const uint lane = lid & 31u, sid = lid >> 5u;
+    const uint b = tg < 7u ? 32u + tg : tg - 7u;
+    // TG 0..31: quantized attn_qkv.
+    if (b < 32u) {
+        if constexpr (A10<F>::TAB > 0u) {
+            A10<F>::table(sh.u.f.tab.ptr(), lid, QSA_THREADS);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        const typename A10MatOf<F>::T M(qkv, 8192u, HIDDEN);
+        const uint u = b & 15u;
+        const uint tile = u * 16u + (b >= 16u ? 8u : 0u) + sid;
+        float4 o[NO];
+        a10_matrix_dev<F, R>(M, tile, const_cast<device half*>(mix_h), HIDDEN, mix_xsum, 0u, 64u, lane, sh.u.f.tab.ptr(), o, ROWS);
+        if (b >= 16u) {
+            auto put = [&](uint r, uint c, float v) { if (r < rows) agz[(r * HEADS + u) * HEAD_DIM + sid * 32u + c] = sigmoidf(v); };
+            a10_each<R>(o, lane, put);
+            return;
+        }
+        {
+            auto put = [&](uint r, uint c, float v) { sh.u.f.val[r][sid * 32u + c] = v; };
+            a10_each<R>(o, lane, put);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        qsa_finish_rows(sh.u.f.val, u, rows, p0, shift, tree, q_norm, k_norm, aq, aq_d, kv_k, kv_v, kv_d, lid);
+        return;
+    }
+    // TG 37..38: indexer Q pairs skipped while every block is kept.
+    if (b >= 37u && (p0 + ROWS) / POOL <= KEPT) return;
+    // TG 32..35: BF16 attn_kv (U = 16..19).
+    float4 tot[NO];
+    for (uint i = 0u; i < NO; ++i) tot[i] = float4(0.0f);
+    // The operand is `mix_bf` in device memory.
+    const A9BfDev a{mix_bf, HIDDEN};
+    for (uint chunk = 0u; chunk < CHUNKS; ++chunk) {
+        float4 o[NO];
+        if (b < 36u) {
+            a10_bf16_t<R>(kvw, HIDDEN, (b - 32u) * 8u + sid, a, chunk * NB, (chunk + 1u) * NB, o);
+        } else if (b == 36u) {
+            const uint t = sid >> 1u, khalf = sid & 1u;
+            a10_bf16_t<R>(index, HIDDEN, t, a, chunk * NB + khalf * (NB / 2u), chunk * NB + (khalf + 1u) * (NB / 2u), o);
+        } else {
+            a10_bf16_t<R>(index, HIDDEN, 4u + (b - 37u) * 8u + sid, a, chunk * NB, (chunk + 1u) * NB, o);
+        }
+        for (uint i = 0u; i < NO; ++i) tot[i] += o[i];
+    }
+    if (b == 36u) {
+        for (uint i = 0u; i < NO; ++i) sh.u.part[(sid * 32u + lane) * NO + i] = tot[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((sid & 1u) == 0u)
+            for (uint i = 0u; i < NO; ++i) tot[i] += sh.u.part[((sid + 1u) * 32u + lane) * NO + i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if ((sid & 1u) == 0u) {
+            const uint t = sid >> 1u;
+            auto put = [&](uint r, uint c, float v) { sh.u.f.val[r][t * 32u + c] = v; };
+            a10_each<R>(tot, lane, put);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        idx_key_rows(sh.u.f.val, rows, p0, shift, tree, gdn_prev, ik_norm, idx_raw, idx_pool, idx_vpool, lid);
+        return;
+    }
+    {
+        auto put = [&](uint r, uint c, float v) { sh.u.f.val[r][sid * 32u + c] = v; };
+        a10_each<R>(tot, lane, put);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (b < 36u) {
+        qsa_finish_rows(sh.u.f.val, HEADS + (b - 32u), rows, p0, shift, tree, q_norm, k_norm, aq, aq_d, kv_k, kv_v, kv_d, lid);
+    } else {
+        idx_query_rows(sh.u.f.val, 1u + (b - 37u) * 2u, rows, p0, shift, tree, iq_norm, idx_q, lid);  // heads c, c + 1 at dims 0, 128
+    }
+}
+
+inline void idx_score_body(uint rows, device const half* idx_q, device const half* idx_pool, uint p0, uint max_seq, device ushort* block_score,
+                           uint lid, uint tg, uint tgs) {
+    const uint blocks = (p0 + rows) / POOL, stride = score_stride(max_seq);
+    if (blocks <= KEPT) return;
+    static_assert(IDX_HEADS == 4u && IDX_DIM % 8u == 0u, "a lane pair holds a row's four heads");
+    const uint lane = lid & 31u, er = a9_row(lane), ec = a9_col(lane);
+    const uint nj = (IDX_HEADS * rows + 7u) / 8u;  // live tiles of 8 heads
+    device const half* qcol = idx_q + ec * IDX_DIM + er;  // the lane's query element of every B fragment
+    const uint tiles = (blocks + 31u) / 32u;
+    for (uint t = tg * 8u + (lid >> 5); t < tiles; t += tgs * 8u) {
+        const uint k0 = t * 32u, nb = min(32u, blocks - k0);
+        // At most JP tiles of 8 heads a pass (8 rows).
+        constexpr uint JP = 4u;
+        bool live[4];
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 4u; ++i) live[i] = 8u * i + er < nb;
+        for (uint jg = 0u; jg < nj; jg += JP) {
+            simdgroup_float8x8 c[4][JP];
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i)
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < JP; ++j) c[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            for (uint kk = 0u; kk < IDX_DIM; kk += 8u) {
+                simdgroup_half8x8 a[4];
+                #pragma clang loop unroll(full)
+                for (uint i = 0u; i < 4u; ++i) {
+                    if (8u * i + 8u <= nb) {  // uniform: a whole subtile, one tile load
+                        simdgroup_load(a[i], idx_pool + pool_at(k0 + 8u * i) + kk, IDX_DIM);
+                    } else {  // the last, partial: lane by lane, zero past nb
+                        const half2 kv = live[i] ? *reinterpret_cast<device const half2*>(idx_pool + pool_at(k0 + 8u * i + er) + kk + ec)
+                                                 : half2(0.0h);
+                        a[i].thread_elements()[0] = kv.x;
+                        a[i].thread_elements()[1] = kv.y;
+                    }
+                }
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < JP; ++j) {
+                    if (jg + j >= nj) break;  // uniform: the step's rows
+                    simdgroup_half8x8 b;  // B[k][n] = q[n][k], two halves a lane
+                    b.thread_elements()[0] = qcol[(8u * (jg + j)) * IDX_DIM + kk];
+                    b.thread_elements()[1] = qcol[(8u * (jg + j) + 1u) * IDX_DIM + kk];
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < 4u; ++i) simdgroup_multiply_accumulate(c[i][j], a[i], b, c[i][j]);
+                }
+            }
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < 4u; ++i)
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < JP; ++j) {
+                    if (jg + j >= nj) break;
+                    const float s01 = fmax(c[i][j].thread_elements()[0], 0.0f) + fmax(c[i][j].thread_elements()[1], 0.0f);
+                    const float s23 = simd_shuffle_xor(s01, ushort(1));
+                    const uint r = (8u * (jg + j) + ec) / IDX_HEADS;
+                    if ((lane & 1u) == 0u && r < rows && live[i]) block_score[r * stride + k0 + 8u * i + er] = as_type<ushort>(half(s01 + s23));
+                }
+        }
+    }
+}
+
+#define QSA_UNION (8u * (KEPT + 1u))  // a group's union: at most its eight rows' lists
+static_assert(KEPT + 1u <= SELECT_THREADS, "idx_select: an entry a thread");
+// The OR of `v` over the run of lanes from this one on that share its `key` (lanes in key order).
+inline uint qa_runs_or(uint v, uint key, uint lid) {
+    const uint lane = lid & 31u;
+    for (ushort d = 1; d < 32; d <<= 1) {
+        const uint vd = simd_shuffle_down(v, d), kd = simd_shuffle_down(key, d);
+        if (lane + d < 32u && kd == key) v |= vd;
+    }
+    return v;
+}
+inline void idx_select_body(threadgroup SelectStage& st, uint rows, device ushort* block_score, uint p0, uint max_seq, device const uint* tree,
+                            device const half* idx_q, device const half* idx_vpool, device uint* qsa_list, device uint* qsa_count,
+                            device atomic_uint* umask, device atomic_uint* upres, device uint* uticket, device uint* qsa_union,
+                            device uint* qsa_ucount, uint lid, uint r) {
+    device uint* list = qsa_list + r * (KEPT + 1u);
+    uint n = 0u;  // the entries row r lists
+    if (r >= rows) {
+        if (lid == 0u) qsa_count[r] = 0u;
+    } else {
+        const uint seen = p0 + tree_depth(tree, r) + 1u, visible = seen / POOL;
+        const bool tail = (seen & 3u) != 0u;
+        const uint kept = min(visible, KEPT);
+        n = kept + (tail ? 1u : 0u);
+        if (lid == 0u) {
+            qsa_count[r] = n;
+            if (tail) list[kept] = visible;
+        }
+        if (visible <= KEPT) {
+            if (lid < visible) list[lid] = lid;
+        } else {
+            device ushort* keys = block_score + r * score_stride(max_seq);
+            if (lid < 32u) {
+                uint x = r;
+                for (uint k = 0u; k < ROWS && tree_depth(tree, x); ++k, x = tree_parent(tree, x)) {
+                    const uint at = p0 + tree_depth(tree, x);
+                    if ((at & 3u) != 3u) continue;
+                    const float4 key = float4(reinterpret_cast<device const half4*>(idx_vpool + x * IDX_DIM)[lid]);
+                    const half s = idx_block_score(idx_q + r * IDX_HEADS * IDX_DIM, key, lid);
+                    if (lid == 0u) keys[at >> 2] = as_type<ushort>(s);
+                }
+            }
+            find_cut(st, keys, visible, lid);
+            list_kept(st, keys, visible, list, lid);
+        }
+    }
+    const uint g = r / 8u, shared = (p0 + POOL - 1u) / POOL;
+    threadgroup_barrier(mem_flags::mem_device);  // the row's list, written by this threadgroup's threads
+    // A thread an entry (n <= KEPT + 1 <= SELECT_THREADS).
+    const uint b = lid < n ? list[lid] : 0xffffffu;
+    const bool in = b < shared;
+    const uint mw = in ? (b / 4u) * 2u + g : ~0u, pw = in ? (b / 32u) * 2u + g : ~0u;
+    const uint mb = in ? (1u << (r % 8u)) << (8u * (b % 4u)) : 0u, pb = in ? 1u << (b % 32u) : 0u;
+    const uint m = qa_runs_or(mb, mw, lid), pr = qa_runs_or(pb, pw, lid);
+    const uint lane = lid & 31u;
+    if (in && (lane == 0u || simd_shuffle_up(mw, 1u) != mw)) atomic_fetch_or_explicit(&umask[mw], m, memory_order_relaxed);
+    if (in && (lane == 0u || simd_shuffle_up(pw, 1u) != pw)) atomic_fetch_or_explicit(&upres[pw], pr, memory_order_relaxed);
+    if (!last_arriver(uticket + g, 8u, st.flag, lid)) return;
+    // A presence word a thread gives each word's place in the list (scan_select).
+    device uint* out = qsa_union + g * QSA_UNION;
+    device uint* mk = reinterpret_cast<device uint*>(umask);  // plain loads, past the arrival's fence
+    threadgroup uint* pw_ = reinterpret_cast<threadgroup uint*>(st.hist);
+    threadgroup uint* po_ = pw_ + SELECT_THREADS;
+    const uint words = (shared + 31u) / 32u;
+    uint total = 0u;
+    for (uint base = 0u; base < words; base += SELECT_THREADS) {
+        const uint w = base + lid;
+        const uint p = w < words ? atomic_load_explicit(&upres[w * 2u + g], memory_order_relaxed) : 0u;
+        uint part;
+        const uint o = total + scan_select(popcount(p), st.sums, part, lid);
+        total += part;
+        pw_[lid] = p;
+        po_[lid] = o;
+        if (p) atomic_store_explicit(&upres[w * 2u + g], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 0u; k < 8u; ++k) {
+            const uint u = k * SELECT_THREADS + lid, wl = u / 8u, q = u % 8u;  // row-mask word u of the chunk
+            const uint pp = pw_[wl], nib = (pp >> (4u * q)) & 0xfu;
+            if (!nib) continue;
+            const uint m = 8u * (base + wl) + q, x = mk[m * 2u + g];
+            uint at = po_[wl] + popcount(pp & ((1u << (4u * q)) - 1u));
+            for (uint i = 0u; i < 4u; ++i)
+                if ((nib >> i) & 1u) out[at++] = (4u * m + i) | (((x >> (8u * i)) & 0xffu) << 24);
+            mk[m * 2u + g] = 0u;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // pw_, po_ before the next chunk
+    }
+    if (lid == 0u) qsa_ucount[g] = total;
+}
+
+#ifndef QA_SPLITS
+#define QA_SPLITS 16u
+#endif
+#define QA_N 32u  // positions a step
+#define QA_G 8u  // rows a threadgroup
+#define QA_M (8u * QA_G)  // fused rows a threadgroup
+#define QA_KS (HEAD_DIM + 16u)  // a staged key row's bytes
+struct AttnStage {
+    char k[QA_N * QA_KS];
+    half v[QA_N * HEAD_DIM];  // the int8 values as halves (exact): P V is half by half
+    half p[QA_M * QA_N];
+    float ks[QA_N], vs[QA_N];
+    float scale[QA_M];
+    uint tmask[QA_G];  // the step's own slots
+    uint rescale;
+};
+
+inline void qsa_attn_body(threadgroup AttnStage& st, device const char* aq, device const float* aq_d, device const char* kv_k,
+                          device const char* kv_v, device const float* kv_d, device const uint* qsa_list, device const uint* qsa_count,
+                          uint p0, device const uint* tree, device float* qsa_po, device float* qsa_pm, device const uint* qsa_union,
+                          device const uint* qsa_ucount, uint lid, uint tg) {
+    static_assert(QA_M * QA_N * 4u <= QA_N * QA_KS, "S lies over K's bytes");
+    threadgroup int* const st_s = reinterpret_cast<threadgroup int*>(st.k);
+    constexpr ushort M = ushort(QA_M), N = ushort(QA_N), D = ushort(HEAD_DIM);
+    // Tg = (group 2 + kv) QA_SPLITS + split: row group `group` (rows 8 group ..), key/value head kv, range split.
+    const uint lane = lid & 31u, sid = lid >> 5u, split = tg % QA_SPLITS, kv = (tg / QA_SPLITS) & 1u, group = tg / (2u * QA_SPLITS);
+    const uint g0 = group * QA_G;  // the group's first row
+    if (qsa_count[g0] == 0u) return;  // rows are contiguous
+    const bool own = split == QA_SPLITS - 1u;
+    device const uint* ul = qsa_union + group * QSA_UNION;
+    const uint U = qsa_ucount[group], e0 = U * split / QA_SPLITS, e1 = U * (split + 1u) / QA_SPLITS;
+    auto ent = [&](uint e) { return e < e1 ? ul[e] : 0u; };  // past the share: block 0, no row (a whole step's padding)
+    // The step's own slots: simdgroup sid, row sid.
+    device const uint* list = qsa_list + (g0 + sid) * (KEPT + 1u);
+    const uint count = qsa_count[g0 + sid];
+    if (own && lane == 0u) {  // row sid's live slots among the step's own
+        uint m = 0u;
+        if (count) {
+            const uint dr = tree_depth(tree, g0 + sid), first = p0 / POOL;
+            for (uint b = 0u; b <= dr; ++b) {
+                const uint blk = (p0 + dr - b) / POOL;
+                bool in = false;
+                for (uint e = count; e-- > 0u && list[e] >= first;) in = in || list[e] == blk;
+                if (in) m |= 1u << tree_back(tree, g0 + sid, b);
+            }
+        }
+        st.tmask[sid] = m;
+    }
+    // The softmax's lanes: fused row f, positions c .. c + 7 of a step.
+    const uint f = lid >> 2, c = (lid & 3u) * (QA_N / 4u), fi = f >> 3;
+    const bool fvalid = qsa_count[g0 + fi] != 0u;
+    const uint fq = (kv * ROWS + g0) * HEADS_A_KV;  // the group's first fused row in `aq` [kv][row][head]
+    const float dq = aq_d[fq + f] * 0.0625f;
+    float top = MASKED, mass = 0.0f;
+
+    const uint er = a9_row(lane), ec = a9_col(lane);
+    const uint qr = 16u * (sid >> 1), qc = 16u * (sid & 1u);
+    simdgroup_half8x8 qb[2][D / 8u];  // B[k][f] = q[f][k]: the quadrant's queries, transposed
+    {
+        device const char* qbase = aq + (fq + qr) * HEAD_DIM;
+        #pragma clang loop unroll(full)
+        for (uint b = 0u; b < 2u; ++b)
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < D / 8u; ++kk) {
+                qb[b][kk].thread_elements()[0] = half(qbase[(8u * b + ec) * HEAD_DIM + 8u * kk + er]);
+                qb[b][kk].thread_elements()[1] = half(qbase[(8u * b + ec + 1u) * HEAD_DIM + 8u * kk + er]);
+            }
+    }
+    simdgroup_float8x8 o[QA_M / 8u][4];
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < QA_M / 8u; ++i)
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) o[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    auto step = [&](bool tree_step, uint at) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // the last step's readers of k, v, s, p are done
+        for (uint i = lid; i < QA_N * HEAD_DIM / 16u; i += 256u) {
+            const ulong src = tree_step ? kv_at(p0 + ((i >> 4) < ROWS ? (i >> 4) : 0u), kv) + (i & 15u) * 16u
+                                        : kv_at((ent(at + (i >> 6)) & 0xffffffu) * POOL, kv) + (i & 63u) * 16u;
+            *reinterpret_cast<threadgroup uint4*>(st.k + (i >> 4) * QA_KS + (i & 15u) * 16u) = *reinterpret_cast<device const uint4*>(kv_k + src);
+            const uint4 x = *reinterpret_cast<device const uint4*>(kv_v + src);
+            threadgroup half4* vh = reinterpret_cast<threadgroup half4*>(st.v) + 4u * i;
+            for (uint q = 0u; q < 4u; ++q) vh[q] = half4(as_type<char4>(x[q]));
+        }
+        if (lid < QA_N) {
+            const uint slot = tree_step ? p0 + (lid < ROWS ? lid : 0u) : (ent(at + (lid >> 2)) & 0xffffffu) * POOL + (lid & 3u);
+            const float2 d = *reinterpret_cast<device const float2*>(kv_d + kv_step(slot, kv));
+            st.ks[lid] = d.x; st.vs[lid] = d.y;
+        }
+        if (lid == 0u) st.rescale = 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            simdgroup_float8x8 s[2][2];  // [position tile][fused-row tile]
+            #pragma clang loop unroll(full)
+            for (uint a = 0u; a < 2u; ++a)
+                #pragma clang loop unroll(full)
+                for (uint b = 0u; b < 2u; ++b) s[a][b] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            threadgroup const char* kb = st.k + (qc + er) * QA_KS + ec;
+            #pragma clang loop unroll(full)
+            for (uint kk = 0u; kk < D / 8u; ++kk) {
+                simdgroup_half8x8 ka[2];
+                #pragma clang loop unroll(full)
+                for (uint a = 0u; a < 2u; ++a) {
+                    const char2 x = *reinterpret_cast<threadgroup const char2*>(kb + 8u * a * QA_KS + 8u * kk);
+                    ka[a].thread_elements()[0] = half(x.x);
+                    ka[a].thread_elements()[1] = half(x.y);
+                }
+                #pragma clang loop unroll(full)
+                for (uint a = 0u; a < 2u; ++a)
+                    #pragma clang loop unroll(full)
+                    for (uint b = 0u; b < 2u; ++b) simdgroup_multiply_accumulate(s[a][b], ka[a], qb[b][kk], s[a][b]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);  // every simdgroup has read K
+            #pragma clang loop unroll(full)
+            for (uint a = 0u; a < 2u; ++a)
+                #pragma clang loop unroll(full)
+                for (uint b = 0u; b < 2u; ++b)
+                    #pragma clang loop unroll(full)
+                    for (uint e = 0u; e < 2u; ++e)
+                        st_s[(qr + 8u * b + ec + e) * QA_N + qc + 8u * a + er] = int(s[a][b].thread_elements()[e]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float sc[QA_N / 4u], most = MASKED;
+        for (uint j = 0u; j < QA_N / 4u; ++j) {
+            const uint k = c + j;
+            const uint en = tree_step ? 0u : ent(at + (k >> 2));
+            const bool live = fvalid && (tree_step ? ((st.tmask[fi] >> k) & 1u) != 0u
+                                                   : ((en >> (24u + fi)) & 1u) != 0u && (en & 0xffffffu) * POOL + (k & 3u) < p0);
+            sc[j] = live ? float(st_s[f * QA_N + k]) * (st.ks[k] * dq) : MASKED;
+            most = fmax(most, sc[j]);
+        }
+        most = fmax(most, simd_shuffle_xor(most, 1u));
+        most = fmax(most, simd_shuffle_xor(most, 2u));
+        // The running maximum moves only when a step passes it by more than 4.
+        const bool grow = most > top + 4.0f;
+        const float w = grow && top > MASKED ? fast::exp(top - most) : 1.0f;
+        if (grow) { mass *= w; top = most; }
+        for (uint j = 0u; j < QA_N / 4u; ++j) {
+            const float e = sc[j] > MASKED ? fast::exp(sc[j] - top) : 0.0f;
+            st.p[f * QA_N + c + j] = half(e * st.vs[c + j]);
+            mass += e;
+        }
+        if ((lid & 3u) == 0u) st.scale[f] = w;
+        if (w != 1.0f) st.rescale = 1u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (st.rescale) {  // a lane's two elements of a tile are one fused row's
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < QA_M / 8u; ++i) {
+                const float w = st.scale[8u * i + er];
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) { o[i][j].thread_elements()[0] *= w; o[i][j].thread_elements()[1] *= w; }
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint kk = 0u; kk < N; kk += 8u) {
+            simdgroup_half8x8 vb[4];
+            #pragma clang loop unroll(full)
+            for (uint j = 0u; j < 4u; ++j) simdgroup_load(vb[j], st.v + kk * D + 32u * sid + 8u * j, D);
+            #pragma clang loop unroll(full)
+            for (uint i = 0u; i < QA_M / 8u; ++i) {
+                simdgroup_half8x8 pa;
+                simdgroup_load(pa, st.p + 8u * i * QA_N + kk, QA_N);
+                #pragma clang loop unroll(full)
+                for (uint j = 0u; j < 4u; ++j) simdgroup_multiply_accumulate(o[i][j], pa, vb[j], o[i][j]);
+            }
+        }
+    };
+
+    for (uint at = e0; at < e1; at += QA_N / POOL) step(false, at);
+    if (own) step(true, 0u);
+    mass += simd_shuffle_xor(mass, 1u);
+    mass += simd_shuffle_xor(mass, 2u);
+    device float* po = qsa_po + ulong(tg) * QA_M * HEAD_DIM;
+    #pragma clang loop unroll(full)
+    for (uint i = 0u; i < QA_M / 8u; ++i)
+        #pragma clang loop unroll(full)
+        for (uint j = 0u; j < 4u; ++j) simdgroup_store(o[i][j], po + 8u * i * HEAD_DIM + 32u * sid + 8u * j, HEAD_DIM);
+    if ((lid & 3u) == 0u) *reinterpret_cast<device float2*>(qsa_pm + (ulong(tg) * QA_M + f) * 2u) = float2(top, mass);
+}
+
+inline void qsa_merge_body(device const float* qsa_po, device const float* qsa_pm, device const uint* qsa_count, device const float* agz,
+                           device half* gated_h, device float* gated_xsum, uint lid, uint tg) {
+    const uint lane = lid & 31u, g = lid >> 5, r = tg % ROWS, kv = tg / ROWS, f = (r % QA_G) * 8u + g, sb = kv * HEADS_A_KV + g;
+    const uint pr = ((r / QA_G) * 2u + kv) * QA_SPLITS;  // the row's group's first range of this key/value head
+    float4 a0 = 0.0f, a1 = 0.0f;
+    float m = 0.0f;
+    if (qsa_count[r]) {
+        float top = MASKED;
+        for (uint s = 0u; s < QA_SPLITS; ++s) top = fmax(top, qsa_pm[((pr + s) * QA_M + f) * 2u]);
+        for (uint s = 0u; s < QA_SPLITS; ++s) {
+            const float2 pm = *reinterpret_cast<device const float2*>(qsa_pm + ((pr + s) * QA_M + f) * 2u);
+            if (pm.y == 0.0f) continue;
+            const float c = fast::exp(pm.x - top);
+            device const float4* po = reinterpret_cast<device const float4*>(qsa_po + ((pr + s) * QA_M + f) * HEAD_DIM);
+            a0 += c * po[lane];
+            a1 += c * po[lane + 32u];
+            m += c * pm.y;
+        }
+    }
+    device const float4* gz = reinterpret_cast<device const float4*>(agz + (r * HEADS + sb) * HEAD_DIM);
+    const half4 hv0 = m > 0.0f ? half4(precise::divide(a0, float4(m)) * gz[lane]) : half4(0.0h);
+    const half4 hv1 = m > 0.0f ? half4(precise::divide(a1, float4(m)) * gz[lane + 32u]) : half4(0.0h);
+    device half4* hrow = reinterpret_cast<device half4*>(gated_h + r * HEADS * HEAD_DIM) + sb * 64u;
+    hrow[lane] = hv0;
+    hrow[lane + 32u] = hv1;
+    const float4 fv0 = float4(hv0), fv1 = float4(hv1);
+    float s0 = (fv0.x + fv0.y) + (fv0.z + fv0.w);
+    float s1 = (fv1.x + fv1.y) + (fv1.z + fv1.w);
+    s0 += simd_shuffle_xor(s0, 1u); s0 += simd_shuffle_xor(s0, 2u); s0 += simd_shuffle_xor(s0, 4u);
+    s1 += simd_shuffle_xor(s1, 1u); s1 += simd_shuffle_xor(s1, 2u); s1 += simd_shuffle_xor(s1, 4u);
+    if ((lane & 7u) == 0u) {
+        gated_xsum[(sb * 8u + (lane >> 3u)) * ROWS + r] = s0;
+        gated_xsum[(sb * 8u + 4u + (lane >> 3u)) * ROWS + r] = s1;
+    }
+}

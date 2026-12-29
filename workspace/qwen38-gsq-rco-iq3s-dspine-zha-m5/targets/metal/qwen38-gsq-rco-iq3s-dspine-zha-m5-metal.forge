@@ -1,0 +1,667 @@
+package qwen38_gsq_rco_iq3s_dspine_zha_m5_metal
+authorship {
+  company = "Noumena Labs"
+  license = "LicenseRef-MITNC-1.1"
+  copyright = "2026 Noumena Labs"
+  url = "https://noumenalabs.ai"
+}
+use std.ai.llm@1
+use std.ai.hybrid_recurrence@1
+use std.ai.dflash@1
+use model qwen38_gsq_rco_iq3s_dspine_zha_m5_metal_checkpoint as model
+use kernels qwen38_gsq_rco_iq3s_dspine_zha_m5_metal as kernels
+
+tuning {
+  window = 16 in [16, 64]
+    "Decode steps run on the device before the host reads the committed tokens back."
+  mtp_rows = 16 in [16, 16]
+    "Rows one verification step runs: the committed token and fifteen drafts. Fixed at 16 by the kernels."
+  // Target rows verified per cycle: the committed anchor plus the first verify_rows - 1 nodes of the DSpine draft tree.
+  verify_rows = 16 in [2, 16]
+    "Verify rows the DSpine draft tree fills; the rest repeat the committed token."
+  // The draft tree (dspine_block.metal dspine_tree).
+  dspine_tree_nodes = 1 in [0, 1]
+    "1 grows the draft as a best-first tree; 0 holds it to a single greedy chain."
+  dspine_temp = 1500 in [100, 8000]
+    "Temperature of the softmax that weighs a draft path, per mille (1500 = 1.5)."
+  // The ZHA indexer
+  zha_p = 800 in [0, 1000]
+    "Attention mass a routed query keeps, per mille (1000: every chunk)."
+  zha_from = 8192 in [0, 262144]
+    "Context length, in positions, from which decode routes attention through the ZHA index. 0 routes every request."
+  zha_levels = 2 in [1, 2]
+    "Levels of the ZHA tree that are routed."
+  zha_refs = 16 in [1, 16]
+    "References a ZHA node scores a query with."
+  zha_rows = 4 in [1, 16]
+    "Verify rows whose queries choose the chunks; every verify row attends their union."
+  // The prompt pass's routing.
+  zha_prompt_p = 800 in [0, 1000]
+    "Attention mass a prompt-pass tile keeps at the ZHA tree's level-2 nodes, per mille. A value other than the default misses the baked prompt."
+  zha_prompt_keep = 950 in [0, 1000]
+    "Share of the summed attention mass a prompt-pass tile keeps after pooling, per mille (1000: dense). A value other than the default misses the baked prompt."
+  zha_prompt_refs = 4 in [1, 4]
+    "References a prompt-pass tile scores its candidate chunks with. A value other than the default misses the baked prompt."
+  zha_prompt_from = 8192 in [0, 262144]
+    "Context length, in positions, from which the prompt pass routes attention through the ZHA index. A value other than the default misses the baked prompt."
+  // Sampled decode by decode region.
+  sample_temp_think = 600 in [0, 4000]
+    "Sampling temperature inside <think>, per mille (600 = 0.6). 0 is greedy. A value other than the default misses the baked prompt."
+  sample_temp_answer = 0 in [0, 4000]
+    "Sampling temperature outside any tag, per mille. 0 is greedy. A value other than the default misses the baked prompt."
+  sample_temp_tool = 0 in [0, 4000]
+    "Sampling temperature inside <tool_call>, per mille. 0 is greedy. A value other than the default misses the baked prompt."
+  sample_seed = 0 in [0, 2147483647]
+    "Sampler seed: the same seed and prompt write the same text. A value other than the default misses the baked prompt."
+  sample_couple = 1 in [0, 1]
+    "1 has the draft tree draw with the verifier's noise; 0 drafts greedily."
+  sample_cap = 0 in [0, 16000]
+    "Cap on the sampling noise, per mille (cuts the tail; 0: none), shared by every region. A value other than the default misses the baked prompt."
+  // The Pi adapter by the same regions (kernels/metal/lora.metalh).
+  lora_think = 0 in [0, 1]
+    "1 applies the Pi adapter inside <think>; 0 runs the reasoning on the base weights. A value other than the default misses the baked prompt."
+  lora_answer = 1 in [0, 1]
+    "1 applies the Pi adapter outside any tag, the prompt's text included. A value other than the default misses the baked prompt."
+  lora_tool = 1 in [0, 1]
+    "1 applies the Pi adapter inside <tool_call>. A value other than the default misses the baked prompt."
+}
+
+params {
+  max_seq = capacity
+  layer_index = context.layer
+  verify_rows = tuning.verify_rows
+  dspine_tree_nodes = tuning.dspine_tree_nodes
+  dspine_temp = tuning.dspine_temp
+  zha_p = tuning.zha_p
+  zha_from = tuning.zha_from
+  zha_levels = tuning.zha_levels
+  zha_refs = tuning.zha_refs
+  zha_rows = tuning.zha_rows
+  zha_prompt_p = tuning.zha_prompt_p
+  zha_prompt_keep = tuning.zha_prompt_keep
+  zha_prompt_refs = tuning.zha_prompt_refs
+  zha_prompt_from = tuning.zha_prompt_from
+  sample_temp_think = tuning.sample_temp_think
+  sample_temp_answer = tuning.sample_temp_answer
+  sample_temp_tool = tuning.sample_temp_tool
+  sample_seed = tuning.sample_seed
+  sample_couple = tuning.sample_couple
+  sample_cap = tuning.sample_cap
+  lora_think = tuning.lora_think
+  lora_answer = tuning.lora_answer
+  lora_tool = tuning.lora_tool
+  // The FFN split's GPU kernels address the Neural Engine's surfaces at the pitches its module declares.
+  w8_lead = w8_lead_channels
+  ane_scale_lead = ane_scale_lead_channels
+  ane_small_lead = w8_lead_channels
+  ane_x_pitch = kernels.ffn_split_u9.ffn_split_u9.ane_x0.row_bytes
+  ane_w_pitch = kernels.ffn_split_u9.ffn_split_u9.ane_wg0.row_bytes
+  ane_wd0_pitch = kernels.ffn_split_u9.ffn_split_u9.ane_wd0.row_bytes
+  ane_wd1_pitch = kernels.ffn_split_u9.ffn_split_u9.ane_wd1.row_bytes
+  ane_wd2_pitch = kernels.ffn_split_u9.ffn_split_u9.ane_wd2.row_bytes
+  ane_scale_pitch = kernels.ffn_split_u9.ffn_split_u9.ane_sg.row_bytes
+  ane_partial_pitch = kernels.ffn_split_u9.ffn_split_u9.ane_partial.row_bytes
+  // The twin module's prompt-row lines (prefill.halves): a 2,048-row sub-request's rows from 1,024.
+  ane_hi_x_pitch = kernels.ffn_split_u9_hi.ffn_split_u9_hi.ane_hi_x0.row_bytes
+  ane_hi_partial_pitch = kernels.ffn_split_u9_hi.ffn_split_u9_hi.ane_hi_partial.row_bytes
+  // The Pi adapter's lines of the engine's module.
+  ane_lb_pitch = kernels.ffn_split_u9.ffn_split_u9.ane_lb.row_bytes
+  ane_ax_pitch = kernels.ffn_split_u9.ffn_split_u9.ane_ax.row_bytes
+  ane_hi_ax_pitch = kernels.ffn_split_u9_hi.ffn_split_u9_hi.ane_hi_ax.row_bytes
+}
+
+// The target cache (position-major K, then V) and recurrent state retain absolute positions across prompt chunks.
+state {
+  // The int8 K/V cache: Forge's q8_0 planes, K's values, K's scales, V's values, V's scales (attention.metalh).
+  kvq8 = [position_major, position_major, position_major, position_major]
+  dspine_ring = sequence
+  // The sequence's ids by position.
+  seq_tok = position_major
+  gdn_state = sequence(2) settled(1)
+  conv_state = sequence(17)[mtp_slot]
+  mtp_slot = sequence
+}
+
+// The verifier projections: a threadgroup holds one 32-row tile, its K split over its simdgroups.
+const verifier_rows = [1, tuning.mtp_rows, 1]
+const qkv_groups = [ceil((2 * model.q_width + 2 * model.kv_width) / 32), 1, 1]
+// GDN in: WQKV's and Z's tiles, then the rows' recurrence gates, a threadgroup a (block of eight value heads, row).
+const gdn_groups = [6 * tuning.mtp_rows + ceil((model.gdn_conv_dim + model.gdn_value_dim) / 32), 1, 1]
+const ffn_groups = [ceil(model.intermediate / 32), 1, 1]
+const residual_groups = [ceil(model.hidden / 32), 1, 1]
+const gdn_heads = [48, 1, 1]
+const qkv_heads = [model.q_heads + model.kv_heads, 1, 1]
+// One vocabulary candidate a threadgroup: vocab_select and mtp_v_select reduce exactly 960.
+const vocab_workgroups = [960, 1, 1]
+
+const prefill_token_rows = [request.tokens, 1, 1]
+// The prompt's projections (prefill.metal prefill_project) in 64-row by 64-column tiles.
+const prefill_tiles = ceil(request.tokens / 64)
+const prefill_rows_fastest = min(1, floor(prefill_tiles / 8))
+// A prompt of at most 64 rows runs the register tile one 32-column tile a threadgroup, its K split over the simdgroups.
+const prefill_narrow = 1 - min(1, floor(request.tokens / 65))
+const prefill_row_tiles = prefill_narrow * ceil(request.tokens / 32) + (1 - prefill_narrow) * prefill_tiles
+const prefill_qg_tiles = [prefill_rows_fastest * prefill_tiles + (1 - prefill_rows_fastest) * ceil(2 * model.q_width / 64) * (1 + prefill_narrow), prefill_rows_fastest * ceil(2 * model.q_width / 64) + (1 - prefill_rows_fastest) * prefill_row_tiles, 1]
+const prefill_kv_tiles = [prefill_rows_fastest * prefill_tiles + (1 - prefill_rows_fastest) * ceil(model.kv_width / 64) * (1 + prefill_narrow), prefill_rows_fastest * ceil(model.kv_width / 64) + (1 - prefill_rows_fastest) * prefill_row_tiles, 1]
+const prefill_gdn_qkv_tiles = [prefill_rows_fastest * prefill_tiles + (1 - prefill_rows_fastest) * ceil(model.gdn_conv_dim / 64) * (1 + prefill_narrow), prefill_rows_fastest * ceil(model.gdn_conv_dim / 64) + (1 - prefill_rows_fastest) * prefill_row_tiles, 1]
+const prefill_gdn_z_tiles = [prefill_rows_fastest * prefill_tiles + (1 - prefill_rows_fastest) * ceil(model.gdn_value_dim / 64) * (1 + prefill_narrow), prefill_rows_fastest * ceil(model.gdn_value_dim / 64) + (1 - prefill_rows_fastest) * prefill_row_tiles, 1]
+const prefill_out_tiles = [prefill_rows_fastest * prefill_tiles + (1 - prefill_rows_fastest) * ceil(model.hidden / 64) * (1 + prefill_narrow), prefill_rows_fastest * ceil(model.hidden / 64) + (1 - prefill_rows_fastest) * prefill_row_tiles, 1]
+// The staged down projection's own grid on the GPU-only route.
+const prefill_staged_tiles = ceil(request.tokens / 128)
+// A narrow prompt runs these layers on the register tile with its table's sums: the register grid's column tiles then.
+const prefill_staged_out_tiles = [prefill_rows_fastest * prefill_staged_tiles + (1 - prefill_rows_fastest) * ceil(model.hidden / 64) * (1 + prefill_narrow), prefill_rows_fastest * ceil(model.hidden / 64) + (1 - prefill_rows_fastest) * (prefill_narrow * prefill_row_tiles + (1 - prefill_narrow) * prefill_staged_tiles), 1]
+const prefill_ffn_tiles = [prefill_rows_fastest * prefill_tiles + (1 - prefill_rows_fastest) * ceil(model.intermediate / 64) * (1 + prefill_narrow), prefill_rows_fastest * ceil(model.intermediate / 64) + (1 - prefill_rows_fastest) * prefill_row_tiles, 1]
+const prefill_heads = [model.q_heads + model.kv_heads, request.tokens, 1]
+const prefill_attention = [model.kv_heads, ceil(request.tokens / 8), 1]
+const prefill_conv_commit = [ceil(model.gdn_conv_dim / 256), 1, 1]
+// The prompt's recurrence: the 96 gate dots a 32-row tile a simdgroup.
+const prefill_gdn_gates = [ceil(request.tokens / 32), 3, 1]
+const prefill_gdn_chunks = [ceil(request.tokens / 64), ceil(model.gdn_key_dim / model.gdn_head_dim), 1]
+// The prepare's rows run to the last chunk's end: it zeroes the rows past the prompt that the chunk kernels read.
+const prefill_gdn_rows = [64 * ceil(request.tokens / 64), 1, 1]
+const prefill_gdn_scan = [ceil(model.gdn_head_dim / 16), model.gdn_value_heads, 1]
+// The Pi adapter's A x over a prompt's rows (prefill.metal lora_prompt_ax): a threadgroup 32 ranks of 16 rows.
+const lora_qkv_prompt = [3 * (1 + 3 * prefill_narrow), ceil(request.tokens / 16), 1]
+const lora_out_prompt = [1 * (1 + 3 * prefill_narrow), ceil(request.tokens / 16), 1]
+const lora_ffn_prompt = [2 * (1 + 3 * prefill_narrow), ceil(request.tokens / 16), 1]
+const lora_down_prompt = [1 * (1 + 3 * prefill_narrow), ceil(request.tokens / 16), 1]
+// The FFN split: the Neural Engine takes the last channels of each FFN layer and the GPU the leading ones.
+const ane_channels_large = 4608
+const ane_channels_small = 4608
+const w8_lead_channels = model.intermediate - ane_channels_small
+const ane_scale_lead_channels = model.intermediate - ane_channels_large
+// The W8A8 pair's grid.
+const prefill_w8_tiles = [ceil(w8_lead_channels / 64), prefill_tiles, 1]
+const prefill_tail_tiles = [prefill_rows_fastest * prefill_tiles + (1 - prefill_rows_fastest) * ceil((model.intermediate - w8_lead_channels) / 64) * (1 + prefill_narrow), prefill_rows_fastest * ceil((model.intermediate - w8_lead_channels) / 64) + (1 - prefill_rows_fastest) * prefill_tiles, 1]
+// The Neural Engine's row scales, every layer's.
+const ane_row_scale_count = model.layers * (2 * ane_channels_large + 2 * model.hidden)
+// Staging: one simdgroup a weight row, eight a threadgroup, by 512-input steps (gate, up) or 512-value blocks (down).
+const ane_gateup_rows = [ceil(ane_channels_large / 8), 2, 1]
+const ane_gateup_blocks = [ceil(ane_channels_large / 8), ceil(model.hidden / 512), 2]
+const ane_down_rows = [ceil(model.hidden / 8), 1, 1]
+const ane_down_blocks = [ceil(model.hidden / 8), ceil(ane_channels_large / 512), 1]
+// The GPU's gate and up rows in the engine's W8A8.
+const ffn_w8_halves = model.layers * (w8_lead_channels * model.hidden + 2 * w8_lead_channels)
+const ffn_w8_rows = [ceil(w8_lead_channels / 8), 2, 1]
+// The down on W8A8: the split route's down.
+const ffn_w8d_halves = model.layers * (2560 * w8_lead_channels + model.hidden)
+const ffn_w8d_rows = [ceil(model.hidden / 8), 1, 1]
+// A hidden-wide W8A8 output's column tiles, 128 channels each: the down's and the out projections'.
+const prefill_w8_hidden_tiles = [ceil(model.hidden / 128), ceil(request.tokens / 64), 1]
+// The mixers on W8A8.
+const mixer_w8_halves = model.layers * (2560 * (model.gdn_conv_dim + 2 * model.gdn_value_dim) + model.gdn_conv_dim + model.gdn_value_dim + model.hidden)
+const attn_w8_rows = [ceil(2 * model.q_width / 8), 2, 1]
+const gdn_w8_rows = [ceil(model.gdn_conv_dim / 8), 3, 1]
+const prefill_w8m_q_tiles = [ceil(2 * model.q_width / 128), ceil(request.tokens / 64), 1]
+const prefill_w8m_qkv_tiles = [ceil(model.gdn_conv_dim / 128), ceil(request.tokens / 64), 1]
+const prefill_w8m_z_tiles = [ceil(model.gdn_value_dim / 128), ceil(request.tokens / 64), 1]
+// Packing and joining: 32 x 32 tiles of prompt rows by channels.
+const ane_row_tiles = [ceil(request.tokens / 32), ceil(model.hidden / 32), 1]
+const ane_half_rows = [1024, 1, 1]
+// The fold's first layer has no partial before it to join.
+const first_layer = 0
+// The Pi adapter on the split.
+const ane_lora_blocks = [ceil(ane_channels_large / 8), 1, 1]
+const ane_lora_ax_tiles = [ceil(request.tokens / 32), 1, 1]
+const dspine_context_heads = [8, request.tokens, 1]
+// The draft block (dspine_block.metal): sixteen rows, a threadgroup a row along x or y.
+const dspine_block_rows = [16, 1, 1]
+const dspine_block_rows_y = [1, 16, 1]
+// The draft block's projections (dspine_project): M KS / 256 threadgroups.
+const dspine_block_qkv = [192, 1, 1]
+const dspine_block_context_kv = [64, 1, 1]
+const dspine_block_qk = [40, 16, 1]
+// A threadgroup a: the draft ring's 32 chunks of 256 slots, then the block's own rows.
+const dspine_block_attention = [8, 2, 33]
+const dspine_block_project = [160, 1, 1]
+const dspine_block_mid = [544, 1, 1]
+const dspine_vocab_grid = [960, 1, 1]
+const dspine_top_shards = [243, 16, 1]
+// The code bridge on the accelerator tile: the read's 32 output tiles.
+const dspine_bridge_read = [32, 1, 1]
+const dspine_bridge_gates = [16, 1, 1]
+const dspine_bridge_write = [20, 1, 1]
+// The refinement: the sixteen candidates of each of the fifteen draft rows.
+const dspine_refine_cands = [16, 15, 1]
+const dspine_refine_gates = [16, 15, 1]
+const dspine_refine_write = [20, 15, 1]
+// Q heads, K heads, then V heads: a row's K and V go into the int8 cache here.
+const mtp_qk_rows = [model.q_heads + 2 * model.kv_heads, tuning.mtp_rows, 1]
+
+// A layer-wise prompt pass: every weight is streamed once per token tile.
+graph prefill.batched(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  let initial = dispatch<prefill_token_rows> kernels.prefill.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill.prompt_regions(session)
+  let final = fold layer in model.layers carry value = initial {
+    let normed = dispatch<prefill_token_rows> kernels.prefill.attn_norm_quant_prefill(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        // Under 512 rows the register tile's entries.
+        dispatch<lora_qkv_prompt> kernels.prefill.lora_qkv_prefill(normed, layer)
+        let q = dispatch<prefill_qg_tiles> kernels.prefill.attn_q_prefill_mma(normed, layer)
+        let k = dispatch<prefill_kv_tiles> kernels.prefill.attn_k_prefill_mma(normed, layer)
+        let v = dispatch<prefill_kv_tiles> kernels.prefill.attn_v_prefill_mma(normed, layer)
+        let rotated = dispatch<prefill_heads> kernels.prefill.qk_norm_rope_prefill(q, k, v, session, layer)
+        // The ZHA tree over the keys just written: the leaves and level-2 nodes the prompt's rows complete.
+        dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.indexer.zha_build_leaves(session, layer)
+        dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.indexer.zha_build_level(session, layer)
+        let quantized = dispatch<prefill_attention> kernels.prefill.attention_prefill(rotated, session, layer)
+        dispatch<lora_out_prompt> kernels.prefill.lora_out_prefill(quantized, layer)
+        yield dispatch<prefill_out_tiles> kernels.prefill.attn_out_prefill_mma(value, quantized, layer)
+      }
+      gated_deltanet => {
+        let projected = dispatch<prefill_gdn_qkv_tiles> kernels.prefill.gdn_qkv_prefill_mma(normed, layer)
+        let z = dispatch<prefill_gdn_z_tiles> kernels.prefill.gdn_z_prefill_mma(normed, layer)
+        let gates = dispatch<prefill_gdn_gates> kernels.prefill.gdn_gates_prefill(normed, layer)
+        let prepared = dispatch<prefill_gdn_rows> kernels.prefill.gdn_prepare_prefill(projected, session, layer)
+        let chunked = dispatch<prefill_gdn_chunks> kernels.prefill.gdn_chunk_prefill(prepared, gates)
+        let scanned = dispatch<prefill_gdn_scan> kernels.prefill.gdn_scan_prefill(projected, chunked, session, layer)
+        let quantized = dispatch<prefill_token_rows> kernels.prefill.gdn_finish_prefill(scanned, z, layer)
+        let committed = dispatch<prefill_conv_commit> kernels.prefill.gdn_conv_commit_prefill(projected, session)
+        yield dispatch<prefill_out_tiles> kernels.prefill.gdn_out_prefill_mma(value, quantized, layer)
+      }
+    }
+    let ffn_input = dispatch<prefill_token_rows> kernels.prefill.ffn_norm_quant_prefill(mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill.lora_ffn_prefill(ffn_input, layer)
+    let mid_quant = dispatch<prefill_ffn_tiles> kernels.prefill.ffn_gateup_prefill_mma(ffn_input, layer)
+    dispatch<lora_down_prompt> kernels.prefill.lora_down_prefill(mid_quant, layer)
+    // The staged formats' layers on the staged tile's own grid, the rest on the register tile's.
+    let next = match layer.ffn_down.layout {
+      q2k.lw32 | q4k.u4 => dispatch<prefill_staged_out_tiles> kernels.prefill.ffn_down_staged_prefill(mixed, mid_quant, layer)
+      else => dispatch<prefill_out_tiles> kernels.prefill.ffn_down_prefill_mma(mixed, mid_quant, layer)
+    }
+    yield next
+  }
+  // A complete target chunk supplies the five hidden vectors for each row (attn_norm_quant_prefill's capture).
+  dispatch<prefill_out_tiles> kernels.prefill.dspine_fc_prefill_mma()
+  let normalized = dispatch<prefill_token_rows> kernels.prefill.dspine_context_norm_prefill()
+  let draft_context = fold layer in model.draft_layers carry context_input = normalized {
+    dispatch<prefill_kv_tiles> kernels.prefill.dspine_context_k_prefill_mma(context_input, layer)
+    dispatch<prefill_kv_tiles> kernels.prefill.dspine_context_v_prefill_mma(context_input, layer)
+    dispatch<dspine_context_heads> kernels.dspine.dspine_context_kv_commit(session, layer)
+    yield context_input
+  }
+  // Every sub-request needs a defined look-ahead row.
+  let selected = dispatch<1, 1, 1> kernels.prefill.seed_last_row(final, session)
+  final {
+    let quantized = dispatch<1, 1, 1> kernels.decode.hidden_quant(selected)
+    let candidates = dispatch<vocab_workgroups> kernels.decode.vocab_project(quantized, session)
+    dispatch<1, 1, 1> kernels.decode.vocab_select(selected, session, candidates, generated)
+  }
+
+}
+
+// The hybrid route: the split route's integer tiles on the GPU alone.
+graph prefill.hybrid(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds,
+                     read ffn_w8: Array<f16, ffn_w8_halves>, read ffn_w8d: Array<f16, ffn_w8d_halves>,
+                     read mixer_w8: Array<f16, mixer_w8_halves>) {
+  let initial = dispatch<prefill_token_rows> kernels.prefill.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill.prompt_regions(session)
+  let final = fold layer in model.layers carry value = initial {
+    let normed = dispatch<prefill_token_rows> kernels.prefill.attn_norm_a8_prefill(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        // K and v stay on the half register tile, as on the split route.
+        dispatch<lora_qkv_prompt> kernels.prefill.lora_qkv_prefill(normed, layer)
+        let q = dispatch<prefill_w8m_q_tiles> kernels.prefill.attn_q_w8a8_prefill(normed, layer, mixer_w8)
+        let k = dispatch<prefill_kv_tiles> kernels.prefill.attn_k_prefill_mma(normed, layer)
+        let v = dispatch<prefill_kv_tiles> kernels.prefill.attn_v_prefill_mma(normed, layer)
+        let rotated = dispatch<prefill_heads> kernels.prefill.qk_norm_rope_prefill(q, k, v, session, layer)
+        // The ZHA tree over the keys just written: the leaves and level-2 nodes the prompt's rows complete.
+        dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.indexer.zha_build_leaves(session, layer)
+        dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.indexer.zha_build_level(session, layer)
+        let quantized = dispatch<prefill_attention> kernels.prefill.attention_prefill(rotated, session, layer)
+        dispatch<lora_out_prompt> kernels.prefill.lora_out_prefill(quantized, layer)
+        let out_a8 = dispatch<prefill_token_rows> kernels.prefill.mixer_out_a8_prefill(quantized)
+        yield dispatch<prefill_w8_hidden_tiles> kernels.prefill.attn_out_w8a8_prefill(value, out_a8, layer, mixer_w8)
+      }
+      gated_deltanet => {
+        let projected = dispatch<prefill_w8m_qkv_tiles> kernels.prefill.gdn_qkv_w8a8_prefill(normed, layer, mixer_w8)
+        let z = dispatch<prefill_w8m_z_tiles> kernels.prefill.gdn_z_w8a8_prefill(normed, layer, mixer_w8)
+        let gates = dispatch<prefill_gdn_gates> kernels.prefill.gdn_gates_prefill(normed, layer)
+        let prepared = dispatch<prefill_gdn_rows> kernels.prefill.gdn_prepare_prefill(projected, session, layer)
+        let chunked = dispatch<prefill_gdn_chunks> kernels.prefill.gdn_chunk_prefill(prepared, gates)
+        let scanned = dispatch<prefill_gdn_scan> kernels.prefill.gdn_scan_prefill(projected, chunked, session, layer)
+        let quantized = dispatch<prefill_token_rows> kernels.prefill.gdn_finish_prefill(scanned, z, layer)
+        let committed = dispatch<prefill_conv_commit> kernels.prefill.gdn_conv_commit_prefill(projected, session)
+        let out_a8 = dispatch<prefill_token_rows> kernels.prefill.mixer_out_a8_prefill(quantized)
+        yield dispatch<prefill_w8_hidden_tiles> kernels.prefill.gdn_out_w8a8_prefill(value, out_a8, layer, mixer_w8)
+      }
+    }
+    let ffn_input = dispatch<prefill_token_rows> kernels.prefill.ffn_norm_a8_prefill(mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill.lora_ffn_prefill(ffn_input, layer)
+    let lead = dispatch<prefill_w8_tiles> kernels.prefill.ffn_gateup_a8_prefill(ffn_input, layer, ffn_w8)
+    let mid_quant = dispatch<prefill_tail_tiles> kernels.prefill.ffn_gateup_tail_prefill(ffn_input, layer, lead)
+    dispatch<lora_down_prompt> kernels.prefill.lora_down_prefill(mid_quant, layer)
+    let tail = dispatch<prefill_out_tiles> kernels.prefill.ffn_down_tail_prefill(mixed, mid_quant, layer)
+    let mid_a8 = dispatch<prefill_token_rows> kernels.prefill.ffn_mid_a8_prefill(mid_quant)
+    yield dispatch<prefill_w8_hidden_tiles> kernels.prefill.ffn_down_w8a8_prefill(tail, mid_a8, layer, ffn_w8d)
+  }
+  // A complete target chunk supplies the five hidden vectors for each row (attn_norm_a8_prefill's capture).
+  dispatch<prefill_out_tiles> kernels.prefill.dspine_fc_prefill_mma()
+  let normalized = dispatch<prefill_token_rows> kernels.prefill.dspine_context_norm_prefill()
+  let draft_context = fold layer in model.draft_layers carry context_input = normalized {
+    dispatch<prefill_kv_tiles> kernels.prefill.dspine_context_k_prefill_mma(context_input, layer)
+    dispatch<prefill_kv_tiles> kernels.prefill.dspine_context_v_prefill_mma(context_input, layer)
+    dispatch<dspine_context_heads> kernels.dspine.dspine_context_kv_commit(session, layer)
+    yield context_input
+  }
+  // Every sub-request needs a defined look-ahead row.
+  let selected = dispatch<1, 1, 1> kernels.prefill.seed_last_row(final, session)
+  final {
+    let quantized = dispatch<1, 1, 1> kernels.decode.hidden_quant(selected)
+    let candidates = dispatch<vocab_workgroups> kernels.decode.vocab_project(quantized, session)
+    dispatch<1, 1, 1> kernels.decode.vocab_select(selected, session, candidates, generated)
+  }
+}
+
+graph prefill.split(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds,
+                    read ane_row_scales: Array<f16, ane_row_scale_count>, read ffn_w8: Array<f16, ffn_w8_halves>,
+                    read ffn_w8d: Array<f16, ffn_w8d_halves>, read mixer_w8: Array<f16, mixer_w8_halves>) {
+  let initial = dispatch<prefill_token_rows> kernels.prefill.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill.prompt_regions(session)
+  let final = fold layer in model.layers carry value = initial {
+    let gateup_rows = dispatch<ane_gateup_blocks> kernels.prefill.ane_gateup_weights_prefill(ane_row_scales, layer)
+    let down_rows = dispatch<ane_down_blocks> kernels.prefill.ane_down_weights_prefill(ane_row_scales, layer)
+    let lora_rows = dispatch<ane_lora_blocks> kernels.prefill.ane_lora_weights_prefill(layer)
+    let joined = if first_layer < layer {
+      yield dispatch<ane_row_tiles> kernels.prefill.ffn_down_ane_join_prefill(value)
+    } else {
+      yield value
+    }
+    // The attention norm writes the mixers' int8 rows and token scales behind its table (the mixers on W8A8).
+    let normed = dispatch<prefill_token_rows> kernels.prefill.attn_norm_a8_prefill(joined, layer)
+    let mixed = match layer.kind {
+      attention => {
+        // The mixers at the integer rate (the mixers on W8A8).
+        dispatch<lora_qkv_prompt> kernels.prefill.lora_qkv_prefill(normed, layer)
+        let q = dispatch<prefill_w8m_q_tiles> kernels.prefill.attn_q_w8a8_prefill(normed, layer, mixer_w8)
+        let k = dispatch<prefill_kv_tiles> kernels.prefill.attn_k_prefill_mma(normed, layer)
+        let v = dispatch<prefill_kv_tiles> kernels.prefill.attn_v_prefill_mma(normed, layer)
+        let rotated = dispatch<prefill_heads> kernels.prefill.qk_norm_rope_prefill(q, k, v, session, layer)
+        // The ZHA tree over the keys just written: the leaves and level-2 nodes the prompt's rows complete.
+        dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.indexer.zha_build_leaves(session, layer)
+        dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.indexer.zha_build_level(session, layer)
+        let quantized = dispatch<prefill_attention> kernels.prefill.attention_prefill(rotated, session, layer)
+        dispatch<lora_out_prompt> kernels.prefill.lora_out_prefill(quantized, layer)
+        let out_a8 = dispatch<prefill_token_rows> kernels.prefill.mixer_out_a8_prefill(quantized)
+        let attended = dispatch<prefill_w8_hidden_tiles> kernels.prefill.attn_out_w8a8_prefill(joined, out_a8, layer, mixer_w8)
+        yield attended
+      }
+      gated_deltanet => {
+        let projected = dispatch<prefill_w8m_qkv_tiles> kernels.prefill.gdn_qkv_w8a8_prefill(normed, layer, mixer_w8)
+        let z = dispatch<prefill_w8m_z_tiles> kernels.prefill.gdn_z_w8a8_prefill(normed, layer, mixer_w8)
+        let gates = dispatch<prefill_gdn_gates> kernels.prefill.gdn_gates_prefill(normed, layer)
+        let prepared = dispatch<prefill_gdn_rows> kernels.prefill.gdn_prepare_prefill(projected, session, layer)
+        let chunked = dispatch<prefill_gdn_chunks> kernels.prefill.gdn_chunk_prefill(prepared, gates)
+        let scanned = dispatch<prefill_gdn_scan> kernels.prefill.gdn_scan_prefill(projected, chunked, session, layer)
+        let quantized = dispatch<prefill_token_rows> kernels.prefill.gdn_finish_prefill(scanned, z, layer)
+        let committed = dispatch<prefill_conv_commit> kernels.prefill.gdn_conv_commit_prefill(projected, session)
+        let out_a8 = dispatch<prefill_token_rows> kernels.prefill.mixer_out_a8_prefill(quantized)
+        let mixed_out = dispatch<prefill_w8_hidden_tiles> kernels.prefill.gdn_out_w8a8_prefill(joined, out_a8, layer, mixer_w8)
+        yield mixed_out
+      }
+    }
+    let ffn_input = dispatch<prefill_token_rows> kernels.prefill.ffn_norm_quant_prefill(mixed, layer)
+    // The Pi adapter's A x of the FFN input: the GPU's gate and up, and the engine's rows of it.
+    dispatch<lora_ffn_prompt> kernels.prefill.lora_ffn_prefill(ffn_input, layer)
+    let ax_rows = dispatch<ane_lora_ax_tiles> kernels.prefill.ane_lora_ax_prefill()
+    // The Neural Engine's share.
+    let rotated = dispatch<prefill_token_rows> kernels.prefill.ane_rotate_prefill(ffn_input)
+    let packed = dispatch<ane_row_tiles> kernels.prefill.ane_pack_prefill(rotated)
+    let partial = dispatch<prefill_token_rows> kernels.ffn_split_u9.ffn_split_u9(packed, gateup_rows, down_rows, lora_rows, ax_rows)
+    // The GPU's gate/up share at the integer rate.
+    let mid_quant = dispatch<prefill_w8_tiles> kernels.prefill.ffn_gateup_w8a8_prefill(ffn_input, layer, ffn_w8)
+    // The GPU's down share at the integer rate too (the down on W8A8).
+    dispatch<lora_down_prompt> kernels.prefill.lora_down_lead_prefill(mid_quant, layer)
+    let mid_a8 = dispatch<prefill_token_rows> kernels.prefill.ffn_mid_a8_prefill(mid_quant)
+    let next = dispatch<prefill_w8_hidden_tiles> kernels.prefill.ffn_down_w8a8_prefill(mixed, mid_a8, layer, ffn_w8d)
+    yield next
+  }
+  let joined = dispatch<ane_row_tiles> kernels.prefill.ffn_down_ane_join_prefill(final)
+  // A complete target chunk supplies the five hidden vectors for each row (attn_norm_quant_prefill's capture).
+  dispatch<prefill_out_tiles> kernels.prefill.dspine_fc_prefill_mma()
+  let normalized = dispatch<prefill_token_rows> kernels.prefill.dspine_context_norm_prefill()
+  let draft_context = fold layer in model.draft_layers carry context_input = normalized {
+    dispatch<prefill_kv_tiles> kernels.prefill.dspine_context_k_prefill_mma(context_input, layer)
+    dispatch<prefill_kv_tiles> kernels.prefill.dspine_context_v_prefill_mma(context_input, layer)
+    dispatch<dspine_context_heads> kernels.dspine.dspine_context_kv_commit(session, layer)
+    yield context_input
+  }
+  // Every sub-request needs a defined look-ahead row.
+  let selected = dispatch<1, 1, 1> kernels.prefill.seed_last_row(joined, session)
+  final {
+    let quantized = dispatch<1, 1, 1> kernels.decode.hidden_quant(selected)
+    let candidates = dispatch<vocab_workgroups> kernels.decode.vocab_project(quantized, session)
+    dispatch<1, 1, 1> kernels.decode.vocab_select(selected, session, candidates, generated)
+  }
+
+}
+
+// A 2,048-row sub-request's prompt pass: prefill.split with the Neural Engine's evaluation in two of 1,024 rows.
+graph prefill.halves(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds,
+                     read ane_row_scales: Array<f16, ane_row_scale_count>, read ffn_w8: Array<f16, ffn_w8_halves>,
+                     read ffn_w8d: Array<f16, ffn_w8d_halves>, read mixer_w8: Array<f16, mixer_w8_halves>) {
+  let initial = dispatch<prefill_token_rows> kernels.prefill.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill.prompt_regions(session)
+  let final = fold layer in model.layers carry value = initial {
+    let gateup_rows = dispatch<ane_gateup_blocks> kernels.prefill.ane_gateup_weights_prefill(ane_row_scales, layer)
+    let down_rows = dispatch<ane_down_blocks> kernels.prefill.ane_down_weights_prefill(ane_row_scales, layer)
+    let lora_rows = dispatch<ane_lora_blocks> kernels.prefill.ane_lora_weights_prefill(layer)
+    let joined = if first_layer < layer {
+      yield dispatch<ane_row_tiles> kernels.prefill.ffn_down_ane_join_halves_prefill(value)
+    } else {
+      yield value
+    }
+    // The attention norm writes the mixers' int8 rows and token scales behind its table (the mixers on W8A8).
+    let normed = dispatch<prefill_token_rows> kernels.prefill.attn_norm_a8_prefill(joined, layer)
+    let mixed = match layer.kind {
+      attention => {
+        // The mixers at the integer rate (the mixers on W8A8).
+        dispatch<lora_qkv_prompt> kernels.prefill.lora_qkv_prefill(normed, layer)
+        let q = dispatch<prefill_w8m_q_tiles> kernels.prefill.attn_q_w8a8_prefill(normed, layer, mixer_w8)
+        let k = dispatch<prefill_kv_tiles> kernels.prefill.attn_k_prefill_mma(normed, layer)
+        let v = dispatch<prefill_kv_tiles> kernels.prefill.attn_v_prefill_mma(normed, layer)
+        let rotated = dispatch<prefill_heads> kernels.prefill.qk_norm_rope_prefill(q, k, v, session, layer)
+        // The ZHA tree over the keys just written: the leaves and level-2 nodes the prompt's rows complete.
+        dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.indexer.zha_build_leaves(session, layer)
+        dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.indexer.zha_build_level(session, layer)
+        let quantized = dispatch<prefill_attention> kernels.prefill.attention_prefill(rotated, session, layer)
+        dispatch<lora_out_prompt> kernels.prefill.lora_out_prefill(quantized, layer)
+        let out_a8 = dispatch<prefill_token_rows> kernels.prefill.mixer_out_a8_prefill(quantized)
+        let attended = dispatch<prefill_w8_hidden_tiles> kernels.prefill.attn_out_w8a8_prefill(joined, out_a8, layer, mixer_w8)
+        yield attended
+      }
+      gated_deltanet => {
+        let projected = dispatch<prefill_w8m_qkv_tiles> kernels.prefill.gdn_qkv_w8a8_prefill(normed, layer, mixer_w8)
+        let z = dispatch<prefill_w8m_z_tiles> kernels.prefill.gdn_z_w8a8_prefill(normed, layer, mixer_w8)
+        let gates = dispatch<prefill_gdn_gates> kernels.prefill.gdn_gates_prefill(normed, layer)
+        let prepared = dispatch<prefill_gdn_rows> kernels.prefill.gdn_prepare_prefill(projected, session, layer)
+        let chunked = dispatch<prefill_gdn_chunks> kernels.prefill.gdn_chunk_prefill(prepared, gates)
+        let scanned = dispatch<prefill_gdn_scan> kernels.prefill.gdn_scan_prefill(projected, chunked, session, layer)
+        let quantized = dispatch<prefill_token_rows> kernels.prefill.gdn_finish_prefill(scanned, z, layer)
+        let committed = dispatch<prefill_conv_commit> kernels.prefill.gdn_conv_commit_prefill(projected, session)
+        let out_a8 = dispatch<prefill_token_rows> kernels.prefill.mixer_out_a8_prefill(quantized)
+        let mixed_out = dispatch<prefill_w8_hidden_tiles> kernels.prefill.gdn_out_w8a8_prefill(joined, out_a8, layer, mixer_w8)
+        yield mixed_out
+      }
+    }
+    let ffn_input = dispatch<prefill_token_rows> kernels.prefill.ffn_norm_quant_prefill(mixed, layer)
+    // The Pi adapter's A x of the FFN input: the GPU's gate and up, and the engine's rows of it.
+    dispatch<lora_ffn_prompt> kernels.prefill.lora_ffn_prefill(ffn_input, layer)
+    let ax_rows = dispatch<ane_lora_ax_tiles> kernels.prefill.ane_lora_ax_halves_prefill()
+    // The Neural Engine's share in two evaluations of 1,024 rows.
+    let rotated = dispatch<prefill_token_rows> kernels.prefill.ane_rotate_halves_prefill(ffn_input)
+    let packed = dispatch<ane_row_tiles> kernels.prefill.ane_pack_halves_prefill(rotated)
+    let partial = dispatch<ane_half_rows> kernels.ffn_split_u9.ffn_split_u9(packed, gateup_rows, down_rows, lora_rows, ax_rows)
+    let partial_hi = dispatch<ane_half_rows> kernels.ffn_split_u9_hi.ffn_split_u9_hi(packed, gateup_rows, down_rows, lora_rows, ax_rows)
+    // The GPU's gate/up share at the integer rate.
+    let mid_quant = dispatch<prefill_w8_tiles> kernels.prefill.ffn_gateup_w8a8_prefill(ffn_input, layer, ffn_w8)
+    // The GPU's down share at the integer rate too (the down on W8A8).
+    dispatch<lora_down_prompt> kernels.prefill.lora_down_lead_prefill(mid_quant, layer)
+    let mid_a8 = dispatch<prefill_token_rows> kernels.prefill.ffn_mid_a8_prefill(mid_quant)
+    let next = dispatch<prefill_w8_hidden_tiles> kernels.prefill.ffn_down_w8a8_prefill(mixed, mid_a8, layer, ffn_w8d)
+    yield next
+  }
+  let joined = dispatch<ane_row_tiles> kernels.prefill.ffn_down_ane_join_halves_prefill(final)
+  // A complete target chunk supplies the five hidden vectors for each row (attn_norm_quant_prefill's capture).
+  dispatch<prefill_out_tiles> kernels.prefill.dspine_fc_prefill_mma()
+  let normalized = dispatch<prefill_token_rows> kernels.prefill.dspine_context_norm_prefill()
+  let draft_context = fold layer in model.draft_layers carry context_input = normalized {
+    dispatch<prefill_kv_tiles> kernels.prefill.dspine_context_k_prefill_mma(context_input, layer)
+    dispatch<prefill_kv_tiles> kernels.prefill.dspine_context_v_prefill_mma(context_input, layer)
+    dispatch<dspine_context_heads> kernels.dspine.dspine_context_kv_commit(session, layer)
+    yield context_input
+  }
+  // Every sub-request needs a defined look-ahead row.
+  let selected = dispatch<1, 1, 1> kernels.prefill.seed_last_row(joined, session)
+  final {
+    let quantized = dispatch<1, 1, 1> kernels.decode.hidden_quant(selected)
+    let candidates = dispatch<vocab_workgroups> kernels.decode.vocab_project(quantized, session)
+    dispatch<1, 1, 1> kernels.decode.vocab_select(selected, session, candidates, generated)
+  }
+
+}
+
+// The model's preparation: once a load, on the serving device, before any session.
+graph model.prepare(write ane_row_scales: Array<f16, ane_row_scale_count>, write ffn_w8: Array<f16, ffn_w8_halves>,
+                    write ffn_w8d: Array<f16, ffn_w8d_halves>, write mixer_w8: Array<f16, mixer_w8_halves>) {
+  for layer in model.layers {
+    let gateup = dispatch<ane_gateup_rows> kernels.prefill.ane_gateup_scale_prepare(ane_row_scales, layer)
+    let down = dispatch<ane_down_rows> kernels.prefill.ane_down_scale_prepare(ane_row_scales, layer)
+    let w8 = dispatch<ffn_w8_rows> kernels.prefill.ffn_w8_prepare(ffn_w8, layer)
+    let w8d = dispatch<ffn_w8d_rows> kernels.prefill.ffn_w8d_prepare(ffn_w8d, layer)
+    match layer.kind {
+      attention => { let mw = dispatch<attn_w8_rows> kernels.prefill.attn_w8_prepare(mixer_w8, layer) }
+      gated_deltanet => { let mw = dispatch<gdn_w8_rows> kernels.prefill.gdn_w8_prepare(mixer_w8, layer) }
+    }
+  }
+}
+
+graph decode.window(inout session: SessionState, inout generated: GeneratedIds, read budget: DecodeBudget) {
+  for window in budget.chunks(tuning.window) {
+    if generated.stopped { break }
+    for _ in window {
+      // DSpine drafts a sixteen-row causal block: five layers, each followed by its code bridge.
+      dispatch<dspine_block_rows_y> kernels.decode.dspine_block_embed(session, generated)
+      for layer in model.draft_layers {
+        dispatch<dspine_block_rows> kernels.dspine_block.dspine_attn_norm_quant(layer)
+        dispatch<dspine_block_qkv> kernels.dspine_block.dspine_qkv_project(layer)
+        dispatch<dspine_block_qk> kernels.dspine_block.dspine_qk_prepare(session, layer)
+        dispatch<dspine_block_attention> kernels.dspine_block.dspine_attention(session, layer)
+        dispatch<dspine_block_rows> kernels.dspine_block.dspine_attention_reduce()
+        dispatch<dspine_block_project> kernels.dspine_block.dspine_attn_output(layer)
+        dispatch<dspine_block_rows> kernels.dspine_block.dspine_attn_finish(layer)
+        dispatch<dspine_block_mid> kernels.dspine_block.dspine_ffn_gate_up(layer)
+        dispatch<dspine_block_project> kernels.dspine_block.dspine_ffn_down(layer)
+        dispatch<dspine_block_rows> kernels.dspine_block.dspine_ffn_finish()
+        dispatch<dspine_bridge_read> kernels.dspine_block.dspine_bridge_read(layer)
+        dispatch<dspine_bridge_gates> kernels.dspine_block.dspine_bridge_gates()
+        dispatch<dspine_bridge_write> kernels.dspine_block.dspine_bridge_write(layer)
+        // After the last of the five draft layers: the head and the refinement, which reads that layer's write matrix.
+        match layer {
+          4 => {
+            dispatch<dspine_block_rows> kernels.dspine_block.dspine_output_norm_quant()
+            dispatch<dspine_vocab_grid> kernels.dspine_block.dspine_vocab_logits()
+            dispatch<dspine_top_shards> kernels.dspine_block.dspine_top16_shard()
+            dispatch<dspine_block_rows> kernels.dspine_block.dspine_top16_merge()
+            dispatch<dspine_refine_cands> kernels.dspine_block.dspine_refine_rows()
+            dispatch<dspine_refine_gates> kernels.dspine_block.dspine_refine_gates()
+            dispatch<dspine_refine_write> kernels.dspine_block.dspine_refine_write(layer)
+          }
+          else => {}
+        }
+      }
+      dispatch<dspine_refine_cands> kernels.dspine_block.dspine_refine_table()
+      // The draft tree the verifier checks (mtp_rtree).
+      dispatch<1, 1, 1> kernels.dspine_block.dspine_tree(session) coverage positions(tuning.verify_rows)
+      dispatch<verifier_rows> kernels.decode.mtp_v_embed(session, generated) coverage positions(tuning.verify_rows)
+      let verified = fold layer in model.layers carry value = session.residual {
+        let mixed = match layer.kind {
+          attention => {
+            dispatch<verifier_rows> kernels.decode.mtp_v_attn_input(session, layer) coverage positions(tuning.verify_rows)
+            dispatch<12, 5, 1> kernels.decode.mtp_v_lora_qkv(session, layer) coverage positions(tuning.verify_rows)
+            dispatch<qkv_groups> kernels.decode.mtp_v_qkv(session, layer) coverage positions(tuning.verify_rows)
+            dispatch<mtp_qk_rows> kernels.decode.mtp_v_qk_norm_rope(session, layer) coverage positions(tuning.verify_rows)
+            // The ZHA routing (indexer.metal).
+            dispatch<model.kv_heads, 1, 1> kernels.indexer.zha_route_top(session, layer) coverage positions(tuning.verify_rows)
+            dispatch<model.kv_heads, ceil(capacity / 512), 1> kernels.indexer.zha_score(session, layer) coverage positions(tuning.verify_rows)
+            dispatch<model.kv_heads, ceil(model.q_heads * tuning.mtp_rows / model.kv_heads), 1> kernels.indexer.zha_select(session, layer) coverage positions(tuning.verify_rows)
+            dispatch<model.kv_heads, ceil(capacity / 512), ceil(tuning.mtp_rows / 8)> kernels.decode.mtp_v_attention(session, layer) coverage positions(tuning.verify_rows)
+            dispatch<model.q_heads, tuning.mtp_rows, 1> kernels.decode.mtp_v_attention_reduce(session, layer) coverage positions(tuning.verify_rows)
+            dispatch<4, 6, 1> kernels.decode.mtp_v_lora_out(session, layer) coverage positions(tuning.verify_rows)
+            dispatch<residual_groups> kernels.decode.mtp_v_attn_out(session, layer) coverage positions(tuning.verify_rows)
+            yield value
+          }
+          gated_deltanet => {
+            dispatch<verifier_rows> kernels.decode.mtp_v_gdn_input(session, layer) coverage positions(tuning.verify_rows)
+            dispatch<gdn_groups> kernels.decode.mtp_v_gdn_proj(session, layer) coverage positions(tuning.verify_rows)
+            dispatch<gdn_heads> kernels.decode.mtp_v_gdn_mix(session, layer) coverage positions(tuning.verify_rows)
+            dispatch<residual_groups> kernels.decode.mtp_v_gdn_out(session, layer) coverage positions(tuning.verify_rows)
+            yield value
+          }
+        }
+        // The FFN's RMS norm is in the attention and GDN output projections' epilogues and gate/up's.
+        dispatch<8, 5, 1> kernels.decode.mtp_v_lora_ffn(session, layer) coverage positions(tuning.verify_rows)
+        dispatch<ffn_groups> kernels.decode.mtp_v_ffn(session, layer) coverage positions(tuning.verify_rows)
+        dispatch<4, 17, 1> kernels.decode.mtp_v_lora_down(session, layer) coverage positions(tuning.verify_rows)
+        dispatch<residual_groups> kernels.decode.mtp_v_ffn_down(session, layer) coverage positions(tuning.verify_rows)
+        yield mixed
+      }
+      dispatch<verifier_rows> kernels.decode.mtp_v_hidden_quant(session) coverage positions(tuning.verify_rows)
+      dispatch<vocab_workgroups> kernels.decode.mtp_v_vocab(session) coverage positions(tuning.verify_rows)
+      dispatch<1, 1, 1> kernels.decode.mtp_v_select(session) coverage positions(tuning.verify_rows)
+      // The accepted path's captured features into the draft block's sixteen-row table, in depth order.
+      dispatch<16, 1, 1> kernels.decode.mtp_v_features(session) coverage positions(tuning.verify_rows)
+      dispatch<dspine_block_project> kernels.dspine_block.dspine_fc_block()
+      dispatch<1, 16, 1> kernels.dspine.dspine_context_norm_block()
+      for layer in model.draft_layers {
+        dispatch<dspine_block_context_kv> kernels.dspine_block.dspine_context_kv_block(layer)
+        dispatch<8, 16, 1> kernels.dspine.dspine_context_kv_commit_decode(session, layer)
+      }
+      let settled = fold layer in model.layers carry value = verified {
+        let next = match layer.kind {
+          attention => {
+            dispatch<1, 1, 1> kernels.decode.mtp_v_kv_path(session, layer) coverage positions(tuning.verify_rows)
+            yield value
+          }
+          gated_deltanet => {
+            yield value
+          }
+        }
+        yield next
+      }
+      dispatch<1, 1, 1> kernels.decode.mtp_commit(session, generated) coverage positions(tuning.verify_rows)
+
+    }
+  }
+}
+
+resources serving {
+  state session: SessionState
+  output generated: GeneratedIds
+  // Written once a load by the model's preparation, read by every request.
+  state ane_row_scales: Array<f16, ane_row_scale_count> lifetime model
+  // The GPU's gate and up rows in W8A8, written once a load by the preparation.
+  state ffn_w8: Array<f16, ffn_w8_halves> lifetime model
+  state ffn_w8d: Array<f16, ffn_w8d_halves> lifetime model
+  state mixer_w8: Array<f16, mixer_w8_halves> lifetime model
+}
+// A prompt runs as sub-requests of at most 2,048 rows.
+selection prefill using serving {
+  when request.tokens == 2048 [prefill.halves(session=serving.session, prompt=_, generated=serving.generated, ane_row_scales=serving.ane_row_scales, ffn_w8=serving.ffn_w8, ffn_w8d=serving.ffn_w8d, mixer_w8=serving.mixer_w8) prefill.batched(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 193 && request.tokens <= 2048 [prefill.split(session=serving.session, prompt=_, generated=serving.generated, ane_row_scales=serving.ane_row_scales, ffn_w8=serving.ffn_w8, ffn_w8d=serving.ffn_w8d, mixer_w8=serving.mixer_w8) prefill.batched(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 65 && request.tokens <= 2048 [prefill.hybrid(session=serving.session, prompt=_, generated=serving.generated, ffn_w8=serving.ffn_w8, ffn_w8d=serving.ffn_w8d, mixer_w8=serving.mixer_w8) prefill.batched(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens <= 2048 [prefill.batched(session=serving.session, prompt=_, generated=serving.generated)]
+}
+selection decode for metal using serving { default [decode.window(session=serving.session, generated=serving.generated, budget=_)] }
+selection prepare using serving { default [model.prepare(ane_row_scales=serving.ane_row_scales, ffn_w8=serving.ffn_w8, ffn_w8d=serving.ffn_w8d, mixer_w8=serving.mixer_w8)] }
+program generate(prompt: PromptIds) using serving -> GeneratedIds {
+  prefill(session=serving.session, prompt=prompt, generated=serving.generated)
+  decode(budget=request.decode_budget)
+  return serving.generated
+}
+// The model's preparation, run by the engine once a load.
+program prepare using serving at load {
+  prepare()
+}

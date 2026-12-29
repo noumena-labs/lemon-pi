@@ -1,0 +1,19 @@
+// What turns token ids into values: the n-gram memory's hash and its table's rows.
+#pragma once
+#include "qwen4.metalh"
+
+// A row of the n-gram table.
+#define NGRAM_ROW 136u
+template <typename P> inline float ngram_value(P row, uint i) {
+    P p = row + (i >> 5) * 34u;
+    return float(as_type<half>(ushort(p[0] | (p[1] << 8)))) * float(char(p[2u + (i & 31u)]));
+}
+// Value k of the 16 rows of 128 at `rows` as the BF16 the n-gram memory's products read: rounded to nearest even.
+template <typename P> inline float ngram_bf16(P rows, uint k) { return bf16r(ngram_value(rows + (k >> 7) * NGRAM_ROW, k & 127u)); }
+
+#define PLE_TOKEN_EOS 248044u
+constant ulong PLE_MULT[3] = {23703573157769ul, 20109073645365ul, 8052911324071ul};
+constant uint PLE_OFFSET[16] = {0u, 10000019u, 20000098u, 30000201u, 40000322u, 50000461u, 60000602u, 70000771u,
+                                80000960u, 90001183u, 100001412u, 110001659u, 120001912u, 130002173u, 140002444u, 150002747u};
+constant uint PLE_SIZE[16] = {10000019u, 10000079u, 10000103u, 10000121u, 10000139u, 10000141u, 10000169u, 10000189u,
+                              10000223u, 10000229u, 10000247u, 10000253u, 10000261u, 10000271u, 10000303u, 10000339u};

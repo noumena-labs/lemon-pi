@@ -1,0 +1,246 @@
+// The hyper-connection residual
+#pragma once
+#include "qwen4.metalh"
+#include "lanes.metalh"
+
+#define HC_THREADS 256u
+#define BA_OUT 64u  // GDN: 32 betas, 32 alphas
+
+inline float xor_sum(float v) { for (uint x = 16u; x; x >>= 1) v += simd_shuffle_xor(v, x); return v; }
+inline float xor_max(float v) { for (uint x = 16u; x; x >>= 1) v = fmax(v, simd_shuffle_xor(v, x)); return v; }
+// A tile's per-row pass in one pass.
+#define ROW_LANES(tile) (HC_THREADS / (tile))
+inline float lanes_max(float v, uint L) { for (uint x = L >> 1; x; x >>= 1) v = fmax(v, simd_shuffle_xor(v, x)); return v; }
+
+// A block's output into the four residual streams and their per-block sums of squares (`ss`).
+template <bool COLS, bool BF, class Out>
+inline void hc_write(thread const Out& out, uint rows, uint hb, device const float* res_in, device float* res, device const float* gains,
+                     device const float* norm_next, device half* hy, device float* ss, uint lid) {
+    // A simdgroup a (row, stream), its units' loads all issued before the first store.
+    const uint lane = lid & 31u, sid = lid >> 5u, n = rows * STREAMS, h = hb * HIDDEN_BLOCK + lane;
+    constexpr uint K = ROWS * STREAMS / (HC_THREADS / 32u);
+    float v[K];
+    for (uint k = 0u; k < K; ++k) {
+        const uint u = sid + 8u * k;
+        if (u >= n) break;
+        const uint r = u / STREAMS, s = u % STREAMS;
+        const ulong at = ulong(r * STREAMS + s) * HIDDEN + h;
+        const float base = res_in ? res_in[at] : 0.0f, g = gains ? gains[r * STREAMS + s] : 1.0f;
+        v[k] = base + out(r, s, lane) * g;
+    }
+    for (uint k = 0u; k < K; ++k) {
+        const uint u = sid + 8u * k;
+        if (u >= n) break;
+        const uint r = u / STREAMS, s = u % STREAMS;
+        res[ulong(r * STREAMS + s) * HIDDEN + h] = v[k];
+        const float sq = xor_sum(v[k] * v[k]);
+        if (lane == 0u) ss[(r * STREAMS + s) * HIDDEN_BLOCKS + hb] = sq;
+        if (!COLS) continue;
+        const ulong yat = ulong(r) * (STREAMS * HIDDEN) + s * HIDDEN + h;
+        const float y = v[k] * norm_next[s * HIDDEN + h];
+        if constexpr (BF) reinterpret_cast<device bfloat*>(hy)[yat] = bfloat(y);
+        else hy[yat] = half(y);
+    }
+    if (COLS)  // past the live rows to the tile's: zeros
+        for (uint i = n * HIDDEN_BLOCK + lid; i < TILE_ROWS(rows) * STREAMS * HIDDEN_BLOCK; i += HC_THREADS) {
+            const uint u = i / HIDDEN_BLOCK;
+            hy[ulong(u / STREAMS) * (STREAMS * HIDDEN) + (u % STREAMS) * HIDDEN + hb * HIDDEN_BLOCK + i % HIDDEN_BLOCK] = half(0.0f);
+        }
+}
+
+#define HC_LO_SG 8u
+struct LoShared {
+    float4 part[HC_LO_SG * 32u * A10_O(ROWS)];  // 16 KiB at 16 rows
+    float tail[HC_LO_SG][32][ROWS / 8u];
+    float k[ROWS];
+};
+template <bool BF, ushort R>
+inline void hc_lo(threadgroup LoShared& st, uint rows, device const half* hy, device const uchar* down, device const float* ss, device float* lo,
+                  uint lid, uint tg) {
+    constexpr uint RG = R / 8u, NB = HIDDEN_BLOCKS / HC_LO_SG;
+    const uint lane = lid & 31u, sid = lid >> 5u, s = tg >> 3u, t = tg & 7u, kk0 = s * HIDDEN_BLOCKS + sid * NB;
+    for (uint r = sid; r < rows; r += HC_LO_SG) {  // a row's 1 / rms: its 64 blocks' squares, two a lane
+        device const float* p = ss + (r * STREAMS + s) * HIDDEN_BLOCKS + lane;
+        const float k = rsqrt(simd_sum(p[0] + p[32]) * (1.0f / HIDDEN) + RMS_EPS);
+        if (lane != 0u) continue;
+        st.k[r] = k;
+        if (t == 0u) lo[r * HC_LO + s * HC_OUT + HC_IRMS] = k;
+    }
+    float2 on[4][RG];
+    a9_zero<RG>(on);
+    if constexpr (BF) {
+        device const bfloat* w = reinterpret_cast<device const bfloat*>(down) + ulong(t * 32u) * (STREAMS * HIDDEN);
+        const A9BfDev a{reinterpret_cast<device const bfloat*>(hy), STREAMS * HIDDEN};
+        for (uint kk = kk0; kk < kk0 + NB; ++kk) {
+            auto x4 = [&](uint rr, uint k) { return a.at4(rr, kk * 32u + k); };
+            a9_block_bf<RG>(on, w + kk * 32u, STREAMS * HIDDEN, x4, lane);
+        }
+    } else {
+        const A10Mat<FMT_Q80> M(down, 288u, STREAMS * HIDDEN);
+        const A9Rows<device const half*, device const half4*> a{hy, STREAMS * HIDDEN};
+        a9_q80<RG>(on, M, t, a, kk0, kk0 + NB, 0u, lane);
+        const uint kk = s * HIDDEN_BLOCKS + t * HC_LO_SG + sid, c = lane & 3u;
+        device const char4* q = reinterpret_cast<device const char4*>(M.qs_blk(8u, kk) + c * 32u);
+        const float d = float(M.d()[(8u * M.nblk() + kk) * 32u + c]);
+        for (uint rg = 0u; rg < RG; ++rg) {  // lane: row 8 rg + (lane >> 2), gain lane & 3
+            float p = 0.0f;
+            for (uint i = 0u; i < 8u; ++i) p += dot(float4(q[i]), float4(a.at4(8u * rg + (lane >> 2u), kk * 32u + 4u * i)));
+            st.tail[sid][lane][rg] = p * d;
+        }
+    }
+    a9_publish<HC_LO_SG>(st.part, on, sid, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto put = [&](uint r, uint c, float v) { if (r < rows) lo[r * HC_LO + s * HC_OUT + t * 32u + c] = v * 0.25f * st.k[r]; };
+    a9_collect<HC_LO_SG, RG>(st.part, lid, put);
+    if (!BF && lid < 32u * RG) {
+        const uint r = lid >> 2u;
+        float v = st.tail[0][lane][lid >> 5u];
+        for (uint q = 1u; q < HC_LO_SG; ++q) v += st.tail[q][lane][lid >> 5u];
+        if (r < rows) lo[r * HC_LO + s * HC_OUT + HC_GAIN + 4u * t + (lid & 3u)] = v * 0.25f * st.k[r];
+    }
+}
+
+// The reading half (`hc_up`).
+#define UP_PLAIN 0u
+#define UP_ROUTER 1u
+#define UP_GDN 2u
+struct UpShared {
+    union {
+        half h[ROWS][HC_RANK];  // 8 KiB at 16 rows: the low rank
+        bfloat bf[ROWS][HC_RANK];
+    } f;
+    float gate[STREAMS][ROWS][HIDDEN_BLOCK];  // 8 KiB
+    float m[ROWS][HIDDEN_BLOCK];  // the mixture, the tail's operand
+};
+// `emit(r, c, x, sum)`.
+template <uint MODE, bool UP_BF, ushort R, class Emit>
+inline void hc_up(threadgroup UpShared& sh, uint rows, uint hb, device const float* lo, device const float* res, device const float* norm,
+                  device const uchar* up, device const uchar* columns, device half* mix_h, device float* gains, device long* sums, uint lid,
+                  thread const Emit& emit) {
+    constexpr uint RG = R / 8u, SG = HC_THREADS / 32u;
+    const uint lane = lid & 31u, sid = lid >> 5u, jn = a9_row(lane), rc = a9_col(lane);
+    for (uint q = lid; q < uint(R) * (HC_RANK / 4u); q += HC_THREADS) {
+        const uint r = q / (HC_RANK / 4u), j = 4u * (q % (HC_RANK / 4u));
+        float4 v = 0.0f;
+        if (r < rows) {
+            device const float* l = lo + r * HC_LO + j;
+            for (uint s = 0u; s < STREAMS; ++s) v += *reinterpret_cast<device const float4*>(l + s * HC_OUT);
+            v = v / (1.0f + fast::exp(-v));
+        }
+        if constexpr (UP_BF) *reinterpret_cast<threadgroup bfloat4*>(&sh.f.bf[r][j]) = bfloat4(v);
+        else *reinterpret_cast<threadgroup half4*>(&sh.f.h[r][j]) = half4(v);
+    }
+    if (gains && hb == 0u && lid < rows * STREAMS) {
+        device const float* l = lo + (lid / STREAMS) * HC_LO + HC_GAIN + lid % STREAMS;
+        float v = 0.0f;
+        for (uint s = 0u; s < STREAMS; ++s) for (uint t = 0u; t < 8u; ++t) v += l[s * HC_OUT + 4u * t];
+        gains[lid] = 2.0f * sigmoidf(v);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sid < STREAMS) {
+        float2 on[4][RG];
+        a9_zero<RG>(on);
+        const uint tile = sid * HIDDEN_BLOCKS + hb;
+        if constexpr (UP_BF) {
+            device const bfloat* w = reinterpret_cast<device const bfloat*>(up) + ulong(tile * 32u) * HC_RANK;
+            const A9BfTg a{&sh.f.bf[0][0], HC_RANK};
+            for (uint kk = 0u; kk < HC_RANK / 32u; ++kk) {
+                auto x4 = [&](uint rr, uint k) { return a.at4(rr, kk * 32u + k); };
+                a9_block_bf<RG>(on, w + kk * 32u, HC_RANK, x4, lane);
+            }
+        } else {
+            const A10Mat<FMT_Q80> M(up, STREAMS * HIDDEN, HC_RANK);
+            const A9Rows<threadgroup const half*, threadgroup const half4*> a{&sh.f.h[0][0], HC_RANK};
+            a9_q80<RG>(on, M, tile, a, 0u, HC_RANK / 32u, 0u, lane);
+        }
+        for (uint rb = 0u; rb < RG; ++rb)
+            for (uint nb = 0u; nb < 4u; ++nb) {
+                const float2 g = 1.0f / (1.0f + fast::exp(-on[nb][rb]));
+                sh.gate[sid][8u * rb + rc][8u * nb + jn] = g.x;
+                sh.gate[sid][8u * rb + rc + 1u][8u * nb + jn] = g.y;
+            }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto sum8 = [&](float v) { v += simd_shuffle_xor(v, 1u); v += simd_shuffle_xor(v, 2u); return v + simd_shuffle_xor(v, 4u); };
+    for (uint q = lid; q < uint(R) * 8u; q += HC_THREADS) {  // mix = the streams' mean of x n irms sigmoid(u)
+        const uint r = q >> 3u, c = 4u * (q & 7u), h = hb * HIDDEN_BLOCK + c;
+        float4 x = 0.0f;
+        if (r < rows) {
+            float4 v[STREAMS];
+            for (uint s = 0u; s < STREAMS; ++s)
+                v[s] = *reinterpret_cast<device const float4*>(res + ulong(r * STREAMS + s) * HIDDEN + h) * *reinterpret_cast<device const float4*>(norm + s * HIDDEN + h)
+                     * lo[r * HC_LO + s * HC_OUT + HC_IRMS] * *reinterpret_cast<threadgroup const float4*>(&sh.gate[s][r][c]);
+            x = 0.25f * ((v[0] + v[2]) + (v[1] + v[3]));
+        }
+        *reinterpret_cast<device half4*>(mix_h + r * HIDDEN + h) = half4(x);
+        emit(r, c, x, sum8);
+        if constexpr (MODE != UP_PLAIN) *reinterpret_cast<threadgroup float4*>(&sh.m[r][c]) = x;
+        if constexpr (MODE == UP_ROUTER) {  // row 256 of the router, the shared expert's gate
+            const float v = sum8(dot(float4(*reinterpret_cast<device const bfloat4*>(reinterpret_cast<device const bfloat*>(columns) + ulong(EXPERTS) * HIDDEN + h)), x));
+            if ((q & 7u) == 0u && r < rows) fix_add(sums + r * (EXPERTS + 1u) + EXPERTS, v, FIX);
+        }
+    }
+    if constexpr (MODE != UP_PLAIN) {
+        constexpr uint NT = MODE == UP_ROUTER ? EXPERTS / 32u : BA_OUT / 32u, OUT = MODE == UP_ROUTER ? EXPERTS + 1u : BA_OUT;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = sid; i < NT; i += SG) {
+            const uint tile = (i + hb) % NT;
+            float2 sum[4][RG];
+            a9_zero<RG>(sum);
+            auto x4 = [&](uint r, uint k) {
+                const float4 v = *reinterpret_cast<threadgroup const float4*>(&sh.m[r][k]);
+                return MODE == UP_GDN ? float4(bfloat4(v)) : v;
+            };
+            a9_block_bf<RG>(sum, reinterpret_cast<device const bfloat*>(columns) + ulong(tile * 32u) * HIDDEN + hb * HIDDEN_BLOCK, HIDDEN, x4, lane);
+            for (uint rb = 0u; rb < RG; ++rb) {
+                const uint r = 8u * rb + rc;
+                for (uint nb = 0u; nb < 4u; ++nb) {
+                    device long* to = sums + r * OUT + tile * 32u + 8u * nb + jn;
+                    if (r < rows) fix_add(to, sum[nb][rb].x, FIX);
+                    if (r + 1u < rows) fix_add(to + OUT, sum[nb][rb].y, FIX);
+                }
+            }
+        }
+    }
+}
+
+// The attention half of a layer clears what the FFN half of the layer before consumed.
+inline void clear_for_attn(device long* router_sum, uint rows, uint at, uint n) {
+    grid_zero(router_sum, TILE_ROWS(rows) * (EXPERTS + 1u), at, n);
+}
+inline void clear_for_ffn(device long* ba_sum, uint rows, uint at, uint n) {
+    grid_zero(ba_sum, TILE_ROWS(rows) * BA_OUT, at, n);
+}
+
+// A mixer's out-projection into the streams (`mixer_out`) on Apple10 matmul2d (`lanes.metalh`).
+template <uint F>
+struct OutShared {
+    float out[ROWS][HIDDEN_BLOCK];
+    A10Tab<A10<F>::TAB> tab;
+    float4 part[8 * 32 * A10_O(ROWS)];
+};
+struct OutRows {
+    threadgroup const float (*p)[HIDDEN_BLOCK];
+    float operator()(uint r, uint, uint i) const { return p[r][i]; }
+};
+template <uint F, ushort R>
+inline void mixer_out(threadgroup OutShared<F>& sh, device const half* gated_h, device const float* gated_xsum,
+                      device const uchar* weights, device const float* gains, device float* res, device const float* norm_next,
+                      device half* hy, device float* ss, uint rows, uint hb, uint lid) {
+    const uint lane = lid & 31u, sid = lid >> 5u;
+    if constexpr (A10<F>::TAB > 0u) {
+        A10<F>::table(sh.tab.ptr(), lid, HC_THREADS);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    const typename A10MatOf<F>::T M(weights, HIDDEN, 4096u);
+    const A9Rows<device const half*, device const half4*> a{gated_h, 4096u};
+    float2 on[4][R / 8u];
+    a9_matrix<F, R>(M, hb, a, gated_xsum, sid * 16u, (sid + 1u) * 16u, lane, sh.tab.ptr(), on, ROWS);
+    a9_publish<HC_THREADS / 32u>(sh.part, on, sid, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    auto put = [&](uint r, uint c, float v) { sh.out[r][c] = v; };
+    a9_collect<HC_THREADS / 32u, R / 8u>(sh.part, lid, put);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const OutRows out{sh.out};
+    hc_write<true, false>(out, rows, hb, res, res, gains, norm_next, hy, ss, lid);
+}

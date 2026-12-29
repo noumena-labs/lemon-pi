@@ -1,0 +1,1241 @@
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+
+constant uint LW_SIGN_BYTES = 4096u;  // the sign-mask table every grid format shares
+constant uint LW_TABLE_BYTES = 8192u;  // the largest per-format table (IQ2_S)
+constant uint LW_PAIR_BYTES = 12288u;
+
+// The 8x8 MMA lane layout (Apple9): thread_elements()[e] is element (lw_row, lw_col + e).
+inline uint lw_row(uint lane) { return ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u); }
+inline uint lw_col(uint lane) { return ((lane >> 2u) & 2u) * 2u + (lane & 1u) * 2u; }
+
+// C += a x b for one 8x8x8 MMA of half operands into fp32.
+inline void lw_mma(thread float2& c, half2 a, half2 b) {
+    simdgroup_half8x8 A, B;
+    simdgroup_float8x8 C, D;
+    A.thread_elements()[0] = a.x; A.thread_elements()[1] = a.y;
+    B.thread_elements()[0] = b.x; B.thread_elements()[1] = b.y;
+    C.thread_elements()[0] = c.x; C.thread_elements()[1] = c.y;
+    simdgroup_multiply_accumulate(D, A, B, C);
+    c = float2(D.thread_elements()[0], D.thread_elements()[1]);
+}
+
+inline uint lw_byte(uint4 v, uint i) { return (v[i >> 2u] >> (8u * (i & 3u))) & 255u; }
+inline uint lw_byte2(uint2 v, uint i) { return (v[i >> 2u] >> (8u * (i & 3u))) & 255u; }
+inline float lw_half(uint bits) { return float(as_type<half>(ushort(bits & 0xffffu))); }
+// Four sign bits as the half sign-bit masks of a half4.
+inline uint2 lw_sign_mask(uint s4) {
+    return uint2(((s4 & 1u) << 15u) | ((s4 & 2u) << 30u), ((s4 & 4u) << 13u) | ((s4 & 8u) << 28u));
+}
+inline half4 lw_signed(uint2 magnitudes, uint2 mask) { return as_type<half4>(magnitudes ^ mask); }
+inline uint2 lw_halves(uchar4 v) { return as_type<uint2>(half4(v)); }
+
+template <uint F> struct Lw;
+
+// IQ3_S: payload i0 | i1 << 8 | signs << 16 | ninth index bits << 24 | block scale << 26; H: d.
+template <> struct Lw<FMT_IQ3S_AL> {
+    typedef uint Pay; enum : uint { P = 4u, HB = 2u, H2B = 0u, TAB = 4096u, MIN = 0u, BLOCK = 0u };
+    struct Head { float d; };
+    static Head head(device const uchar* h, device const uchar*) { return {lw_half(*(device const ushort*)h)}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint2* g = (threadgroup uint2*)t;
+        for (uint i = tid; i < 512u; i += n) g[i] = lw_halves(as_type<uchar4>(iq3s_grid[i]));
+    }
+    static uint i0(Pay w) { return (w & 255u) | ((w >> 16u) & 0x100u); }
+    static uint i1(Pay w) { return ((w >> 8u) & 255u) | ((w >> 17u) & 0x100u); }
+    static void ops(Pay w, Head, uint, uint, threadgroup const uchar* t, threadgroup const uint4* sign,
+                    thread half4& w0, thread half4& w1) {
+        threadgroup const uint2* g = (threadgroup const uint2*)t;
+        uint4 s = sign[(w >> 16u) & 255u];
+        half f = half(1u + 2u * ((w >> 26u) & 15u));
+        w0 = lw_signed(g[i0(w)], s.xy) * f; w1 = lw_signed(g[i1(w)], s.zw) * f;
+    }
+    static float4 coef(Pay, Head h, uint, uint) { return float4(h.d, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint, uint, thread float4& v0, thread float4& v1) {
+        uint s = (w >> 16u) & 255u;
+        float f = h.d * float(1u + 2u * ((w >> 26u) & 15u));
+        v0 = float4(as_type<char4>(mixed_signed_grid(iq3s_grid[i0(w)], s, 1u))) * f;
+        v1 = float4(as_type<char4>(mixed_signed_grid(iq3s_grid[i1(w)], s, 16u))) * f;
+    }
+};
+
+// IQ3_XXS: payload i0 | i1 << 8 | signs << 16 | block scale << 24; H: d.
+template <> struct Lw<FMT_IQ3XXS_AL> {
+    typedef uint Pay; enum : uint { P = 4u, HB = 2u, H2B = 0u, TAB = 2048u, MIN = 0u, BLOCK = 0u };
+    struct Head { float d; };
+    static Head head(device const uchar* h, device const uchar*) { return {lw_half(*(device const ushort*)h)}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint2* g = (threadgroup uint2*)t;
+        for (uint i = tid; i < 256u; i += n) g[i] = lw_halves(as_type<uchar4>(iq3xxs_grid[i]));
+    }
+    static void ops(Pay w, Head, uint, uint, threadgroup const uchar* t, threadgroup const uint4* sign,
+                    thread half4& w0, thread half4& w1) {
+        threadgroup const uint2* g = (threadgroup const uint2*)t;
+        uint4 s = sign[(w >> 16u) & 255u];
+        half f = half(2u * ((w >> 24u) & 15u) + 1u);
+        w0 = lw_signed(g[w & 255u], s.xy) * f; w1 = lw_signed(g[(w >> 8u) & 255u], s.zw) * f;
+    }
+    static float scale(Pay w, Head h) { return h.d * (0.5f + float((w >> 24u) & 15u)) * 0.5f; }
+    static float4 coef(Pay, Head h, uint, uint) { return float4(h.d * 0.25f, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint, uint, thread float4& v0, thread float4& v1) {
+        uint s = (w >> 16u) & 255u;
+        float f = scale(w, h);
+        v0 = float4(as_type<char4>(mixed_signed_grid(iq3xxs_grid[w & 255u], s, 1u))) * f;
+        v1 = float4(as_type<char4>(mixed_signed_grid(iq3xxs_grid[(w >> 8u) & 255u], s, 16u))) * f;
+    }
+};
+
+inline void lw_pairs(uint w, threadgroup const uchar* t, thread half4& w0, thread half4& w1) {
+    threadgroup const uint* p = (threadgroup const uint*)t;
+    w0 = as_type<half4>(uint2(p[w & 255u], p[(w >> 8u) & 255u]));
+    w1 = as_type<half4>(uint2(p[(w >> 16u) & 255u], p[w >> 24u]));
+}
+inline uint4 lw_nibbles(uint w) { return uint4(w, w >> 4u, w >> 8u, w >> 12u) & 15u; }
+
+// IQ4_XS: payload the eight codebook indices; H: the import's header words (ls + 32 bytes, d).
+template <> struct Lw<FMT_IQ4XS_AL> {
+    typedef uint Pay; enum : uint { P = 4u, HB = 16u, H2B = 0u, TAB = 1024u, MIN = 0u, BLOCK = 1u };
+    struct Head { uint4 h; };
+    static Head head(device const uchar* h, device const uchar*) { return {*(device const uint4*)h}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint* p = (threadgroup uint*)t;
+        for (uint i = tid; i < 256u; i += n) p[i] = as_type<uint>(half2(half(IQ4_NL[i & 15u]), half(IQ4_NL[i >> 4u])));
+    }
+    static void ops(Pay w, Head, uint, uint, threadgroup const uchar* t, threadgroup const uint4*,
+                    thread half4& w0, thread half4& w1) { lw_pairs(w, t, w0, w1); }
+    static float scale(Head h, uint j) { return lw_half(h.h.z) * float(int(lw_byte(h.h, j)) - 32); }
+    static float4 coef(Pay, Head h, uint j, uint) { return float4(scale(h, j), 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint j, uint, thread float4& v0, thread float4& v1) {
+        float f = scale(h, j);
+        uint4 a = lw_nibbles(w), b = lw_nibbles(w >> 16u);
+        v0 = float4(IQ4_NL[a.x], IQ4_NL[a.y], IQ4_NL[a.z], IQ4_NL[a.w]) * f;
+        v1 = float4(IQ4_NL[b.x], IQ4_NL[b.y], IQ4_NL[b.z], IQ4_NL[b.w]) * f;
+    }
+};
+
+// Q4_K: payload the eight 4-bit codes; H: ggml's header.
+template <> struct Lw<FMT_Q4K_AL> {
+    typedef uint Pay; enum : uint { P = 4u, HB = 16u, H2B = 0u, TAB = 1024u, MIN = 1u, BLOCK = 0u };
+    struct Head { uint4 h; };
+    static Head head(device const uchar* h, device const uchar*) { return {*(device const uint4*)h}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint* p = (threadgroup uint*)t;
+        for (uint i = tid; i < 256u; i += n) p[i] = as_type<uint>(half2(half(i & 15u), half(i >> 4u)));
+    }
+    static void ops(Pay w, Head h, uint j, uint, threadgroup const uchar* t, threadgroup const uint4*,
+                    thread half4& w0, thread half4& w1) {
+        lw_pairs(w, t, w0, w1);
+        half sc = half(scale_min(h, j).x);
+        w0 *= sc; w1 *= sc;
+    }
+    // get_scale_min_k4 over the header words.
+    static uint2 scale_min(Head h, uint j) {
+        uint shift = 8u * (j & 3u), y = (h.h.y >> shift) & 255u, z = (h.h.z >> shift) & 255u, x = (h.h.w >> shift) & 255u;
+        return uint2(j < 4u ? (y & 63u) : ((x & 15u) | ((y >> 6u) << 4u)),
+                     j < 4u ? (z & 63u) : ((x >> 4u) | ((z >> 6u) << 4u)));
+    }
+    static float4 coef(Pay, Head h, uint j, uint) {
+        uint2 sm = scale_min(h, j);
+        float m = as_type<half2>(h.h.x).y * float(sm.y);
+        return float4(float(as_type<half2>(h.h.x).x), m, m, 0.0f);
+    }
+    static void vals(Pay w, Head h, uint j, uint, thread float4& v0, thread float4& v1) {
+        uint2 sm = scale_min(h, j);
+        float d = mixed_half_low(h.h.x) * float(sm.x), m = mixed_half_at(h.h.x, 1u) * float(sm.y);
+        v0 = float4(lw_nibbles(w)) * d - m;
+        v1 = float4(lw_nibbles(w >> 16u)) * d - m;
+    }
+};
+
+// Q2_K: payload the eight 2-bit codes (value i at bits 2i).
+template <> struct Lw<FMT_Q2K> {
+    typedef ushort Pay; enum : uint { P = 2u, HB = 16u, H2B = 4u, TAB = 2048u, MIN = 1u, BLOCK = 0u };
+    struct Head { uint4 s; uint dm; };
+    static Head head(device const uchar* h, device const uchar* h2) { return {*(device const uint4*)h, *(device const uint*)h2}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint2* q = (threadgroup uint2*)t;
+        for (uint i = tid; i < 256u; i += n) q[i] = lw_halves(uchar4(i & 3u, (i >> 2u) & 3u, (i >> 4u) & 3u, i >> 6u));
+    }
+    static void ops(Pay w, Head h, uint j, uint g, threadgroup const uchar* t, threadgroup const uint4*,
+                    thread half4& w0, thread half4& w1) {
+        threadgroup const uint2* q = (threadgroup const uint2*)t;
+        half sc = half(lw_byte(h.s, 2u * j + (g >> 1u)) & 15u);
+        w0 = as_type<half4>(q[uint(w) & 255u]) * sc; w1 = as_type<half4>(q[uint(w) >> 8u]) * sc;
+    }
+    static float4 coef(Pay, Head h, uint j, uint) {
+        float dmin = lw_half(h.dm >> 16u);
+        return float4(lw_half(h.dm), dmin * float(lw_byte(h.s, 2u * j) >> 4u), dmin * float(lw_byte(h.s, 2u * j + 1u) >> 4u), 0.0f);
+    }
+    static void vals(Pay w, Head h, uint j, uint g, thread float4& v0, thread float4& v1) {
+        uint sc = lw_byte(h.s, 2u * j + (g >> 1u));
+        float scale = mixed_half_low(h.dm) * float(sc & 15u), minimum = mixed_half_at(h.dm, 1u) * float(sc >> 4u);
+        uint q = uint(w);
+        v0 = float4(q & 3u, (q >> 2u) & 3u, (q >> 4u) & 3u, (q >> 6u) & 3u) * scale - minimum;
+        v1 = float4((q >> 8u) & 3u, (q >> 10u) & 3u, (q >> 12u) & 3u, (q >> 14u) & 3u) * scale - minimum;
+    }
+};
+
+// IQ2_XXS: payload grid index | signs << 8; H: the eight block scales (4 bits each) and d.
+template <> struct Lw<FMT_IQ2XXS> {
+    typedef ushort Pay; enum : uint { P = 2u, HB = 8u, H2B = 0u, TAB = 4096u, MIN = 0u, BLOCK = 0u };
+    struct Head { uint scales; float d; };
+    static Head head(device const uchar* h, device const uchar*) { uint2 v = *(device const uint2*)h; return {v.x, lw_half(v.y)}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint4* g = (threadgroup uint4*)t;
+        for (uint i = tid; i < 256u; i += n) {
+            uint2 v = as_type<uint2>(iq2xxs_grid[i]);
+            g[i] = uint4(lw_halves(as_type<uchar4>(v.x)), lw_halves(as_type<uchar4>(v.y)));
+        }
+    }
+    static void ops(Pay w, Head h, uint j, uint, threadgroup const uchar* t, threadgroup const uint4* sign,
+                    thread half4& w0, thread half4& w1) {
+        uint4 g = ((threadgroup const uint4*)t)[uint(w) & 255u], s = sign[uint(w) >> 8u];
+        half f = half(2u * ((h.scales >> (4u * j)) & 15u) + 1u);
+        w0 = lw_signed(g.xy, s.xy) * f; w1 = lw_signed(g.zw, s.zw) * f;
+    }
+    static float scale(Head h, uint j) { return h.d * float(2u * ((h.scales >> (4u * j)) & 15u) + 1u) * 0.125f; }
+    static float4 coef(Pay, Head h, uint, uint) { return float4(h.d * 0.125f, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint j, uint, thread float4& v0, thread float4& v1) {
+        uint2 grid = as_type<uint2>(iq2xxs_grid[uint(w) & 255u]);
+        uint s = uint(w) >> 8u;
+        float f = scale(h, j);
+        v0 = float4(as_type<char4>(mixed_signed_grid(grid.x, s, 1u))) * f;
+        v1 = float4(as_type<char4>(mixed_signed_grid(grid.y, s, 16u))) * f;
+    }
+};
+
+// The IQ2 grids' bytes are stored (v0, v2, v1, v3) a word in threadgroup memory.
+inline uint lw_perm_bytes(uint x) { return (x & 0xff0000ffu) | ((x >> 8u) & 0x0000ff00u) | ((x << 8u) & 0x00ff0000u); }
+inline half4 lw_biased(uint x) { return as_type<half4>(uint2((x & 0x00ff00ffu) | 0x64006400u, ((x >> 8u) & 0x00ff00ffu) | 0x64006400u)); }
+inline void lw_grid8(uint2 grid, half ls, uint4 s, thread half4& w0, thread half4& w1) {
+    half4 bias = half4(-1024.0h * ls);
+    w0 = lw_signed(as_type<uint2>(fma(lw_biased(grid.x), half4(ls), bias)), s.xy);
+    w1 = lw_signed(as_type<uint2>(fma(lw_biased(grid.y), half4(ls), bias)), s.zw);
+}
+
+// The (2 ls + 1) scale of group g's 16 values from a block's scale byte.
+inline uint lw_ls16(uint b, uint g) { return g < 2u ? (b & 15u) : (b >> 4u); }
+
+// IQ2_XS: payload the source's u16 (grid index | 7-bit sign index << 9); H: the eight scale bytes, then d.
+template <> struct Lw<FMT_IQ2XS> {
+    typedef ushort Pay; enum : uint { P = 2u, HB = 16u, H2B = 0u, TAB = 4096u, MIN = 0u, BLOCK = 0u };
+    struct Head { uint2 sc; float d; };
+    static Head head(device const uchar* h, device const uchar*) { uint4 v = *(device const uint4*)h; return {v.xy, lw_half(v.z)}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint2* g = (threadgroup uint2*)t;
+        for (uint i = tid; i < 512u; i += n) { uint2 v = as_type<uint2>(iq2xs_grid[i]); g[i] = uint2(lw_perm_bytes(v.x), lw_perm_bytes(v.y)); }
+    }
+    static uint signs(Pay w) { return mixed_ksigns7(uint(w) >> 9u); }
+    static void ops(Pay w, Head h, uint j, uint g, threadgroup const uchar* t, threadgroup const uint4* sign,
+                    thread half4& w0, thread half4& w1) {
+        lw_grid8(((threadgroup const uint2*)t)[uint(w) & 511u], half(2u * lw_ls16(lw_byte2(h.sc, j), g) + 1u), sign[signs(w)], w0, w1);
+    }
+    static float4 coef(Pay, Head h, uint, uint) { return float4(h.d * 0.125f, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint j, uint g, thread float4& v0, thread float4& v1) {
+        uint2 grid = as_type<uint2>(iq2xs_grid[uint(w) & 511u]);
+        uint s = signs(w);
+        float f = h.d * (0.5f + float(lw_ls16(lw_byte2(h.sc, j), g))) * 0.25f;
+        v0 = float4(as_type<char4>(mixed_signed_grid(grid.x, s, 1u))) * f;
+        v1 = float4(as_type<char4>(mixed_signed_grid(grid.y, s, 16u))) * f;
+    }
+};
+
+// IQ2_S: payload index low byte | signs << 8.
+template <> struct Lw<FMT_IQ2S> {
+    typedef ushort Pay; enum : uint { P = 2u, HB = 16u, H2B = 2u, TAB = 8192u, MIN = 0u, BLOCK = 0u };
+    struct Head { uint2 qh; uint2 sc; float d; };
+    static Head head(device const uchar* h, device const uchar* h2) {
+        uint4 v = *(device const uint4*)h; return {v.xy, v.zw, lw_half(*(device const ushort*)h2)};
+    }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint2* g = (threadgroup uint2*)t;
+        for (uint i = tid; i < 1024u; i += n) { uint2 v = as_type<uint2>(iq2s_grid[i]); g[i] = uint2(lw_perm_bytes(v.x), lw_perm_bytes(v.y)); }
+    }
+    static uint index(Pay w, Head h, uint j, uint g) { return (uint(w) & 255u) | (((lw_byte2(h.qh, j) >> (2u * g)) & 3u) << 8u); }
+    static void ops(Pay w, Head h, uint j, uint g, threadgroup const uchar* t, threadgroup const uint4* sign,
+                    thread half4& w0, thread half4& w1) {
+        lw_grid8(((threadgroup const uint2*)t)[index(w, h, j, g)], half(2u * lw_ls16(lw_byte2(h.sc, j), g) + 1u), sign[uint(w) >> 8u], w0, w1);
+    }
+    static float4 coef(Pay, Head h, uint, uint) { return float4(h.d * 0.125f, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint j, uint g, thread float4& v0, thread float4& v1) {
+        uint2 grid = as_type<uint2>(iq2s_grid[index(w, h, j, g)]);
+        uint s = uint(w) >> 8u;
+        float f = h.d * (0.5f + float(lw_ls16(lw_byte2(h.sc, j), g))) * 0.25f;
+        v0 = float4(as_type<char4>(mixed_signed_grid(grid.x, s, 1u))) * f;
+        v1 = float4(as_type<char4>(mixed_signed_grid(grid.y, s, 16u))) * f;
+    }
+};
+
+// IQ1_M: payload grid index low byte | (index high bits | delta bit << 3) << 8.
+template <> struct Lw<FMT_IQ1M> {
+    typedef ushort Pay; enum : uint { P = 2u, HB = 8u, H2B = 0u, TAB = 0u, MIN = 0u, BLOCK = 0u };
+    struct Head { uint2 s; };
+    static Head head(device const uchar* h, device const uchar*) { return {*(device const uint2*)h}; }
+    static void table(threadgroup uchar*, uint, uint) {}
+    static float d(Head h) {
+        uint bits = ((h.s.x & 0xffffu) >> 12u) | (((h.s.x >> 16u) >> 8u) & 0x00f0u)
+                  | (((h.s.y & 0xffffu) >> 4u) & 0x0f00u) | ((h.s.y >> 16u) & 0xf000u);
+        return float(as_type<half>(ushort(bits)));
+    }
+    static uint scale(Head h, uint j, uint g) {
+        uint word = (j >> 1u) == 0u ? (h.s.x & 0xffffu) : (j >> 1u) == 1u ? (h.s.x >> 16u)
+                  : (j >> 1u) == 2u ? (h.s.y & 0xffffu) : (h.s.y >> 16u);
+        uint tmp = word >> (6u * (j & 1u));
+        return g < 2u ? 2u * (tmp & 7u) + 1u : 2u * ((tmp >> 3u) & 7u) + 1u;
+    }
+    static uint grid(Pay w) { return iq1s_grid_gpu[(uint(w) & 255u) | (((uint(w) >> 8u) & 7u) << 8u)]; }
+    static void ops(Pay w, Head h, uint j, uint g, threadgroup const uchar*, threadgroup const uint4*,
+                    thread half4& w0, thread half4& w1) {
+        uint q = grid(w);
+        float c = (uint(w) & 0x800u) != 0u ? -9.0f : -7.0f, s = float(scale(h, j, g));
+        w0 = half4((float4(as_type<uchar4>(q & 0x0f0f0f0fu)) * 8.0f + c) * s);
+        w1 = half4((float4(as_type<uchar4>((q >> 4u) & 0x0f0f0f0fu)) * 8.0f + c) * s);
+    }
+    static float4 coef(Pay, Head h, uint, uint) { return float4(d(h) * 0.125f, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint j, uint g, thread float4& v0, thread float4& v1) {
+        uint q = grid(w), qhl = (uint(w) >> 8u) & 15u;
+        float delta = -1.0f + IQ1M_DELTA - float(qhl & 8u) * (2.0f * IQ1M_DELTA / 8.0f);
+        float f = d(h) * float(scale(h, j, g));
+        v0 = (float4(as_type<uchar4>(q & 0x0f0f0f0fu)) + delta) * f;
+        v1 = (float4(as_type<uchar4>((q >> 4u) & 0x0f0f0f0fu)) + delta) * f;
+    }
+};
+
+// The Apple10 layouts
+inline uint l32_n0(uint l) { return ((l >> 1u) & 3u) + 4u * ((l >> 4u) & 1u); }
+inline uint l32_g1(uint l) { return (l >> 3u) & 1u; }
+inline uint l32_r0(uint l) { return ((l >> 1u) & 3u) + 4u * ((l >> 4u) & 1u); }
+inline uint l32_c0(uint l) { return 4u * (l & 1u) + 8u * ((l >> 3u) & 1u); }
+// The lane and slot that hold half h of group g of tile column c.
+inline uint l32_lane(uint c, uint g, uint h) { return ((c & 3u) << 1u) | ((g & 1u) << 3u) | (((c >> 2u) & 1u) << 4u) | h; }
+inline uint l32_slot(uint c, uint g) { return (c >> 3u) + 4u * (g >> 1u); }
+// Row group g (rows 8 g .. 8 g + 7) of the destination.
+inline ushort l32_elem(uint g) { return ushort(16u * (g / 2u) + 4u * (g % 2u)); }
+template <typename C>
+inline bool l32_dest_ok(thread const C& c, uint lane, uint RG = 1u) {
+    bool ok = true;
+    for (uint g = 0u; g < RG; ++g) {
+        auto d0 = c.get_multidimensional_index(l32_elem(g));
+        auto d8 = c.get_multidimensional_index(ushort(l32_elem(g) + 8u));
+        ok = ok && uint(d0[1]) == l32_r0(lane) + 8u * g && uint(d0[0]) == l32_c0(lane)
+                && uint(d8[0]) == l32_c0(lane) + 16u && uint(d8[1]) == l32_r0(lane) + 8u * g;
+    }
+    return ok;
+}
+template <typename B, typename C>
+inline bool l32_map_ok(thread const B& b, thread const C& c, uint lane, uint RG = 1u) {
+    bool ok = l32_dest_ok(c, lane, RG);
+    for (ushort s = 0; s < 8; ++s) {
+        auto i = b.get_multidimensional_index(ushort(4 * s));
+        ok = ok && uint(i[1]) == l32_n0(lane) + 8u * (s & 3u)
+                && uint(i[0]) == 4u * (2u * (l32_g1(lane) + 2u * (s >> 2u)) + (lane & 1u));
+    }
+    return ok;
+}
+
+// One matrix in an Apple10 layout: its planes over R rows (whole 32-row tiles) and K inputs.
+template <uint F> struct LwMat;
+
+// q4k.u4: the codes [tile32][kk][32 rows][4 words], the accelerator's native uint4b operand.
+template <> struct LwMat<FMT_Q4K_AL> {
+    device const uchar* w; uint rows, K;
+    LwMat(device const uint* weights, uint rows_, uint K_) : w(reinterpret_cast<device const uchar*>(weights)), rows(rows_), K(K_) {}
+    uint at_block(uint n, uint kk) const { return ((n >> 5u) * (K / 32u) + kk) * 32u + (n & 31u); }
+    uint at_sb(uint n, uint sb) const { return ((n >> 5u) * (K / 256u) + sb) * 32u + (n & 31u); }
+    uint code(uint n, uint kk, uint g) const { return reinterpret_cast<device const uint*>(w)[at_block(n, kk) * 4u + g]; }
+    device const ushort* sm() const { return reinterpret_cast<device const ushort*>(w + rows * (K / 2u)); }
+    device const uint* dd() const { return reinterpret_cast<device const uint*>(w + rows * (K / 2u) + rows * (K / 32u) * 2u); }
+    // Ggml's d sc (x) and dmin m (y) of row n's block kk.
+    float2 scale_min(uint n, uint kk) const {
+        uint s = sm()[at_block(n, kk)], d = dd()[at_sb(n, kk / 8u)];
+        return float2(mixed_half_low(d) * float(s & 63u), mixed_half_at(d, 1u) * float((s >> 8u) & 63u));
+    }
+    void group(uint n, uint kk, uint g, thread float4& v0, thread float4& v1) const {
+        uint q = code(n, kk, g);
+        float2 dm = scale_min(n, kk);
+        v0 = float4(lw_nibbles(q)) * dm.x - dm.y;
+        v1 = float4(lw_nibbles(q >> 16u)) * dm.x - dm.y;
+    }
+    // The block's 32 values from its one record: the codes' uint4, sc, m, d and dmin loaded once.
+    void block(uint n, uint kk, thread float4 (&v)[8]) const {
+        const uint4 q = reinterpret_cast<device const uint4*>(w)[at_block(n, kk)];
+        const float2 dm = scale_min(n, kk);
+        #pragma unroll
+        for (uint g = 0u; g < 4u; ++g) {
+            v[2u * g] = float4(lw_nibbles(q[g])) * dm.x - dm.y;
+            v[2u * g + 1u] = float4(lw_nibbles(q[g] >> 16u)) * dm.x - dm.y;
+        }
+    }
+    float value(uint n, uint k) const {
+        float4 v0, v1;
+        group(n, k / 32u, (k / 8u) & 3u, v0, v1);
+        uint i = k & 7u;
+        return i < 4u ? v0[i] : v1[i - 4u];
+    }
+};
+
+template <> struct LwMat<FMT_Q6K> {
+    device const uchar* w; uint rows, K;
+    LwMat(device const uint* weights, uint rows_, uint K_) : w(reinterpret_cast<device const uchar*>(weights)), rows(rows_), K(K_) {}
+    uint at_block(uint n, uint b) const { return ((n >> 5u) * (K / 16u) + b) * 32u + (n & 31u); }
+    uint at_sb(uint n, uint sb) const { return ((n >> 5u) * (K / 256u) + sb) * 32u + (n & 31u); }
+    device const char* sc() const { return reinterpret_cast<device const char*>(w + rows * K); }
+    device const half* dd() const { return reinterpret_cast<device const half*>(w + rows * K + rows * (K / 16u)); }
+    // D sc of rows n .. n + 3 (n a multiple of 4) for 16-value block b.
+    float4 coef(uint n, uint b) const {
+        char4 s = *reinterpret_cast<device const char4*>(sc() + at_block(n, b));
+        half4 d = *reinterpret_cast<device const half4*>(dd() + at_sb(n, b / 16u));
+        return float4(d) * float4(s);
+    }
+    float value(uint n, uint k) const { return coef(n & ~3u, k / 16u)[n & 3u] * float(reinterpret_cast<device const char*>(w)[n * K + k]); }
+};
+template <ushort R, typename AT>
+inline void l32_q6k_matrix(LwMat<FMT_Q6K> M, uint t, device AT* x, uint K, uint sb0, uint sb1, uint lane, thread float4* o) {
+    constexpr uint RG = R / 8u;
+    constexpr auto desc = matmul2d_descriptor(R, 32, 16, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a = tensor(x, dextents<int, 2>{int(K), int(R)}, array<int, 2>{1, int(K)});
+    tensor<device int8_t, dextents<int, 2>, tensor_inline> wt(const_cast<device int8_t*>(reinterpret_cast<device const int8_t*>(M.w)),
+                                                              dextents<int, 2>{int(K), int(M.rows)}, array<int, 2>{1, int(K)});
+    auto a0 = a.template slice<16, R>(0, 0);
+    auto w0 = wt.template slice<16, 32>(0, 0);
+    auto c = op.template get_destination_cooperative_tensor<decltype(a0), decltype(w0), float>();
+    bool ok = l32_dest_ok(c, lane, RG);
+    uint c0 = l32_c0(lane);
+    for (uint i = 0u; i < 2u * RG; ++i) o[i] = 0.0f;
+    for (uint b = 16u * sb0; b < 16u * sb1; ++b) {
+        for (ushort i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+        auto ab = a.template slice<16, R>(int(16u * b), 0);
+        auto wb = wt.template slice<16, 32>(int(16u * b), int(32u * t));
+        op.run(ab, wb, c);
+        float4 k0 = M.coef(32u * t + c0, b), k1 = M.coef(32u * t + c0 + 16u, b);
+        for (uint g = 0u; g < RG; ++g) {
+            o[2u * g] = fma(float4(c[l32_elem(g)], c[l32_elem(g) + 1], c[l32_elem(g) + 2], c[l32_elem(g) + 3]), k0, o[2u * g]);
+            o[2u * g + 1u] = fma(float4(c[l32_elem(g) + 8], c[l32_elem(g) + 9], c[l32_elem(g) + 10], c[l32_elem(g) + 11]), k1, o[2u * g + 1u]);
+        }
+    }
+    if (!ok) for (uint i = 0u; i < 2u * RG; ++i) o[i] = float4(as_type<float>(0x7fc00000u));
+}
+
+// The lw32 lane layouts.
+#define L32_MAT_COMMON \
+    device const uchar* w; uint rows, K; \
+    LwMat(device const uint* weights, uint rows_, uint K_) : w(reinterpret_cast<device const uchar*>(weights)), rows(rows_), K(K_) {} \
+    uint4 lane(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint4*>(w)[(t * (K / 32u) + kk) * 32u + l]; } \
+    float value(uint n, uint k) const { \
+        float4 v0, v1; \
+        group(n, k / 32u, (k / 8u) & 3u, v0, v1); \
+        uint i = k & 7u; \
+        return i < 4u ? v0[i] : v1[i - 4u]; \
+    }
+
+template <> struct LwMat<FMT_IQ3S_AL> {
+    device const uchar* w; uint rows, K;
+    LwMat(device const uint* weights, uint rows_, uint K_) : w(reinterpret_cast<device const uchar*>(weights)), rows(rows_), K(K_) {}
+    uint4 lane(uint t, uint kk, uint l) const {
+        device const uchar* p = w + (t * (K / 256u) + kk / 8u) * 3456u;
+        uint j = kk & 7u;
+        device const uchar* b = p + 384u * j;
+        return uint4(reinterpret_cast<device const uint2*>(b)[l], reinterpret_cast<device const uint*>(b + 256u)[l],
+                     uint(p[3072u + 8u * l + j]) | (uint(reinterpret_cast<device const ushort*>(p + 3328u)[8u * l32_n0(l) + j]) << 8u));
+    }
+    float value(uint n, uint k) const {
+        float4 v0, v1;
+        group(n, k / 32u, (k / 8u) & 3u, v0, v1);
+        uint i = k & 7u;
+        return i < 4u ? v0[i] : v1[i - 4u];
+    }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + (rows / 32u) * (K / 256u) * 3456u); }
+    static uint index(uint4 W, uint s) { return (((s < 4u ? W.x : W.y) >> (8u * (s & 3u))) & 255u) | (((W.w >> s) & 1u) << 8u); }
+    static uint scale(uint4 W, uint s) { return (W.w >> (8u + 4u * (s & 3u))) & 15u; }
+    void group(uint n, uint kk, uint g, thread float4& v0, thread float4& v1) const {
+        uint t = n >> 5u, c = n & 31u, s = l32_slot(c, g);
+        uint4 A = lane(t, kk, l32_lane(c, g, 0u)), B = lane(t, kk, l32_lane(c, g, 1u));
+        float f = float(d()[(t * (K / 256u) + kk / 8u) * 32u + c]) * float(1u + 2u * scale(A, s));
+        v0 = float4(as_type<char4>(mixed_signed_grid(iq3s_grid[index(A, s)], (A.z >> (4u * s)) & 15u, 1u))) * f;
+        v1 = float4(as_type<char4>(mixed_signed_grid(iq3s_grid[index(B, s)], (B.z >> (4u * s)) & 15u, 1u))) * f;
+    }
+};
+
+template <> struct LwMat<FMT_IQ3XXS_AL> {
+    device const uchar* w; uint rows, K;
+    LwMat(device const uint* weights, uint rows_, uint K_) : w(reinterpret_cast<device const uchar*>(weights)), rows(rows_), K(K_) {}
+    uint4 lane(uint t, uint kk, uint l) const {
+        device const uchar* b = w + (t * (K / 32u) + kk) * 400u;
+        return uint4(reinterpret_cast<device const uint2*>(b)[l], reinterpret_cast<device const uint*>(b + 256u)[l],
+                     reinterpret_cast<device const ushort*>(b + 384u)[l32_n0(l)]);
+    }
+    float value(uint n, uint k) const {
+        float4 v0, v1;
+        group(n, k / 32u, (k / 8u) & 3u, v0, v1);
+        uint i = k & 7u;
+        return i < 4u ? v0[i] : v1[i - 4u];
+    }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + (rows / 32u) * (K / 32u) * 400u); }
+    static uint index(uint4 W, uint s) { return ((s < 4u ? W.x : W.y) >> (8u * (s & 3u))) & 255u; }
+    static uint scale(uint4 W, uint s) { return (W.w >> (4u * (s & 3u))) & 15u; }
+    void group(uint n, uint kk, uint g, thread float4& v0, thread float4& v1) const {
+        uint t = n >> 5u, c = n & 31u, s = l32_slot(c, g);
+        uint4 A = lane(t, kk, l32_lane(c, g, 0u)), B = lane(t, kk, l32_lane(c, g, 1u));
+        float d0 = float(d()[(t * (K / 256u) + kk / 8u) * 32u + c]);
+        float f = d0 * (0.5f + float(scale(A, s))) * 0.5f;
+        v0 = float4(as_type<char4>(mixed_signed_grid(iq3xxs_grid[index(A, s)], (A.z >> (4u * s)) & 15u, 1u))) * f;
+        v1 = float4(as_type<char4>(mixed_signed_grid(iq3xxs_grid[index(B, s)], (B.z >> (4u * s)) & 15u, 1u))) * f;
+    }
+};
+
+// iq4xs.lw32: slot s's four codebook indices in 16 bits (word s / 2, half s % 2).
+template <> struct LwMat<FMT_IQ4XS_AL> {
+    L32_MAT_COMMON
+    device const uchar* ls() const { return w + rows * (K / 2u); }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + rows * (K / 2u) + rows * (K / 32u)); }
+    static uint quad(uint4 W, uint s) { return (W[s >> 1u] >> (16u * (s & 1u))) & 0xffffu; }
+    float scale(uint n, uint kk) const {
+        uint t = n >> 5u, c = n & 31u;
+        return float(d()[(t * (K / 256u) + kk / 8u) * 32u + c]) * float(int(ls()[(t * (K / 32u) + kk) * 32u + c]) - 32);
+    }
+    void group(uint n, uint kk, uint g, thread float4& v0, thread float4& v1) const {
+        uint t = n >> 5u, c = n & 31u, s = l32_slot(c, g);
+        uint4 a = lw_nibbles(quad(lane(t, kk, l32_lane(c, g, 0u)), s)), b = lw_nibbles(quad(lane(t, kk, l32_lane(c, g, 1u)), s));
+        float f = scale(n, kk);
+        v0 = float4(IQ4_NL[a.x], IQ4_NL[a.y], IQ4_NL[a.z], IQ4_NL[a.w]) * f;
+        v1 = float4(IQ4_NL[b.x], IQ4_NL[b.y], IQ4_NL[b.z], IQ4_NL[b.w]) * f;
+    }
+};
+// The small formats' lw32 layouts.
+#define L32_SMALL_COMMON \
+    device const uchar* w; uint rows, K; \
+    LwMat(device const uint* weights, uint rows_, uint K_) : w(reinterpret_cast<device const uchar*>(weights)), rows(rows_), K(K_) {} \
+    uint blocks() const { return rows * (K / 32u) / 32u; } \
+    uint4 pair(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint4*>(w)[(t * (K / 32u) + kk) * 16u + (l >> 1u)]; } \
+    static uint byte_of(uint4 W, uint s, uint first) { return (W[first + (s >> 2u)] >> (8u * (s & 3u))) & 255u; } \
+    float value(uint n, uint k) const { \
+        float4 v0, v1; \
+        group(n, k / 32u, (k / 8u) & 3u, v0, v1); \
+        uint i = k & 7u; \
+        return i < 4u ? v0[i] : v1[i - 4u]; \
+    }
+
+// q2k.lw32: per lane a uint2, slot s's four codes (half h) at byte s.
+template <> struct LwMat<FMT_Q2K> {
+    L32_SMALL_COMMON
+    uint2 codes(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint2*>(w)[(t * (K / 32u) + kk) * 32u + l]; }
+    device const uchar* scales() const { return w + blocks() * 256u; }
+    uint2 lane_scales(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint2*>(scales())[(t * (K / 32u) + kk) * 8u + l32_n0(l)]; }
+    device const uint* dm() const { return reinterpret_cast<device const uint*>(scales() + blocks() * 64u); }
+    uint scale_byte(uint n, uint kk, uint half16) const {
+        uint t = n >> 5u, c = n & 31u;
+        return scales()[((t * (K / 32u) + kk) * 8u + (c & 7u)) * 8u + 2u * (c >> 3u) + half16];
+    }
+    void group(uint n, uint kk, uint g, thread float4& v0, thread float4& v1) const {
+        uint t = n >> 5u, c = n & 31u, s = l32_slot(c, g), j = kk & 7u;
+        uint lo = (codes(t, kk, l32_lane(c, g, 0u))[s >> 2u] >> (8u * (s & 3u))) & 255u;
+        uint hi = (codes(t, kk, l32_lane(c, g, 1u))[s >> 2u] >> (8u * (s & 3u))) & 255u;
+        uint4 sc = 0u;
+        uint b0 = scale_byte(n, kk, 0u), b1 = scale_byte(n, kk, 1u);
+        sc[(2u * j) >> 2u] |= b0 << (8u * ((2u * j) & 3u)); sc[(2u * j + 1u) >> 2u] |= b1 << (8u * ((2u * j + 1u) & 3u));
+        Lw<FMT_Q2K>::vals(ushort(lo | hi << 8u), Lw<FMT_Q2K>::Head{sc, dm()[(t * (K / 256u) + kk / 8u) * 32u + c]}, j, g, v0, v1);
+    }
+};
+
+// iq2xxs.lw32: pair payload x, y the slots' grid index bytes, z, w their sign bytes (ksigns, expanded).
+template <> struct LwMat<FMT_IQ2XXS> {
+    L32_SMALL_COMMON
+    ushort lane_scales(uint t, uint kk, uint l) const { return reinterpret_cast<device const ushort*>(w + blocks() * 256u)[(t * (K / 32u) + kk) * 8u + l32_n0(l)]; }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 272u); }
+    void group(uint n, uint kk, uint g, thread float4& v0, thread float4& v1) const {
+        uint t = n >> 5u, c = n & 31u, s = l32_slot(c, g), l = l32_lane(c, g, 0u), j = kk & 7u;
+        uint4 W = pair(t, kk, l);
+        uint sc = (uint(lane_scales(t, kk, l)) >> (4u * (c >> 3u))) & 15u;
+        Lw<FMT_IQ2XXS>::Head hd = {sc << (4u * j), float(d()[(t * (K / 256u) + kk / 8u) * 32u + c])};
+        Lw<FMT_IQ2XXS>::vals(ushort(byte_of(W, s, 0u) | byte_of(W, s, 2u) << 8u), hd, j, g, v0, v1);
+    }
+};
+
+// iq2xs.lw32: pair payload slot s's source u16 (grid index | sign index << 9) at half s.
+template <> struct LwMat<FMT_IQ2XS> {
+    L32_SMALL_COMMON
+    uint lane_scales(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint*>(w + blocks() * 256u)[(t * (K / 32u) + kk) * 8u + l32_n0(l)]; }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 288u); }
+    static uint pay(uint4 W, uint s) { return (W[s >> 1u] >> (16u * (s & 1u))) & 0xffffu; }
+    void group(uint n, uint kk, uint g, thread float4& v0, thread float4& v1) const {
+        uint t = n >> 5u, c = n & 31u, s = l32_slot(c, g), l = l32_lane(c, g, 0u), j = kk & 7u;
+        uint b = (lane_scales(t, kk, l) >> (8u * (c >> 3u))) & 255u;
+        uint2 sc = j < 4u ? uint2(b << (8u * j), 0u) : uint2(0u, b << (8u * (j - 4u)));
+        Lw<FMT_IQ2XS>::vals(ushort(pay(pair(t, kk, l), s)), Lw<FMT_IQ2XS>::Head{sc, float(d()[(t * (K / 256u) + kk / 8u) * 32u + c])}, j, g, v0, v1);
+    }
+};
+
+// iq2s.lw32: pair payload x, y the slots' grid index low bytes, z, w their sign bytes.
+template <> struct LwMat<FMT_IQ2S> {
+    L32_SMALL_COMMON
+    ushort high(uint t, uint kk, uint l) const { return reinterpret_cast<device const ushort*>(w + blocks() * 256u)[(t * (K / 32u) + kk) * 16u + (l >> 1u)]; }
+    uint lane_scales(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint*>(w + blocks() * 288u)[(t * (K / 32u) + kk) * 8u + l32_n0(l)]; }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 320u); }
+    void group(uint n, uint kk, uint g, thread float4& v0, thread float4& v1) const {
+        uint t = n >> 5u, c = n & 31u, s = l32_slot(c, g), l = l32_lane(c, g, 0u), j = kk & 7u;
+        uint4 W = pair(t, kk, l);
+        uint hi = (uint(high(t, kk, l)) >> (2u * s)) & 3u, b = (lane_scales(t, kk, l) >> (8u * (c >> 3u))) & 255u;
+        uint2 qh = j < 4u ? uint2((hi << (2u * g)) << (8u * j), 0u) : uint2(0u, (hi << (2u * g)) << (8u * (j - 4u)));
+        uint2 sc = j < 4u ? uint2(b << (8u * j), 0u) : uint2(0u, b << (8u * (j - 4u)));
+        Lw<FMT_IQ2S>::vals(ushort(byte_of(W, s, 0u) | byte_of(W, s, 2u) << 8u),
+                           Lw<FMT_IQ2S>::Head{qh, sc, float(d()[(t * (K / 256u) + kk / 8u) * 32u + c])}, j, g, v0, v1);
+    }
+};
+
+template <> struct LwMat<FMT_IQ1M> {
+    L32_SMALL_COMMON
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 256u); }
+    void group(uint n, uint kk, uint g, thread float4& v0, thread float4& v1) const {
+        uint t = n >> 5u, c = n & 31u, s = l32_slot(c, g), l = l32_lane(c, g, 0u);
+        uint4 W = pair(t, kk, l);
+        uint qhl = (W.z >> (4u * s)) & 15u, q = iq1s_grid_gpu[byte_of(W, s, 0u) | ((qhl & 7u) << 8u)];
+        uint sc6 = (W.w >> (6u * (c >> 3u))) & 63u, sc = g < 2u ? sc6 & 7u : sc6 >> 3u;
+        float delta = -1.0f + IQ1M_DELTA - float(qhl & 8u) * (2.0f * IQ1M_DELTA / 8.0f);
+        float f = float(d()[(t * (K / 256u) + kk / 8u) * 32u + c]) * float(2u * sc + 1u);
+        v0 = (float4(as_type<uchar4>(q & 0x0f0f0f0fu)) + delta) * f;
+        v1 = (float4(as_type<uchar4>((q >> 4u) & 0x0f0f0f0fu)) + delta) * f;
+    }
+};
+#undef L32_SMALL_COMMON
+#undef L32_MAT_COMMON
+
+// The lane layouts read by lane, for a stage.
+template <uint F> struct LwStage;
+template <> struct LwStage<FMT_Q2K> {
+    struct Raw { uint2 q, sc; uint4 dm; };
+    static Raw fetch(LwMat<FMT_Q2K> M, uint t, uint kk, uint l) {
+        const uint n0 = l32_n0(l);
+        Raw r; r.q = M.codes(t, kk, l); r.sc = M.lane_scales(t, kk, l);
+        for (uint i = 0u; i < 4u; ++i) r.dm[i] = M.dm()[(t * (M.K / 256u) + kk / 8u) * 32u + n0 + 8u * i];
+        return r;
+    }
+    static float4 quad(Raw r, uint l, uint s) {
+        const uint i = s & 3u, g = l32_g1(l) + 2u * (s >> 2u);
+        const uint b = (r.q[s >> 2u] >> (8u * (s & 3u))) & 255u;
+        const uint at = 2u * i + (g >> 1u), sc = (r.sc[at >> 2u] >> (8u * (at & 3u))) & 255u;
+        const float scale = mixed_half_low(r.dm[i]) * float(sc & 15u), minimum = mixed_half_at(r.dm[i], 1u) * float(sc >> 4u);
+        return float4(b & 3u, (b >> 2u) & 3u, (b >> 4u) & 3u, (b >> 6u) & 3u) * scale - minimum;
+    }
+};
+template <> struct LwStage<FMT_IQ2XXS> {
+    struct Raw { uint4 W; uint sc; float4 d; };
+    static Raw fetch(LwMat<FMT_IQ2XXS> M, uint t, uint kk, uint l) {
+        const uint n0 = l32_n0(l);
+        Raw r; r.W = M.pair(t, kk, l); r.sc = M.lane_scales(t, kk, l);
+        for (uint i = 0u; i < 4u; ++i) r.d[i] = float(M.d()[(t * (M.K / 256u) + kk / 8u) * 32u + n0 + 8u * i]);
+        return r;
+    }
+    static float4 quad(Raw r, uint l, uint s) {
+        const uint i = s & 3u, h = l & 1u;
+        const uint idx = LwMat<FMT_IQ2XXS>::byte_of(r.W, s, 0u), sgn = LwMat<FMT_IQ2XXS>::byte_of(r.W, s, 2u);
+        const float f = r.d[i] * float(2u * ((r.sc >> (4u * i)) & 15u) + 1u) * 0.125f;
+        const uint2 grid = as_type<uint2>(iq2xxs_grid[idx]);
+        return float4(as_type<char4>(mixed_signed_grid(h ? grid.y : grid.x, sgn, 1u << (4u * h)))) * f;
+    }
+};
+template <> struct LwStage<FMT_IQ2XS> {
+    struct Raw { uint4 W; uint sc; float4 d; };
+    static Raw fetch(LwMat<FMT_IQ2XS> M, uint t, uint kk, uint l) {
+        const uint n0 = l32_n0(l);
+        Raw r; r.W = M.pair(t, kk, l); r.sc = M.lane_scales(t, kk, l);
+        for (uint i = 0u; i < 4u; ++i) r.d[i] = float(M.d()[(t * (M.K / 256u) + kk / 8u) * 32u + n0 + 8u * i]);
+        return r;
+    }
+    static float4 quad(Raw r, uint l, uint s) {
+        const uint i = s & 3u, g = l32_g1(l) + 2u * (s >> 2u), h = l & 1u;
+        const uint w = LwMat<FMT_IQ2XS>::pay(r.W, s), b = (r.sc >> (8u * i)) & 255u;
+        const float f = r.d[i] * (0.5f + float(lw_ls16(b, g))) * 0.25f;
+        const uint2 grid = as_type<uint2>(iq2xs_grid[w & 511u]);
+        return float4(as_type<char4>(mixed_signed_grid(h ? grid.y : grid.x, mixed_ksigns7(w >> 9u), 1u << (4u * h)))) * f;
+    }
+};
+template <> struct LwStage<FMT_IQ2S> {
+    struct Raw { uint4 W; uint hi, sc; float4 d; };
+    static Raw fetch(LwMat<FMT_IQ2S> M, uint t, uint kk, uint l) {
+        const uint n0 = l32_n0(l);
+        Raw r; r.W = M.pair(t, kk, l); r.hi = M.high(t, kk, l); r.sc = M.lane_scales(t, kk, l);
+        for (uint i = 0u; i < 4u; ++i) r.d[i] = float(M.d()[(t * (M.K / 256u) + kk / 8u) * 32u + n0 + 8u * i]);
+        return r;
+    }
+    static float4 quad(Raw r, uint l, uint s) {
+        const uint i = s & 3u, g = l32_g1(l) + 2u * (s >> 2u), h = l & 1u;
+        const uint index = LwMat<FMT_IQ2S>::byte_of(r.W, s, 0u) | (((r.hi >> (2u * s)) & 3u) << 8u);
+        const uint sgn = LwMat<FMT_IQ2S>::byte_of(r.W, s, 2u), b = (r.sc >> (8u * i)) & 255u;
+        const float f = r.d[i] * (0.5f + float(lw_ls16(b, g))) * 0.25f;
+        const uint2 grid = as_type<uint2>(iq2s_grid[index]);
+        return float4(as_type<char4>(mixed_signed_grid(h ? grid.y : grid.x, sgn, 1u << (4u * h)))) * f;
+    }
+};
+template <> struct LwStage<FMT_IQ1M> {
+    struct Raw { uint4 W; float4 d; };
+    static Raw fetch(LwMat<FMT_IQ1M> M, uint t, uint kk, uint l) {
+        const uint n0 = l32_n0(l);
+        Raw r; r.W = M.pair(t, kk, l);
+        for (uint i = 0u; i < 4u; ++i) r.d[i] = float(M.d()[(t * (M.K / 256u) + kk / 8u) * 32u + n0 + 8u * i]);
+        return r;
+    }
+    static float4 quad(Raw r, uint l, uint s) {
+        const uint i = s & 3u, g = l32_g1(l) + 2u * (s >> 2u), h = l & 1u;
+        const uint qhl = (r.W.z >> (4u * s)) & 15u, q = iq1s_grid_gpu[LwMat<FMT_IQ1M>::byte_of(r.W, s, 0u) | ((qhl & 7u) << 8u)];
+        const uint sc6 = (r.W.w >> (6u * i)) & 63u, sc = g < 2u ? sc6 & 7u : sc6 >> 3u;
+        const float delta = -1.0f + IQ1M_DELTA - float(qhl & 8u) * (2.0f * IQ1M_DELTA / 8.0f);
+        const float f = r.d[i] * float(2u * sc + 1u);
+        const uint qq = (h ? (q >> 4u) : q) & 0x0f0f0f0fu;
+        return (float4(as_type<uchar4>(qq)) + delta) * f;
+    }
+};
+template <> struct LwStage<FMT_IQ4XS_AL> {
+    struct Raw { uint4 W; uint ls; float4 d; };
+    static Raw fetch(LwMat<FMT_IQ4XS_AL> M, uint t, uint kk, uint l) {
+        const uint n0 = l32_n0(l);
+        device const uchar* lp = M.ls() + (t * (M.K / 32u) + kk) * 32u + n0;
+        Raw r; r.W = M.lane(t, kk, l); r.ls = uint(lp[0]) | uint(lp[8]) << 8u | uint(lp[16]) << 16u | uint(lp[24]) << 24u;
+        for (uint i = 0u; i < 4u; ++i) r.d[i] = float(M.d()[(t * (M.K / 256u) + kk / 8u) * 32u + n0 + 8u * i]);
+        return r;
+    }
+    static float4 quad(Raw r, uint, uint s) {
+        const uint i = s & 3u;
+        const uint4 a = lw_nibbles(LwMat<FMT_IQ4XS_AL>::quad(r.W, s));
+        const float f = r.d[i] * float(int((r.ls >> (8u * i)) & 255u) - 32);
+        return float4(IQ4_NL[a.x], IQ4_NL[a.y], IQ4_NL[a.z], IQ4_NL[a.w]) * f;
+    }
+};
+template <> struct LwStage<FMT_IQ3XXS_AL> {
+    struct Raw { uint4 W; float4 d; };
+    static Raw fetch(LwMat<FMT_IQ3XXS_AL> M, uint t, uint kk, uint l) {
+        const uint n0 = l32_n0(l);
+        Raw r; r.W = M.lane(t, kk, l);
+        for (uint i = 0u; i < 4u; ++i) r.d[i] = float(M.d()[(t * (M.K / 256u) + kk / 8u) * 32u + n0 + 8u * i]);
+        return r;
+    }
+    static float4 quad(Raw r, uint, uint s) {
+        const uint i = s & 3u;
+        const float f = r.d[i] * (0.5f + float(LwMat<FMT_IQ3XXS_AL>::scale(r.W, s))) * 0.5f;
+        return float4(as_type<char4>(mixed_signed_grid(iq3xxs_grid[LwMat<FMT_IQ3XXS_AL>::index(r.W, s)], (r.W.z >> (4u * s)) & 15u, 1u))) * f;
+    }
+};
+template <> struct LwStage<FMT_IQ3S_AL> {
+    struct Raw { uint4 W; float4 d; };
+    static Raw fetch(LwMat<FMT_IQ3S_AL> M, uint t, uint kk, uint l) {
+        const uint n0 = l32_n0(l);
+        Raw r; r.W = M.lane(t, kk, l);
+        for (uint i = 0u; i < 4u; ++i) r.d[i] = float(M.d()[(t * (M.K / 256u) + kk / 8u) * 32u + n0 + 8u * i]);
+        return r;
+    }
+    static float4 quad(Raw r, uint, uint s) {
+        const float f = r.d[s & 3u] * float(1u + 2u * LwMat<FMT_IQ3S_AL>::scale(r.W, s));
+        return float4(as_type<char4>(mixed_signed_grid(iq3s_grid[LwMat<FMT_IQ3S_AL>::index(r.W, s)], (r.W.z >> (4u * s)) & 15u, 1u))) * f;
+    }
+};
+template <> struct LwStage<FMT_Q4K_AL> { struct Raw {}; static Raw fetch(LwMat<FMT_Q4K_AL>, uint, uint, uint) { return {}; } static float4 quad(Raw, uint, uint) { return 0.0f; } };
+// Whether a format's stage is filled by lanes (LwStage) or by columns from records (LwMat::block).
+template <uint F> struct LwStageByLanes { enum : bool { YES = true }; };
+template <> struct LwStageByLanes<FMT_Q4K_AL> { enum : bool { YES = false }; };
+
+// The shared sign-mask table: sign byte -> (quad 0's half masks, quad 1's).
+inline void lw_sign_table(threadgroup uint4* sign, uint tid, uint n) {
+    for (uint s = tid; s < 256u; s += n) sign[s] = uint4(lw_sign_mask(s & 15u), lw_sign_mask(s >> 4u));
+}
+
+// The activation tables (XT).
+inline uint xt_half_at(uint K, uint row, uint k) { return row * K + k; }
+// The prompt's tables (prefill.metal) are row-major too, without sums.
+inline uint xt_sums_at(uint K, uint XR) { return XR * K / 2u; }
+
+// Publish word `word` (values 4 word..4 word+3) of row `row` of an XR-row table.
+template <bool SUMS = true>
+inline void xt_word(device uint* xt, uint K, uint row, uint word, float4 v, uint XR = 8u) {
+    half4 h = half4(v);
+    uint at = xt_half_at(K, row, 4u * word);
+    *reinterpret_cast<device half4*>(reinterpret_cast<device half*>(xt) + at) = h;
+    if constexpr (SUMS) {
+        float s = float(h.x) + float(h.y) + float(h.z) + float(h.w);
+        s += simd_shuffle_xor(s, 1u); s += simd_shuffle_xor(s, 2u);
+        if ((word & 3u) == 0u) reinterpret_cast<device float*>(xt)[xt_sums_at(K, XR) + (word >> 2u) * XR + row] = s;
+    }
+}
+
+// The accelerator tile
+constant uint L32_FOLD = 0u;
+constant uint L32_BLOCK = 1u;
+constant uint L32_U4 = 2u;
+constant uint L32_MIN16 = 3u;
+
+// Each format's tile: its operand from the arena, its close.
+template <uint F> struct L32;
+// IQ1_M's grid ({0, 1, 2} a value) as 2-bit codes, value e at bits 2 e.
+inline uint4 l32_codes(ushort e, uint h) { uint b = (uint(e) >> (8u * h)) & 255u; return uint4(b, b >> 2u, b >> 4u, b >> 6u) & 3u; }
+
+// IQ2 operands from the grids as halves (iq_tables.metalh's *_grid_h).
+constant uint2 L32_SIGN[16] = {
+    uint2(0x00000000u, 0x00000000u), uint2(0x00008000u, 0x00000000u), uint2(0x80000000u, 0x00000000u), uint2(0x80008000u, 0x00000000u),
+    uint2(0x00000000u, 0x00008000u), uint2(0x00008000u, 0x00008000u), uint2(0x80000000u, 0x00008000u), uint2(0x80008000u, 0x00008000u),
+    uint2(0x00000000u, 0x80000000u), uint2(0x00008000u, 0x80000000u), uint2(0x80000000u, 0x80000000u), uint2(0x80008000u, 0x80000000u),
+    uint2(0x00000000u, 0x80008000u), uint2(0x00008000u, 0x80008000u), uint2(0x80000000u, 0x80008000u), uint2(0x80008000u, 0x80008000u)
+};
+inline half4 l32_grid_h(ushort4 g, half f, uint s4) { return as_type<half4>(as_type<uint2>(as_type<half4>(g) * f) ^ L32_SIGN[s4]); }
+template <typename B> inline void l32_put(thread B& b, ushort s, half4 v) { for (ushort e = 0; e < 4; ++e) b[4 * s + e] = v[e]; }
+
+template <> struct L32<FMT_Q2K> {
+    enum : uint { KIND = L32_MIN16, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint2 q, sc; };
+    static Raw fetch(LwMat<FMT_Q2K> M, uint t, uint kk, uint lane) { return {M.codes(t, kk, lane), M.lane_scales(t, kk, lane)}; }
+    template <typename B>
+    static void operand(thread B& b, LwMat<FMT_Q2K>, uint, uint, uint lane, Raw r, threadgroup const uchar*, threadgroup const uint4*) {
+        uint2 q = r.q, sc = r.sc;
+        for (ushort s = 0; s < 8; ++s) {
+            uint c = (q[s >> 2] >> (8u * (s & 3u))) & 255u, g = l32_g1(lane) + 2u * (s >> 2);
+            uint at = 2u * (s & 3u) + (g >> 1u), byte = (sc[at >> 2u] >> (8u * (at & 3u))) & 15u;
+            half4 v = half4(uchar4(c & 3u, (c >> 2u) & 3u, (c >> 4u) & 3u, c >> 6u)) * half(byte);
+            for (ushort e = 0; e < 4; ++e) b[4 * s + e] = v[e];
+        }
+    }
+    static float4 sb_coef(LwMat<FMT_Q2K> M, uint t, uint sb, uint c) {
+        uint4 dm = *reinterpret_cast<device const uint4*>(M.dm() + (t * (M.K / 256u) + sb) * 32u + c);
+        return float4(lw_half(dm.x), lw_half(dm.y), lw_half(dm.z), lw_half(dm.w));
+    }
+    // Block kk's minimum coefficients of columns c .. c + 3 for its values 0..15 (lo) and 16..31 (hi).
+    static void mins(LwMat<FMT_Q2K> M, uint t, uint kk, uint c, thread float4& lo, thread float4& hi) {
+        uint4 dm = *reinterpret_cast<device const uint4*>(M.dm() + (t * (M.K / 256u) + kk / 8u) * 32u + c);
+        for (uint i = 0u; i < 4u; ++i) {
+            float dmin = lw_half(dm[i] >> 16u);
+            uint n = 32u * t + c + i;
+            lo[i] = dmin * float(M.scale_byte(n, kk, 0u) >> 4u); hi[i] = dmin * float(M.scale_byte(n, kk, 1u) >> 4u);
+        }
+    }
+};
+template <> struct L32<FMT_IQ2XXS> {
+    enum : uint { KIND = L32_FOLD, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint4 W; uint sc; };
+    static Raw fetch(LwMat<FMT_IQ2XXS> M, uint t, uint kk, uint lane) { return {M.pair(t, kk, lane), M.lane_scales(t, kk, lane)}; }
+    template <typename B>
+    static void operand(thread B& b, LwMat<FMT_IQ2XXS>, uint, uint, uint lane, Raw r, threadgroup const uchar*, threadgroup const uint4*) {
+        uint4 W = r.W;
+        uint h = lane & 1u, sc = r.sc;
+        half4 f = half4((uint4(sc, sc >> 4u, sc >> 8u, sc >> 12u) & 15u) * 2u + 1u);
+        for (ushort s = 0; s < 8; ++s) {
+            uint idx = LwMat<FMT_IQ2XXS>::byte_of(W, s, 0u), sgn = LwMat<FMT_IQ2XXS>::byte_of(W, s, 2u);
+            l32_put(b, s, l32_grid_h(iq2xxs_grid_h[2u * idx + h], f[s & 3], (sgn >> (4u * h)) & 15u));
+        }
+    }
+    static float4 sb_coef(LwMat<FMT_IQ2XXS> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * (M.K / 256u) + sb) * 32u + c)) * 0.125f;
+    }
+};
+template <> struct L32<FMT_IQ2XS> {
+    enum : uint { KIND = L32_FOLD, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint4 W; uint sc; };
+    static Raw fetch(LwMat<FMT_IQ2XS> M, uint t, uint kk, uint lane) { return {M.pair(t, kk, lane), M.lane_scales(t, kk, lane)}; }
+    template <typename B>
+    static void operand(thread B& b, LwMat<FMT_IQ2XS>, uint, uint, uint lane, Raw r, threadgroup const uchar*, threadgroup const uint4*) {
+        uint4 W = r.W;
+        uint h = lane & 1u, sc = r.sc;
+        // Slots 0..3 take their columns' scales for values 0..15 (low nibbles), 4..7 for 16..31.
+        uint4 bytes = uint4(sc, sc >> 8u, sc >> 16u, sc >> 24u);
+        half4 lo = half4((bytes & 15u) * 2u + 1u), hi = half4(((bytes >> 4u) & 15u) * 2u + 1u);
+        for (ushort s = 0; s < 8; ++s) {
+            uint w = LwMat<FMT_IQ2XS>::pay(W, s);
+            l32_put(b, s, l32_grid_h(iq2xs_grid_h[2u * (w & 511u) + h], s < 4 ? lo[s & 3] : hi[s & 3], (mixed_ksigns7(w >> 9u) >> (4u * h)) & 15u));
+        }
+    }
+    static float4 sb_coef(LwMat<FMT_IQ2XS> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * (M.K / 256u) + sb) * 32u + c)) * 0.125f;
+    }
+};
+template <> struct L32<FMT_IQ2S> {
+    enum : uint { KIND = L32_FOLD, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint4 W; uint hi, sc; };
+    static Raw fetch(LwMat<FMT_IQ2S> M, uint t, uint kk, uint lane) {
+        return {M.pair(t, kk, lane), M.high(t, kk, lane), M.lane_scales(t, kk, lane)};
+    }
+    template <typename B>
+    static void operand(thread B& b, LwMat<FMT_IQ2S>, uint, uint, uint lane, Raw r, threadgroup const uchar*, threadgroup const uint4*) {
+        uint4 W = r.W;
+        uint h = lane & 1u, hi = r.hi, sc = r.sc;
+        uint4 bytes = uint4(sc, sc >> 8u, sc >> 16u, sc >> 24u);
+        half4 flo = half4((bytes & 15u) * 2u + 1u), fhi = half4(((bytes >> 4u) & 15u) * 2u + 1u);
+        for (ushort s = 0; s < 8; ++s) {
+            uint idx = LwMat<FMT_IQ2S>::byte_of(W, s, 0u) | (((hi >> (2u * s)) & 3u) << 8u), sgn = LwMat<FMT_IQ2S>::byte_of(W, s, 2u);
+            l32_put(b, s, l32_grid_h(iq2s_grid_h[2u * idx + h], s < 4 ? flo[s & 3] : fhi[s & 3], (sgn >> (4u * h)) & 15u));
+        }
+    }
+    static float4 sb_coef(LwMat<FMT_IQ2S> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * (M.K / 256u) + sb) * 32u + c)) * 0.125f;
+    }
+};
+template <> struct L32<FMT_IQ1M> {
+    enum : uint { KIND = L32_FOLD, TAB = 4096u };
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup ushort* g = reinterpret_cast<threadgroup ushort*>(t);
+        for (uint i = tid; i < 2048u; i += n) {
+            uint q = iq1s_grid_gpu[i];
+            ushort e = 0;
+            for (uint v = 0u; v < 4u; ++v) e |= ushort(((q >> (8u * v)) & 3u) << (2u * v) | ((q >> (8u * v + 4u)) & 3u) << (2u * (4u + v)));
+            g[i] = e;
+        }
+    }
+    // The operand 8 (grid + delta) (2 s + 1), lw8's (Lw<FMT_IQ1M>::ops), exact in half (<= 135).
+    struct Raw { uint4 W; };
+    static Raw fetch(LwMat<FMT_IQ1M> M, uint t, uint kk, uint lane) { return {M.pair(t, kk, lane)}; }
+    template <typename B>
+    static void operand(thread B& b, LwMat<FMT_IQ1M>, uint, uint, uint lane, Raw r, threadgroup const uchar* tab, threadgroup const uint4*) {
+        threadgroup const ushort* grid = reinterpret_cast<threadgroup const ushort*>(tab);
+        uint4 W = r.W;
+        uint h = lane & 1u;
+        for (ushort s = 0; s < 8; ++s) {
+            uint qhl = (W.z >> (4u * s)) & 15u, g = l32_g1(lane) + 2u * (s >> 2);
+            uint sc6 = (W.w >> (6u * (s & 3u))) & 63u, sc = g < 2u ? sc6 & 7u : sc6 >> 3u;
+            float c = (qhl & 8u) != 0u ? -9.0f : -7.0f;
+            half4 v = half4((float4(l32_codes(grid[LwMat<FMT_IQ1M>::byte_of(W, s, 0u) | ((qhl & 7u) << 8u)], h)) * 8.0f + c) * float(2u * sc + 1u));
+            for (ushort e = 0; e < 4; ++e) b[4 * s + e] = v[e];
+        }
+    }
+    static float4 sb_coef(LwMat<FMT_IQ1M> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * (M.K / 256u) + sb) * 32u + c)) * 0.125f;
+    }
+};
+// IQ3_S, in both passes.
+template <> struct L32<FMT_IQ3S_AL> {
+    enum : uint { KIND = L32_FOLD, TAB = 4096u };
+    static void table(threadgroup uchar* tg, uint tid, uint n) {
+        threadgroup uint2* g = reinterpret_cast<threadgroup uint2*>(tg);
+        for (uint i = tid; i < 512u; i += n) g[i] = lw_halves(as_type<uchar4>(iq3s_grid[i]));
+    }
+    struct Raw { uint4 W; };
+    static Raw fetch(LwMat<FMT_IQ3S_AL> M, uint t, uint kk, uint lane) { return {M.lane(t, kk, lane)}; }
+    template <typename B>
+    static void operand(thread B& b, LwMat<FMT_IQ3S_AL>, uint, uint, uint, Raw r, threadgroup const uchar* tab,
+                        threadgroup const uint4*) {
+        uint4 W = r.W;
+        uint sc = W.w >> 8u;
+        half4 f = half4((uint4(sc, sc >> 4u, sc >> 8u, sc >> 12u) & 15u) * 2u + 1u);
+        threadgroup const uint2* g = reinterpret_cast<threadgroup const uint2*>(tab);
+        for (ushort s = 0; s < 8; ++s)
+            l32_put(b, s, as_type<half4>(as_type<uint2>(as_type<half4>(g[LwMat<FMT_IQ3S_AL>::index(W, s)]) * f[s & 3])
+                                         ^ L32_SIGN[(W.z >> (4u * s)) & 15u]));
+    }
+    static float4 sb_coef(LwMat<FMT_IQ3S_AL> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * (M.K / 256u) + sb) * 32u + c));
+    }
+};
+// The matrix a tile policy reads: its format's own, unless the policy says otherwise (FMT_IQ4XS_FOLD).
+template <uint F> struct L32Mat { typedef LwMat<F> T; };
+
+// IQ3_XXS as the IQ2 grids.
+template <> struct L32<FMT_IQ3XXS_AL> {
+    enum : uint { KIND = L32_FOLD, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint4 W; };
+    static Raw fetch(LwMat<FMT_IQ3XXS_AL> M, uint t, uint kk, uint lane) { return {M.lane(t, kk, lane)}; }
+    template <typename B>
+    static void operand(thread B& b, LwMat<FMT_IQ3XXS_AL>, uint, uint, uint, Raw r, threadgroup const uchar*,
+                        threadgroup const uint4*) {
+        uint4 W = r.W;
+        half4 f = half4((uint4(W.w, W.w >> 4u, W.w >> 8u, W.w >> 12u) & 15u) * 2u + 1u);
+        for (ushort s = 0; s < 8; ++s)
+            l32_put(b, s, l32_grid_h(iq3xxs_grid_h[LwMat<FMT_IQ3XXS_AL>::index(W, s)], f[s & 3], (W.z >> (4u * s)) & 15u));
+    }
+    static float4 sb_coef(LwMat<FMT_IQ3XXS_AL> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * (M.K / 256u) + sb) * 32u + c)) * 0.25f;
+    }
+};
+
+template <> struct L32<FMT_IQ4XS_AL> {
+    enum : uint { KIND = L32_BLOCK, TAB = Lw<FMT_IQ4XS_AL>::TAB };
+    static void table(threadgroup uchar* t, uint tid, uint n) { Lw<FMT_IQ4XS_AL>::table(t, tid, n); }
+    struct Raw { uint4 W; };
+    static Raw fetch(LwMat<FMT_IQ4XS_AL> M, uint t, uint kk, uint lane) { return {M.lane(t, kk, lane)}; }
+    template <typename B>
+    static void operand(thread B& b, LwMat<FMT_IQ4XS_AL>, uint, uint, uint, Raw r, threadgroup const uchar* tab,
+                        threadgroup const uint4*) {
+        threadgroup const uint* p = reinterpret_cast<threadgroup const uint*>(tab);
+        uint4 W = r.W;
+        for (ushort s = 0; s < 8; ++s) {
+            uint q = LwMat<FMT_IQ4XS_AL>::quad(W, s);
+            half4 v = as_type<half4>(uint2(p[q & 255u], p[q >> 8u]));
+            for (ushort e = 0; e < 4; ++e) b[4 * s + e] = v[e];
+        }
+    }
+    // D (ls - 32) of columns c .. c + 3, block kk.
+    static float4 block_coef(LwMat<FMT_IQ4XS_AL> M, uint t, uint kk, uint c) {
+        uchar4 l = *reinterpret_cast<device const uchar4*>(M.ls() + (t * (M.K / 32u) + kk) * 32u + c);
+        float4 d = float4(*reinterpret_cast<device const half4*>(M.d() + (t * (M.K / 256u) + kk / 8u) * 32u + c));
+        return d * (float4(int4(l)) - 32.0f);
+    }
+};
+
+// IQ4_XS in the prompt pass, closed once a super-block.
+constant uint FMT_IQ4XS_FOLD = 41u;
+template <> struct L32Mat<FMT_IQ4XS_FOLD> { typedef LwMat<FMT_IQ4XS_AL> T; };
+template <> struct L32<FMT_IQ4XS_FOLD> {
+    enum : uint { KIND = L32_FOLD, TAB = Lw<FMT_IQ4XS_AL>::TAB };
+    static void table(threadgroup uchar* t, uint tid, uint n) { Lw<FMT_IQ4XS_AL>::table(t, tid, n); }
+    // The lane's payload and its four columns' block scales ls (columns l32_n0 + 8 i, byte i), fetched a block ahead.
+    struct Raw { uint4 W; uint ls; };
+    static Raw fetch(LwMat<FMT_IQ4XS_AL> M, uint t, uint kk, uint lane) {
+        device const uchar* l = M.ls() + (t * (M.K / 32u) + kk) * 32u + l32_n0(lane);
+        return {M.lane(t, kk, lane), uint(l[0]) | uint(l[8]) << 8u | uint(l[16]) << 16u | uint(l[24]) << 24u};
+    }
+    // Slot s's four values belong to column l32_n0 + 8 (s & 3).
+    template <typename B>
+    static void operand(thread B& b, LwMat<FMT_IQ4XS_AL>, uint, uint, uint, Raw r, threadgroup const uchar* tab,
+                        threadgroup const uint4*) {
+        threadgroup const uint* p = reinterpret_cast<threadgroup const uint*>(tab);
+        half4 f = half4(int4(uint4(r.ls, r.ls >> 8u, r.ls >> 16u, r.ls >> 24u) & 255u) - 32);
+        for (ushort s = 0; s < 8; ++s) {
+            uint q = LwMat<FMT_IQ4XS_AL>::quad(r.W, s);
+            l32_put(b, s, as_type<half4>(uint2(p[q & 255u], p[q >> 8u])) * f[s & 3]);
+        }
+    }
+    static float4 sb_coef(LwMat<FMT_IQ4XS_AL> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * (M.K / 256u) + sb) * 32u + c));
+    }
+};
+
+template <> struct L32<FMT_Q4K_AL> {
+    enum : uint { KIND = L32_U4, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw {};
+    static Raw fetch(LwMat<FMT_Q4K_AL>, uint, uint, uint) { return {}; }
+    // Block kk's d sc (a) and minimum dmin m (b) of columns c .. c + 3.
+    static void u4_close(LwMat<FMT_Q4K_AL> M, uint t, uint kk, uint c, thread float4& a, thread float4& b) {
+        uint4 e = *reinterpret_cast<device const uint4*>(M.dd() + M.at_sb(32u * t + c, kk / 8u));
+        uint2 q = *reinterpret_cast<device const uint2*>(M.sm() + M.at_block(32u * t + c, kk));
+        uint4 s = uint4(q.x & 0xffffu, q.x >> 16u, q.y & 0xffffu, q.y >> 16u);
+        float4 d = float4(as_type<half2>(e.x).x, as_type<half2>(e.y).x, as_type<half2>(e.z).x, as_type<half2>(e.w).x);
+        float4 m = float4(as_type<half2>(e.x).y, as_type<half2>(e.y).y, as_type<half2>(e.z).y, as_type<half2>(e.w).y);
+        a = d * float4(s & 63u); b = m * float4((s >> 8u) & 63u);
+    }
+};
+
+// The tile in steps: a super-block opens, its blocks run, it closes.
+template <uint F, typename AT, typename OpT>
+inline auto l32_right(thread OpT& op) {
+    if constexpr (L32<F>::KIND == L32_U4) return 0;
+    else return op.template get_right_input_cooperative_tensor<AT, half, float>();
+}
+template <uint F, typename A0, typename OpT, typename BT>
+inline auto l32_dest(thread OpT& op, thread BT&) {
+    if constexpr (L32<F>::KIND == L32_U4) {
+        tensor<device uint4b_format, dextents<int, 2>, tensor_inline> bt(static_cast<device uchar*>(nullptr), dextents<int, 2>{32, 32},
+                                                                        array<int, 2>{1, 32});
+        auto b0 = bt.template slice<32, 32>(0, 0);
+        return op.template get_destination_cooperative_tensor<A0, decltype(b0), float>();
+    } else {
+        return op.template get_destination_cooperative_tensor<A0, BT, float>();
+    }
+}
+// The destination for a register right operand b.
+template <typename A0, typename OpT, typename BT>
+inline auto l32_dest_of(thread OpT& op, thread BT&) {
+    return op.template get_destination_cooperative_tensor<A0, BT, float>();
+}
+template <uint F, typename BT, typename CT>
+inline bool l32_ok(thread const BT& b, thread const CT& c, uint lane, uint RG) {
+    if constexpr (L32<F>::KIND == L32_U4) return l32_dest_ok(c, lane, RG);
+    else return l32_map_ok(b, c, lane, RG);
+}
+template <uint F, typename CT>
+inline void l32_open(thread CT& c) {
+    if constexpr (L32<F>::KIND == L32_FOLD || L32<F>::KIND == L32_MIN16)
+        for (ushort i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+}
+template <typename CT>
+inline float4 l32_quad(thread const CT& c, ushort e) { return float4(c[e], c[e + 1], c[e + 2], c[e + 3]); }
+// One run of block kk: R rows of its 32 values, from `a` at column 32 kk.
+template <ushort R, typename OpT, typename XT, typename BT, typename CT>
+inline void l32_run(thread OpT& op, thread const XT& a, uint kk, thread BT& b, thread CT& c) {
+    auto ak = a.template slice<32, R>(int(kk * 32u), 0);
+    op.run(ak, b, c);
+}
+// Block kk of tile t: R rows of x against it, closed at once where the format closes a block.
+template <uint F, ushort R, typename OpT, typename XT, typename BT, typename CT>
+inline void l32_block(thread OpT& op, thread const XT& a, thread BT& b, thread CT& c, typename L32Mat<F>::T M, uint t, uint kk, uint K,
+                      uint lane, typename L32<F>::Raw r, threadgroup const uchar* tab, threadgroup const uint4* sign,
+                      device const float* sums, uint SR, thread float4* o, thread float4* n) {
+    constexpr uint RG = R / 8u;
+    uint c0 = l32_c0(lane), c1 = c0 + 16u, r0 = l32_r0(lane);
+    if constexpr (L32<F>::KIND == L32_U4) {
+        for (ushort i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+        tensor<device uint4b_format, dextents<int, 2>, tensor_inline> bb(const_cast<device uchar*>(reinterpret_cast<device const uchar*>(M.w)) + (t * (K / 32u) + kk) * 512u,
+                                                                        dextents<int, 2>{32, 32}, array<int, 2>{1, 32});
+        auto bk = bb.template slice<32, 32>(0, 0);
+        l32_run<R>(op, a, kk, bk, c);
+        float4 a0, k0, a1, k1;
+        L32<F>::u4_close(M, t, kk, c0, a0, k0);
+        L32<F>::u4_close(M, t, kk, c1, a1, k1);
+        for (uint g = 0u; g < RG; ++g) {
+            float lo = sums[(2u * kk) * SR + r0 + 8u * g], hi = sums[(2u * kk + 1u) * SR + r0 + 8u * g];
+            o[2u * g] = fma(l32_quad(c, l32_elem(g)), a0, o[2u * g]) - (k0 * lo + k0 * hi);
+            o[2u * g + 1u] = fma(l32_quad(c, ushort(l32_elem(g) + 8u)), a1, o[2u * g + 1u]) - (k1 * lo + k1 * hi);
+        }
+    } else {
+        if constexpr (L32<F>::KIND == L32_BLOCK) for (ushort i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+        L32<F>::operand(b, M, t, kk, lane, r, tab, sign);
+        l32_run<R>(op, a, kk, b, c);
+        if constexpr (L32<F>::KIND == L32_BLOCK) {
+            float4 k0 = L32<F>::block_coef(M, t, kk, c0), k1 = L32<F>::block_coef(M, t, kk, c1);
+            for (uint g = 0u; g < RG; ++g) {
+                o[2u * g] = fma(l32_quad(c, l32_elem(g)), k0, o[2u * g]);
+                o[2u * g + 1u] = fma(l32_quad(c, ushort(l32_elem(g) + 8u)), k1, o[2u * g + 1u]);
+            }
+        }
+        if constexpr (L32<F>::KIND == L32_MIN16) {
+            float4 l0, h0, l1, h1;
+            L32<F>::mins(M, t, kk, c0, l0, h0);
+            L32<F>::mins(M, t, kk, c1, l1, h1);
+            for (uint g = 0u; g < RG; ++g) {
+                float lo = sums[(2u * kk) * SR + r0 + 8u * g], hi = sums[(2u * kk + 1u) * SR + r0 + 8u * g];
+                n[2u * g] += l0 * lo + h0 * hi;
+                n[2u * g + 1u] += l1 * lo + h1 * hi;
+            }
+        }
+    }
+}
+// Super-block sb's close, where the format closes a super-block.
+template <uint F, ushort R, typename CT>
+inline void l32_close(typename L32Mat<F>::T M, uint t, uint sb, uint lane, thread CT& c, thread float4* o, thread float4* n) {
+    if constexpr (L32<F>::KIND == L32_FOLD || L32<F>::KIND == L32_MIN16) {
+        uint c0 = l32_c0(lane);
+        float4 k0 = L32<F>::sb_coef(M, t, sb, c0), k1 = L32<F>::sb_coef(M, t, sb, c0 + 16u);
+        for (uint g = 0u; g < R / 8u; ++g) {
+            o[2u * g] = fma(l32_quad(c, l32_elem(g)), k0, o[2u * g]) - n[2u * g];
+            o[2u * g + 1u] = fma(l32_quad(c, ushort(l32_elem(g) + 8u)), k1, o[2u * g + 1u]) - n[2u * g + 1u];
+            n[2u * g] = 0.0f; n[2u * g + 1u] = 0.0f;
+        }
+    }
+}
+
+template <uint F, ushort R, typename AT>
+inline void l32_matrix(typename L32Mat<F>::T M, uint t, device AT* x, uint K, device const float* sums, uint sb0, uint sb1,
+                       uint lane, threadgroup const uchar* tab, threadgroup const uint4* sign, thread float4* o,
+                       uint SR = R) {
+    constexpr uint RG = R / 8u;
+    constexpr auto desc = matmul2d_descriptor(R, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a = tensor(x, dextents<int, 2>{int(K), int(R)}, array<int, 2>{1, int(K)});
+    auto a0 = a.template slice<32, R>(0, 0);
+    auto b = l32_right<F, AT>(op);
+    auto c = l32_dest<F, decltype(a0)>(op, b);
+    bool ok = l32_ok<F>(b, c, lane, RG);
+    float4 n[2u * RG];
+    for (uint i = 0u; i < 2u * RG; ++i) { o[i] = 0.0f; n[i] = 0.0f; }
+    // Block kk + 1's payload loads are issued before block kk's decode and matmul2d.
+    uint end = 8u * sb1;
+    typename L32<F>::Raw r = L32<F>::fetch(M, t, min(8u * sb0, end - 1u), lane);
+    for (uint sb = sb0; sb < sb1; ++sb) {
+        l32_open<F>(c);
+        for (uint j = 0u; j < 8u; ++j) {
+            uint kk = 8u * sb + j;
+            typename L32<F>::Raw next = kk + 1u < end ? L32<F>::fetch(M, t, kk + 1u, lane) : r;
+            l32_block<F, R>(op, a, b, c, M, t, kk, K, lane, r, tab, sign, sums, SR, o, n);
+            r = next;
+        }
+        l32_close<F, R>(M, t, sb, lane, c, o, n);
+    }
+    if (!ok) for (uint i = 0u; i < 2u * RG; ++i) o[i] = float4(as_type<float>(0x7fc00000u));
+}
+// Threadgroup memory for the accelerator tile's tables; it bounds occupancy.
+constant uint L32_TG_BYTES = 8192u;
+// The partials of up to eight simdgroups, two float4 a lane.
+constant uint L32_PART = 8u * 32u * 2u;
+// A projection that splits one tile's K over a threadgroup's simdgroups.
+constant uint L32_SPLIT_KS = 4u;
+constant uint L32_SPLIT_THREADS = 32u * L32_SPLIT_KS;
+constant uint L32_PAIR_THREADS = 128u;
+// The prompt's last row (vocab_project) reads Q4_K through Lw<Q4K>'s pair table.
+template <uint FA, uint FB>
+inline void lw_tables(threadgroup uchar* tg, uint tid, uint n) {
+    lw_sign_table(reinterpret_cast<threadgroup uint4*>(tg), tid, n);
+    Lw<FA>::table(tg + LW_SIGN_BYTES, tid, n);
+    if (FB != FA) Lw<FB>::table(tg + LW_SIGN_BYTES + Lw<FA>::TAB, tid, n);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+// The projections' format switch.
+#define L32_FORMAT_SWITCH(FMT, ...) L32_FORMAT_SWITCH_AS(FMT, FMT_IQ4XS_AL, __VA_ARGS__)
+#define L32_PROMPT_SWITCH(FMT, ...) L32_FORMAT_SWITCH_AS(FMT, FMT_IQ4XS_FOLD, __VA_ARGS__)
+#define L32_FORMAT_SWITCH_AS(FMT, IQ4XS, ...) switch (FMT) { \
+    case FMT_IQ3S_AL: { constexpr uint F = FMT_IQ3S_AL; __VA_ARGS__; } break; \
+    case FMT_IQ3XXS_AL: { constexpr uint F = FMT_IQ3XXS_AL; __VA_ARGS__; } break; \
+    case FMT_IQ4XS_AL: { constexpr uint F = IQ4XS; __VA_ARGS__; } break; \
+    case FMT_Q4K_AL: { constexpr uint F = FMT_Q4K_AL; __VA_ARGS__; } break; \
+    case FMT_Q2K: { constexpr uint F = FMT_Q2K; __VA_ARGS__; } break; \
+    case FMT_IQ2XXS: { constexpr uint F = FMT_IQ2XXS; __VA_ARGS__; } break; \
+    case FMT_IQ2XS: { constexpr uint F = FMT_IQ2XS; __VA_ARGS__; } break; \
+    case FMT_IQ2S: { constexpr uint F = FMT_IQ2S; __VA_ARGS__; } break; \
+    case FMT_IQ1M: { constexpr uint F = FMT_IQ1M; __VA_ARGS__; } break; \
+    default: break; }
+// The tables of a threadgroup's (up to two) formats, filled by all its threads.
+inline uint l32_tab_bytes(uint fmt) {
+    uint bytes = 0u;
+    L32_FORMAT_SWITCH(fmt, bytes = uint(L32<F>::TAB))
+    return bytes;
+}
+inline void l32_fill(uint fa, uint fb, threadgroup uchar* tg, uint tid, uint n) {
+    L32_FORMAT_SWITCH(fa, L32<F>::table(tg, tid, n))
+    if (fb != fa) { threadgroup uchar* t = tg + l32_tab_bytes(fa); L32_FORMAT_SWITCH(fb, L32<F>::table(t, tid, n)) }
+    // Only a format with a table publishes one (IQ3_S, IQ1_M, IQ4_XS): the rest meet no barrier.
+    if (l32_tab_bytes(fa) + (fb != fa ? l32_tab_bytes(fb) : 0u) != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+inline threadgroup const uchar* l32_tab_second(uint fa, uint fb, threadgroup const uchar* tg) { return tg + (fb != fa ? l32_tab_bytes(fa) : 0u); }
+
+// Part p of KS of a rows x K matrix's 32-row tile t (format fmt).
+template <ushort R>
+inline void l32_part(uint fmt, device const uint* w, uint rows, uint K, device const uint* xt, uint t, uint p, uint KS,
+                     uint lane, threadgroup const uchar* tab, thread float4* o) {
+    device half* x = reinterpret_cast<device half*>(const_cast<device uint*>(xt));
+    device const float* sums = reinterpret_cast<device const float*>(xt) + xt_sums_at(K, R);
+    uint nsb = K / 256u, s0 = p * nsb / KS, s1 = (p + 1u) * nsb / KS;
+    for (uint i = 0u; i < R / 4u; ++i) o[i] = 0.0f;
+    L32_FORMAT_SWITCH(fmt, l32_matrix<F, R>(LwMat<F>(w, rows, K), t, x, K, sums, s0, s1, lane, tab, nullptr, o))
+}
+inline void l32_publish(uint sg, uint lane, threadgroup float4* part, float4 o0, float4 o1) {
+    part[(sg * 32u + lane) * 2u] = o0; part[(sg * 32u + lane) * 2u + 1u] = o1;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+inline void l32_gather(uint g, uint KS, uint lane, threadgroup const float4* part, thread float4& o0, thread float4& o1) {
+    o0 = part[(g * 32u + lane) * 2u]; o1 = part[(g * 32u + lane) * 2u + 1u];
+    for (uint q = 1u; q < KS; ++q) { o0 += part[((g + q) * 32u + lane) * 2u]; o1 += part[((g + q) * 32u + lane) * 2u + 1u]; }
+}
+template <ushort R>
+inline void l32_reduce(uint sg, uint lane, threadgroup float4* part, thread float4* o, uint g0, uint KS) {
+    for (uint g = 0u; g < R / 8u; ++g) {
+        if (g != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+        l32_publish(sg, lane, part, o[2u * g], o[2u * g + 1u]);
+        if (sg == g0) l32_gather(g0, KS, lane, part, o[2u * g], o[2u * g + 1u]);
+    }
+}
+
+// Row group g of a tile into an XR-row activation table (XT), as the producers' xt_word publishes it.
+template <bool SUMS = true>
+inline void l32_table_halves(device uint* xt, uint K, uint XR, uint t, uint lane, uint rows, uint g, half4 h0, half4 h1,
+                             uint r_base = 0u) {
+    uint r = r_base + l32_r0(lane) + 8u * g, c = 32u * t + l32_c0(lane);
+    float s0 = 0.0f, s1 = 0.0f;
+    if constexpr (SUMS) {
+        s0 = float(h0.x) + float(h0.y) + float(h0.z) + float(h0.w);
+        s1 = float(h1.x) + float(h1.y) + float(h1.z) + float(h1.w);
+        s0 += simd_shuffle_xor(s0, 1u); s1 += simd_shuffle_xor(s1, 1u);
+        s0 += simd_shuffle_xor(s0, 8u); s1 += simd_shuffle_xor(s1, 8u);
+    }
+    if (r >= rows) return;
+    device half* x = reinterpret_cast<device half*>(xt);
+    *reinterpret_cast<device half4*>(x + xt_half_at(K, r, c)) = h0;
+    *reinterpret_cast<device half4*>(x + xt_half_at(K, r, c + 16u)) = h1;
+    if (SUMS && l32_c0(lane) == 0u) {
+        device float* sums = reinterpret_cast<device float*>(xt) + xt_sums_at(K, XR);
+        sums[(c / 16u) * XR + r] = s0;
+        sums[(c / 16u + 1u) * XR + r] = s1;
+    }
+}
+template <bool SUMS = true>
+inline void l32_table_out(device uint* xt, uint K, uint XR, uint t, uint lane, uint rows, uint g, float4 v0, float4 v1,
+                          uint r_base = 0u) {
+    l32_table_halves<SUMS>(xt, K, XR, t, lane, rows, g, half4(v0), half4(v1), r_base);
+}

@@ -1,0 +1,23 @@
+// The DSpine drafter's shape (tencent/Qwen3.8-27B-DSpine-b16), shared by every module that touches it.
+constant uint DSPINE_ROWS = 16u;  // a block: the committed anchor and fifteen drafts, causal
+constant uint DSPINE_RG = DSPINE_ROWS / 8u;
+constant uint DSPINE_LAYERS = 5u;
+constant uint DSPINE_MASK = 248070u;  // the id every draft row embeds
+constant uint DSPINE_CODE = 1024u;  // the bridge's code width
+constant uint DSPINE_RANK = 512u;  // the bridge's message rank
+constant uint DSPINE_TOP = 16u;  // refinement candidates a row
+constant float DSPINE_BRIDGE_EPS = 1e-6f;
+
+// The draft K/V ring.
+constant uint DSPINE_RING = 8192u;
+inline uint dspine_window_first(uint anchor) { return anchor > DSPINE_RING - 1u ? anchor - (DSPINE_RING - 1u) : 0u; }
+inline device half* dspine_ring_layer(device half* ring, uint layer) { return ring + ulong(layer) * 2ul * DSPINE_RING * KV_WIDTH; }
+inline device const half* dspine_ring_layer(device const half* ring, uint layer) { return ring + ulong(layer) * 2ul * DSPINE_RING * KV_WIDTH; }
+inline ulong dspine_ring_k(uint position, uint head) { return ulong(position % DSPINE_RING) * KV_WIDTH + head * HEAD_DIM; }
+inline ulong dspine_ring_v(uint position, uint head) { return ulong(DSPINE_RING) * KV_WIDTH + dspine_ring_k(position, head); }
+
+// The first row of a prompt sub-request whose draft context the ring keeps.
+inline uint dspine_prompt_first(uint tokens, uint last, uint run_last) {
+    uint keep = run_last - last < DSPINE_RING ? DSPINE_RING - (run_last - last) : 0u;
+    return tokens > keep ? tokens - keep : 0u;
+}

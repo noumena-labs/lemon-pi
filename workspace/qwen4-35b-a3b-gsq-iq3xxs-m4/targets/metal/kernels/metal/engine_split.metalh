@@ -1,0 +1,28 @@
+#pragma once
+
+//! plane pex: 28672 * 2048 * 2 bytes
+//! plane pey: 28672 * 2048 * 2 bytes
+//! plane pewg: 32 * 512 * 2048 bytes
+//! plane pewu: 32 * 512 * 2048 bytes
+//! plane pewd: 32 * 2048 * 512 bytes
+//! plane pesg: 32 * 512 * 64 bytes
+//! plane pesu: 32 * 512 * 64 bytes
+//! plane pesd: 32 * 2048 * 64 bytes
+//! plane pslot: 33 * 4 bytes
+// The mixers' projections of a visit.
+//! plane pdwi: 8192 * 2048 bytes
+//! plane pdsi: 8192 * 64 bytes
+//! plane pdwo: 2048 * 4096 bytes
+//! plane pdso: 2048 * 64 bytes
+#define ENGINE_SCALE 32u  // halves from a scale to the next
+struct EngineShape { uint rows, slots; };
+inline EngineShape engine_shape(uint n) {
+    if (n <= 550u) return {192u, 16u};
+    if (n <= 800u) return {256u, 24u};
+    if (n <= 1200u) return {384u, 24u};
+    if (n <= 1700u) return {384u, 32u};
+    if (n <= 2100u) return {512u, 32u};
+    if (n <= 2600u) return {640u, 32u};
+    if (n <= 3100u) return {768u, 32u};
+    return {896u, 32u};
+}

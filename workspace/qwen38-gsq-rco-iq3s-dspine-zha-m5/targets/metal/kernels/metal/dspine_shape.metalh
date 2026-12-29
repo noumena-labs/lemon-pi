@@ -1,0 +1,31 @@
+// The DSpine drafter's shape (tencent/Qwen3.8-27B-DSpine-b16), shared by every module that touches it.
+constant uint DSPINE_ROWS = 16u;  // a block: the committed anchor and fifteen drafts, causal
+constant uint DSPINE_RG = DSPINE_ROWS / 8u;
+constant uint DSPINE_LAYERS = 5u;
+constant uint DSPINE_MASK = 248070u;  // the id every draft row embeds
+constant uint DSPINE_CODE = 1024u;  // the bridge's code width
+constant uint DSPINE_RANK = 512u;  // the bridge's message rank
+constant uint DSPINE_TOP = 16u;  // refinement candidates a row
+constant float DSPINE_BRIDGE_EPS = 1e-6f;
+// The prompt rows one sub-request holds at most (the program's selection bound): the context planes' rows.
+constant uint DSPINE_PROMPT_ROWS = 2048u;
+
+// The draft K/V ring.
+constant uint DSPINE_RING = 8192u;
+inline uint dspine_window_first(uint anchor) { return anchor > DSPINE_RING - 1u ? anchor - (DSPINE_RING - 1u) : 0u; }
+
+// The first row of a prompt sub-request whose draft context the ring keeps.
+inline uint dspine_prompt_first(uint tokens, uint last, uint run_last) {
+    uint keep = run_last - last < DSPINE_RING ? DSPINE_RING - (run_last - last) : 0u;
+    return tokens > keep ? tokens - keep : 0u;
+}
+
+constant uint DSPINE_COPY_MAX = 256u;
+constant uint DSPINE_COPY_NEAR = 32u;
+constant uint DSPINE_COPY_FAR = 16u;  // the same, its source past the window
+inline ulong dspine_copy_word(uint matched, uint back) { return (ulong(matched) << 32) | ulong(0xffffffffu - back); }
+inline uint dspine_copy_back(ulong key) { return 0xffffffffu - uint(key); }
+inline bool dspine_copying(device const ulong* key) {
+    const ulong k = key[0];
+    return uint(k >> 32) >= (dspine_copy_back(k) >= DSPINE_RING ? DSPINE_COPY_FAR : DSPINE_COPY_NEAR);
+}

@@ -1,0 +1,56 @@
+// Qwen3.8 GSQ/RCO source-format primitives for Metal.
+
+// #include "qwen38-gsq-rco-iq3s-dspine-zha-m4-metal/metal/iq_tables.metalh"
+
+constant uint FMT_Q6K = 5u;
+constant uint FMT_Q2K = 8u;
+constant uint FMT_IQ2XXS = 9u;
+constant uint FMT_IQ2XS = 10u;
+constant uint FMT_IQ2S = 11u;
+constant uint FMT_IQ1M = 13u;
+constant uint FMT_IQ3S_AL = 14u;
+constant uint FMT_IQ3XXS_AL = 15u;
+constant uint FMT_IQ4XS_AL = 16u;
+constant uint FMT_Q4K_AL = 17u;
+
+constant char IQ4_NL[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10,
+       1,   13,  25,  38,  53,  69,  89, 113,
+};
+
+inline float mixed_half_low(uint v) { return float(as_type<half2>(v).x); }
+inline float mixed_half_at(uint v, uint hi) { return float(as_type<half2>(v)[hi]); }
+inline uint mixed_raw_u16(device const uchar* p) {
+    return uint(*reinterpret_cast<device const ushort*>(p));
+}
+inline float mixed_raw_half(device const uchar* p) {
+    return float(as_type<half>(ushort(mixed_raw_u16(p))));
+}
+inline uint mixed_pack_i8(int4 v) { return as_type<uint>(char4(v)); }
+inline uint mixed_ksigns7(uint v) { return v ^ ((popcount(v) & 1u) << 7u); }
+inline uint mixed_signed_grid(uint grid, uint signs, uint base_bit) {
+    char4 q = as_type<char4>(grid);
+    for (uint i = 0u; i < 4u; ++i) if ((signs & (base_bit << i)) != 0u) q[i] = char(-int(q[i]));
+    return as_type<uint>(q);
+}
+
+inline int4 mixed_q8_word_global(uint word, float4 v, uint bpr, device uint* cache) {
+    float a = max(max(abs(v.x), abs(v.y)), max(abs(v.z), abs(v.w)));
+    a = max(a, simd_shuffle_xor(a, 1u)); a = max(a, simd_shuffle_xor(a, 2u)); a = max(a, simd_shuffle_xor(a, 4u));
+    float d = a / 127.0f, inv = d == 0.0f ? 0.0f : 1.0f / d; int4 iv = int4(round(v * inv));
+    uint block = word >> 3u; cache[(word & 7u) * bpr + block] = mixed_pack_i8(iv);
+    int sum = iv.x + iv.y + iv.z + iv.w;
+    sum += simd_shuffle_xor(sum, 1u); sum += simd_shuffle_xor(sum, 2u); sum += simd_shuffle_xor(sum, 4u);
+    if ((word & 7u) == 0u) {
+        reinterpret_cast<device int*>(cache + 8u * bpr)[block] = sum;
+        reinterpret_cast<device float*>(cache + 9u * bpr)[block] = float(half(d));
+    }
+    return iv;
+}
+inline float mixed_rms(device const float4* x, uint tid, threadgroup float* partials) {
+    float sum = 0.0f; for (uint w = tid; w < H4; w += WG_SIZE) sum += dot(x[w], x[w]);
+    sum = simd_sum(sum); if ((tid & 31u) == 0u) partials[tid >> 5u] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup); float total = 0.0f;
+    for (uint i = 0u; i < NUM_SG; ++i) total += partials[i];
+    return rsqrt(total / float(HIDDEN) + EPS);
+}

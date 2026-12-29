@@ -1,0 +1,311 @@
+// The prompt pass, what its kernels share.
+#pragma once
+#include "hc.metalh"
+#include "rope.metalh"
+#include "lanes.metalh"
+#include "prefill_planes.metalh"
+
+#define PT 4096u  // a chunk's rows at most: the stride of every buffer
+#define PROMPT_TAIL 8u  // a prompt's last rows, pending when it ends
+#define GROUP_COLS 8192u  // pyg's columns
+
+inline float inv_rms(float sq) { return rsqrt(sq * (1.0f / HIDDEN) + RMS_EPS); }
+inline float4 half4_at(device const half* p) { return float4(*reinterpret_cast<device const half4*>(p)); }
+inline void put_half4(device half* p, float4 v) { *reinterpret_cast<device half4*>(p) = half4(v); }
+
+// Images and positions (rope.cuh `Place`).
+struct Place {
+    uint at, h, w, row, shift;
+    uint coordinate(uint i) const { const uint a = i % 3u; return at + (a == 1u ? h : a == 2u ? w : 0u); }
+};
+inline Place place(device const uint* images, uint p) {
+    Place q = {0u, 0u, 0u, 0xffffffffu, 0u};
+    const uint n = images[0];
+    for (uint i = 0u; i < n; ++i) {
+        device const uint* m = images + 4u * (1u + i);
+        if (p < m[0]) break;
+        const uint k = p - m[0];
+        if (k < m[1] * m[2]) { q.row = m[3] + k; q.h = k / m[2]; q.w = k % m[2]; q.at = m[0] - q.shift; return q; }
+        q.shift += m[1] * m[2] - max(m[1], m[2]);
+    }
+    q.at = p - q.shift;
+    return q;
+}
+
+#define RASTER_BYTES (8u << 20)
+inline uint2 raster(uint tg, uint bands, uint tiles, uint g) {
+    g = max(g, 1u);
+    const uint group = tg / (g * tiles), in = tg % (g * tiles);
+    if (group * g >= bands) return uint2(bands, tiles);  // past the grid's work: no band
+    const uint gb = min(g, bands - group * g);
+    return uint2(group * g + in % gb, in / gb);
+}
+// The register tile, reading contiguous half activations [PT+32][K].
+struct DenseTo {
+    device half* y; uint stride;
+    device half* rest; uint cut;  // tiles from `cut` on lie in `rest`, GROUP_COLS columns a row
+    device half* at(uint row, uint tile) const {
+        return tile < cut ? y + ulong(row) * stride + tile * 32u : rest + ulong(row) * GROUP_COLS + (tile - cut) * 32u;
+    }
+};
+template <uint F>
+inline void pf_a10_dense(device const uchar* w, uint N, uint K, device const half* x, device const float* xs, DenseTo to, uint n_rows,
+                         uint tiles, threadgroup uchar* tab, uint tg, uint lid) {
+    const uint bands = (n_rows + 31u) / 32u;
+    const uint lane = lid & 31u, sid = lid >> 5u;
+    const uint2 at = raster(tg, bands, (tiles + 3u) / 4u, RASTER_BYTES / (64u * K));
+    const uint tile = at.y * 4u + sid, row0 = at.x * 32u;
+    if constexpr (A10<F>::TAB > 0u) {
+        A10<F>::table(tab, lid, 128u);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tile >= tiles || row0 >= n_rows) return;
+    const uint m = min(32u, n_rows - row0);
+    const uint r0 = l32_r0(lane), c0 = l32_c0(lane), c1 = c0 + 16u;
+    const typename A10MatOf<F>::T M(w, N, K);
+    device const half* xp = x + ulong(row0) * K;
+    device const float* sp = xs ? xs + row0 : xs;
+    if (m <= 8u) {
+        float4 o[2];
+        a10_matrix_dev<F, 8>(M, tile, xp, K, sp, 0u, K / 32u, lane, tab, o, PT);
+        if (r0 < m) {
+            device half* dst = to.at(row0 + r0, tile);
+            for (uint i = 0u; i < 4u; ++i) { dst[c0 + i] = half(o[0][i]); dst[c1 + i] = half(o[1][i]); }
+        }
+    } else {
+        float4 o[8];
+        a10_matrix_dev<F, 32>(M, tile, xp, K, sp, 0u, K / 32u, lane, tab, o, PT);
+        for (uint rg = 0u; rg < 4u; ++rg) {
+            const uint rr = rg * 8u + r0;
+            if (rr >= m) continue;
+            device half* dst = to.at(row0 + rr, tile);
+            for (uint i = 0u; i < 4u; ++i) { dst[c0 + i] = half(o[2u * rg][i]); dst[c1 + i] = half(o[2u * rg + 1u][i]); }
+        }
+    }
+}
+// The rows' 32-input sums xs [K / 32][PT] (fp32), the K-quants' minimum term in the register tile.
+template <uint K>
+inline void xsum_rows(device const half* x, device float* xs, uint n_rows, uint tg, uint lid) {
+    const uint lane = lid & 31u, u = tg * 4u + (lid >> 5u), r = u / (K / 32u), kk = u % (K / 32u);
+    if (r >= n_rows) return;
+    const float s = simd_sum(float(x[ulong(r) * K + kk * 32u + lane]));
+    if (lane == 0u) xs[ulong(kk) * PT + r] = s;
+}
+inline void pf_q80_dense(device const uchar* w, uint N, uint K, device const half* x, device half* y, uint n_rows, uint tg, uint lid) {
+    pf_a10_dense<FMT_Q80>(w, N, K, x, nullptr, DenseTo{y, N, nullptr, ~0u}, n_rows, N / 32u, nullptr, tg, lid);
+}
+
+template <ushort R>
+inline void pf_bf16_tile(device const ushort* w, uint N, uint K, uint tile, device const half* x, uint row0, uint n_rows,
+                         threadgroup bfloat* x_bf, thread float4* tot, uint lid, uint nthreads) {
+    constexpr uint RG = R / 8u;
+    for (uint i = 0u; i < 2u * RG; ++i) tot[i] = 0.0f;
+    const uint nsb = K / 256u;
+    for (uint sb = 0u; sb < nsb; ++sb) {
+        for (uint i = lid; i < uint(R) * 64u; i += nthreads) {
+            const uint r = i >> 6u, q = i & 63u;
+            const float4 v = (row0 + r < n_rows) ? half4_at(x + ulong(row0 + r) * K + sb * 256u + q * 4u) : float4(0.0f);
+            reinterpret_cast<threadgroup bfloat4*>(x_bf)[i] = bfloat4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tile < N / 32u) {
+            const A9BfTg a{x_bf, 256u};
+            float4 o[2u * RG];
+            a10_bf16_t<R>(w, K, tile, a, sb * 8u, (sb + 1u) * 8u, o, sb * 8u);
+            for (uint i = 0u; i < 2u * RG; ++i) tot[i] += o[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// Split-K=4 BF16 matmul2d tile helper.
+union PfBfSplitShared {
+    bfloat x_bf[32 * 256];  // 16 KiB
+    float4 part[4 * 32 * 8];  // 16 KiB
+};
+template <ushort R>
+inline bool pf_bf16_split4(device const ushort* w, uint N, uint K, uint tile, device const half* x, uint row0, uint n_rows,
+                           threadgroup PfBfSplitShared& sh, thread float4* tot, uint lid) {
+    constexpr uint RG = R / 8u;
+    const uint lane = lid & 31u, sid = lid >> 5u, nsb = K / 256u;
+    for (uint i = 0u; i < 2u * RG; ++i) tot[i] = 0.0f;
+    for (uint sb = 0u; sb < nsb; ++sb) {
+        for (uint i = lid; i < uint(R) * 64u; i += 128u) {
+            const uint r = i >> 6u, q = i & 63u;
+            const float4 v = (row0 + r < n_rows) ? half4_at(x + ulong(row0 + r) * K + sb * 256u + q * 4u) : float4(0.0f);
+            reinterpret_cast<threadgroup bfloat4*>(sh.x_bf)[i] = bfloat4(v);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const A9BfTg a{sh.x_bf, 256u};
+        float4 o[2u * RG];
+        a10_bf16_t<R>(w, K, tile, a, sb * 8u + sid * 2u, sb * 8u + sid * 2u + 2u, o, sb * 8u);
+        for (uint i = 0u; i < 2u * RG; ++i) tot[i] += o[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint i = 0u; i < 2u * RG; ++i) sh.part[(sid * 32u + lane) * (2u * RG) + i] = tot[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sid != 0u) return false;
+    for (uint q = 1u; q < 4u; ++q)
+        for (uint i = 0u; i < 2u * RG; ++i) tot[i] += sh.part[(q * 32u + lane) * (2u * RG) + i];
+    return true;
+}
+
+// A block's output into the residual, and the next mixer's `down` of it through to its low rank (Q8_0, 260 x 8192).
+#define RROWS 32u
+#define RES_THREADS 256u
+#define RES_SMALL 768u
+struct ResStage {
+    half h[2][RROWS][128];
+    float k[RROWS];  // the stream's 1 / rms
+};
+struct NoOut {
+    float4 value(uint, uint) const { return float4(0.0f); }
+};
+struct DenseOut {
+    device const half* y;
+    float4 value(uint r, uint i) const { return half4_at(y + ulong(r) * HIDDEN + i); }
+};
+template <bool ADD, uint RG, class Out>
+inline void res_band(threadgroup ResStage& st, thread const Out& out, uint row0, uint m, device float* pgain, device const float* norm,
+                     device const uchar* down, device half* pres, device float* pirms, device half* lq, uint lid) {
+    constexpr uint SLICES = HIDDEN_BLOCKS / 4u;  // 128-column slices a stream
+    const uint lane = lid & 31u, sid = lid >> 5u, dh = lane >> 3u, i4 = lane & 7u, jn = a9_row(lane), rc = a9_col(lane);
+    const A10Mat<FMT_Q80> M(down, 288u, STREAMS * HIDDEN);
+    float sq[RG], tail = 0.0f, low_tail = 0.0f;
+    float2 on[4][RG], low[4][RG];
+    a9_zero<RG>(on);
+    a9_zero<RG>(low);
+    for (uint rg = 0u; rg < RG; ++rg) sq[rg] = 0.0f;
+    for (uint at = 0u; at <= STREAMS * SLICES; ++at) {
+        if (at < STREAMS * SLICES) {  // stage slice `at`
+            const uint s = at / SLICES, hb0 = (at % SLICES) * 4u;
+            const float4 n4 = *reinterpret_cast<device const float4*>(norm + s * HIDDEN + (hb0 + dh) * 32u + 4u * i4);
+            for (uint rg = 0u; rg < RG; ++rg) {
+                const uint rr = rg * 8u + sid, r = row0 + rr;
+                threadgroup half4* to = reinterpret_cast<threadgroup half4*>(&st.h[at & 1u][rr][dh * 32u + 4u * i4]);
+                if (rr >= m) { *to = half4(0.0h); continue; }
+                device half* p = pres + ((ulong(hb0 + dh) * STREAMS + s) * PT + r) * 32u + 4u * i4;
+                float4 v = half4_at(p);
+                if constexpr (ADD) {
+                    v = fma(float4(pgain[r * STREAMS + s]), out.value(r, 32u * (hb0 + dh) + 4u * i4), v);
+                    put_half4(p, v);
+                }
+                sq[rg] += dot(v, v);
+                *to = half4(v * n4);
+            }
+            if (at % SLICES == SLICES - 1u)
+                for (uint rg = 0u; rg < RG; ++rg) {
+                    const uint rr = rg * 8u + sid;
+                    const float k = inv_rms(simd_sum(sq[rg]));
+                    sq[rg] = 0.0f;
+                    if (lane != 0u || rr >= m) continue;
+                    st.k[rr] = k;
+                    pirms[(row0 + rr) * STREAMS + s] = k;
+                }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (at < STREAMS * SLICES) {
+            const uint kk0 = at * 4u;
+            const A9Rows<threadgroup const half*, threadgroup const half4*> a{&st.h[at & 1u][0][0], 128u};
+            a9_q80<RG>(on, M, sid, a, kk0, kk0 + 4u, kk0, lane);
+            const uint rr = lid >> 3u, c = (lid >> 1u) & 3u, hh = lid & 1u;
+            if (rr < m)
+                for (uint b = 0u; b < 2u; ++b) {
+                    const uint kk = kk0 + 2u * hh + b;
+                    device const char4* q = reinterpret_cast<device const char4*>(M.qs_blk(8u, kk) + c * 32u);
+                    threadgroup const half4* x = reinterpret_cast<threadgroup const half4*>(&st.h[at & 1u][rr][(2u * hh + b) * 32u]);
+                    float p = 0.0f;
+                    for (uint i = 0u; i < 8u; ++i) p += dot(float4(q[i]), float4(x[i]));
+                    tail = fma(p, float(M.d()[(8u * M.nblk() + kk) * 32u + c]), tail);
+                }
+            if (at % SLICES == SLICES - 1u) {
+                for (uint rb = 0u; rb < RG; ++rb) {
+                    const float2 k = 0.25f * float2(st.k[8u * rb + rc], st.k[8u * rb + rc + 1u]);
+                    for (uint nb = 0u; nb < 4u; ++nb) { low[nb][rb] = fma(on[nb][rb], k, low[nb][rb]); on[nb][rb] = 0.0f; }
+                }
+                low_tail = fma(tail, 0.25f * st.k[rr], low_tail);
+                tail = 0.0f;
+            }
+        }
+    }
+    for (uint rb = 0u; rb < RG; ++rb) {
+        const uint r = 8u * rb + rc;
+        device half* to = lq + ulong(row0 + r) * HC_RANK + sid * 32u + jn;
+        for (uint nb = 0u; nb < 4u; ++nb) {
+            if (r < m) to[8u * nb] = half(silu(low[nb][rb].x));
+            if (r + 1u < m) to[HC_RANK + 8u * nb] = half(silu(low[nb][rb].y));
+        }
+    }
+    low_tail += simd_shuffle_xor(low_tail, 1u);
+    if ((lid & 1u) == 0u && (lid >> 3u) < m) pgain[(row0 + (lid >> 3u)) * STREAMS + ((lid >> 1u) & 3u)] = 2.0f * sigmoidf(low_tail);
+}
+template <bool ADD, class Out>
+inline void res_down(threadgroup ResStage& st, Out out, uint n_rows, device float* pgain, device const float* norm,
+                     device const uchar* down, device half* pres, device float* pirms, device half* lq, uint tg, uint lid) {
+    const uint band = n_rows <= RES_SMALL ? 8u : RROWS, row0 = tg * band;
+    if (row0 >= n_rows) return;
+    const uint m = min(band, n_rows - row0);
+    if (m <= 8u) res_band<ADD, 1u>(st, out, row0, m, pgain, norm, down, pres, pirms, lq, lid);
+    else res_band<ADD, 4u>(st, out, row0, m, pgain, norm, down, pres, pirms, lq, lid);
+}
+// The add alone, where no mixer reads the streams next.
+template <class Out>
+inline void res_add(Out out, uint n_rows, device const float* pgain, device half* pres, device float* pirms, uint tg, uint lid) {
+    const uint lane = lid & 31u, dh = lane >> 3u, i4 = lane & 7u;
+    const uint r = tg * 8u + (lid >> 5u);
+    if (r >= n_rows) return;
+    for (uint s = 0u; s < STREAMS; ++s) {
+        float sq = 0.0f;
+        for (uint hb = dh; hb < HIDDEN_BLOCKS; hb += 4u) {
+            device half* p = pres + ((ulong(hb) * STREAMS + s) * PT + r) * 32u + 4u * i4;
+            const float4 v = fma(float4(pgain[r * STREAMS + s]), out.value(r, 32u * hb + 4u * i4), half4_at(p));
+            put_half4(p, v);
+            sq += dot(v, v);
+        }
+        sq = simd_sum(sq);
+        if (lane == 0u) pirms[r * STREAMS + s] = inv_rms(sq);
+    }
+}
+// `up` (Q8_0, 8192 x 256) against half `lq` [PT + 32][256], and the gated mixture of the 4 streams into `pmix`.
+template <uint RG>
+inline void up_tile(device const half* lq, device const half* pres, device const float* pirms, device const float* hc_norm,
+                    device const uchar* hc_up, device half* pmix, device float* pxsum, threadgroup float (*gate)[32][32],
+                    uint hb, uint row0, uint m, uint lid) {
+    const uint lane = lid & 31u, s = lid >> 5u, jn = a9_row(lane), rc = a9_col(lane);
+    const A10Mat<FMT_Q80> M(hc_up, STREAMS * HIDDEN, HC_RANK);
+    const A9Rows<device const half*, device const half4*> a{lq + ulong(row0) * HC_RANK, HC_RANK};
+    float2 on[4][RG];
+    a9_zero<RG>(on);
+    a9_q80<RG>(on, M, s * HIDDEN_BLOCKS + hb, a, 0u, HC_RANK / 32u, 0u, lane);
+    for (uint rb = 0u; rb < RG; ++rb)
+        for (uint nb = 0u; nb < 4u; ++nb) {
+            const float2 g = 1.0f / (1.0f + fast::exp(-on[nb][rb]));
+            gate[s][8u * rb + rc][8u * nb + jn] = g.x;
+            gate[s][8u * rb + rc + 1u][8u * nb + jn] = g.y;
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint q = lid; q < RG * 64u; q += 128u) {
+        const uint rr = q >> 3u, c = 4u * (q & 7u), r = row0 + rr;
+        if (rr >= m) continue;
+        float4 v[STREAMS];
+        for (uint t = 0u; t < STREAMS; ++t)
+            v[t] = half4_at(pres + ((ulong(hb) * STREAMS + t) * PT + r) * 32u + c) * *reinterpret_cast<device const float4*>(hc_norm + t * HIDDEN + hb * 32u + c)
+                 * pirms[r * STREAMS + t] * *reinterpret_cast<threadgroup const float4*>(&gate[t][rr][c]);
+        const half4 x = half4(0.25f * ((v[0] + v[2]) + (v[1] + v[3])));
+        *reinterpret_cast<device half4*>(pmix + ulong(r) * HIDDEN + hb * 32u + c) = x;
+        if (pxsum) {
+            float t = dot(float4(x), float4(1.0f));
+            t += simd_shuffle_xor(t, 1u); t += simd_shuffle_xor(t, 2u); t += simd_shuffle_xor(t, 4u);
+            if ((q & 7u) == 0u) pxsum[ulong(hb) * PT + r] = t;
+        }
+    }
+}
+inline void up_kernel(device const half* lq, device const half* pres, device const float* pirms, device const uint* rows,
+                      device const float* hc_norm, device const uchar* hc_up, device half* pmix, device float* pxsum,
+                      threadgroup float (*gate)[32][32], uint tg, uint lid) {
+    const uint n_rows = rows[0], bands = (n_rows + 31u) / 32u, hb = tg / bands, row0 = (tg % bands) * 32u;
+    if (hb >= HIDDEN_BLOCKS || row0 >= n_rows) return;
+    const uint m = min(32u, n_rows - row0);
+    if (m <= 8u) up_tile<1u>(lq, pres, pirms, hc_norm, hc_up, pmix, pxsum, gate, hb, row0, m, lid);
+    else up_tile<4u>(lq, pres, pirms, hc_norm, hc_up, pmix, pxsum, gate, hb, row0, m, lid);
+}

@@ -1,0 +1,163 @@
+// Attention on the simdgroup matrices, by KV head: the verifier's (decode.metal) and the prompt's (prefill.metal).
+
+constant uint ATT_N = 64u;  // keys a step
+// The q8_0 planes of one layer's int8 cache.
+constant uint KV8_BLOCKS = KV_WIDTH / 32u;
+constant uint KV8_HEAD_BLOCKS = HEAD_DIM / 32u;
+constant float ATT_VBIAS = 128.0f;
+inline device int8_t* kv8_k(device uchar* kv8) { return reinterpret_cast<device int8_t*>(kv8); }
+inline device half* kv8_ks(device uchar* kv8, uint max_seq) { return reinterpret_cast<device half*>(kv8 + ulong(max_seq) * KV_WIDTH); }
+inline device int8_t* kv8_v(device uchar* kv8, uint max_seq) {
+    return reinterpret_cast<device int8_t*>(kv8 + ulong(max_seq) * (KV_WIDTH + 2u * KV8_BLOCKS));
+}
+inline device half* kv8_vs(device uchar* kv8, uint max_seq) {
+    return reinterpret_cast<device half*>(kv8 + ulong(max_seq) * (2u * KV_WIDTH + 2u * KV8_BLOCKS));
+}
+// One position's head into its int8 row at their shared scale, max |x| / 127 rounded to half.
+inline void kv8_put(float a, float b, device int8_t* row, device half* scales, uint d, uint lane, threadgroup float* red) {
+    float am = simd_max(max(abs(a), abs(b)));
+    if (lane == 0u) red[d >> 5u] = am;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    am = max(max(red[0], red[1]), max(red[2], red[3]));
+    half sc = half(am / 127.0f);
+    float inv = sc == 0.0h ? 0.0f : 1.0f / float(sc);
+    row[d] = int8_t(clamp(rint(a * inv), -127.0f, 127.0f));
+    row[d + HEAD_DIM / 2u] = int8_t(clamp(rint(b * inv), -127.0f, 127.0f));
+    if (d < KV8_HEAD_BLOCKS) scales[d] = sc;
+}
+constant uint ATT_LPR = 4u;  // the softmax's lanes a fused row
+constant uint ATT_TPL = ATT_N / ATT_LPR;
+
+// The 64-key steps a tile visits, in order.
+struct AttRange {
+    uint first, last;
+    uint steps() const thread { return first < last ? (last - first + ATT_N - 1u) / ATT_N : 0u; }
+    uint at(uint i) const thread { return first + i * ATT_N; }
+};
+struct AttList {
+    device const uint* chunk;
+    uint n;
+    uint steps() const thread { return n; }
+    uint at(uint i) const thread { return chunk[i] * ATT_N; }
+};
+// A list in threadgroup memory.
+struct AttListTG {
+    threadgroup const ushort* chunk;
+    uint n;
+    uint steps() const thread { return n; }
+    uint at(uint i) const thread { return uint(chunk[i]) * ATT_N; }
+};
+
+template <uint M, typename Steps, typename Mask, typename Emit>
+inline void att_tile(device const half* q, device const uchar* kv8, uint max_seq, uint kvh, thread const Steps& keys, uint last,
+                     thread const Mask& mask, thread const Emit& emit, uint lidx, uint lane, uint sg,
+                     threadgroup float* scores, threadgroup half* probs, threadgroup float* row_max,
+                     threadgroup float* row_sum, threadgroup float* row_scale, threadgroup atomic_uint* rescale,
+                     threadgroup float* step_ks, threadgroup float* step_vs) {
+    constexpr uint N = ATT_N, D = HEAD_DIM, RB = M / 8u, DT = D / 8u, OT = DT / NUM_SG;
+    static_assert(M % 8u == 0u, "whole row blocks");
+    static_assert(ATT_LPR * M <= WG_SIZE, "a softmax lane group for every fused row");
+    static_assert(ATT_TPL % 4u == 0u, "a lane's keys in fours");
+    static_assert(N == 8u * NUM_SG, "a simdgroup a key block");
+    if (lidx < M) { row_max[lidx] = NEG_INF; row_sum[lidx] = 0.0f; }
+    if (lidx < 2u) atomic_store_explicit(rescale + lidx, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    device const int8_t* kp = reinterpret_cast<device const int8_t*>(kv8) + kvh * HEAD_DIM;
+    device const int8_t* vp = reinterpret_cast<device const int8_t*>(kv8 + ulong(max_seq) * (KV_WIDTH + 2u * KV8_BLOCKS)) + kvh * HEAD_DIM;
+    device const half* ks = reinterpret_cast<device const half*>(kv8 + ulong(max_seq) * KV_WIDTH) + kvh * KV8_HEAD_BLOCKS;
+    device const half* vs = reinterpret_cast<device const half*>(kv8 + ulong(max_seq) * (2u * KV_WIDTH + 2u * KV8_BLOCKS)) + kvh * KV8_HEAD_BLOCKS;
+    uint fm = ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u), fn = ((lane >> 2u) & 2u) * 2u + (lane & 1u) * 2u;
+    simdgroup_float8x8 o[RB][OT];
+    for (uint rb = 0u; rb < RB; ++rb) for (uint t = 0u; t < OT; ++t) o[rb][t] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+
+    uint par = 0u;
+    for (uint step = 0u, n = keys.steps(); step < n; ++step) {
+        uint p = keys.at(step);
+        // The step's 64 keys' scales, for the softmax after the first barrier.
+        if (lidx < N) {
+            uint key = p + lidx;
+            step_ks[lidx] = key < max_seq ? float(ks[ulong(key) * KV8_BLOCKS]) : 0.0f;
+            step_vs[lidx] = key < max_seq ? float(vs[ulong(key) * KV8_BLOCKS]) * ATT_VBIAS : 0.0f;
+        }
+        // S: a key past the capacity reads the last row.
+        {
+            device const int8_t* k0 = kp + ulong(min(p + 8u * sg + fn, max_seq - 1u)) * KV_WIDTH + fm;
+            device const int8_t* k1 = kp + ulong(min(p + 8u * sg + fn + 1u, max_seq - 1u)) * KV_WIDTH + fm;
+            simdgroup_float8x8 s[RB];
+            for (uint rb = 0u; rb < RB; ++rb) s[rb] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+            for (uint t = 0u; t < DT; ++t) {
+                simdgroup_half8x8 b;
+                b.thread_elements()[0] = half(k0[8u * t]);
+                b.thread_elements()[1] = half(k1[8u * t]);
+                for (uint rb = 0u; rb < RB; ++rb) {
+                    simdgroup_half8x8 a;
+                    simdgroup_load(a, q + rb * 8u * D + 8u * t, D);
+                    simdgroup_multiply_accumulate(s[rb], a, b, s[rb]);
+                }
+            }
+            for (uint rb = 0u; rb < RB; ++rb) simdgroup_store(s[rb], scores + rb * 8u * N + 8u * sg, N);
+        }
+        if (lidx == 0u) atomic_store_explicit(rescale + par, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lidx < ATT_LPR * M) {
+            uint f = lidx / ATT_LPR, c = (lidx % ATT_LPR) * ATT_TPL;
+            float sc[ATT_TPL];
+            float lm = NEG_INF;
+            for (uint j = 0u; j < ATT_TPL; j += 4u) {
+                float4 v = *reinterpret_cast<threadgroup float4*>(scores + f * N + c + j)
+                           * *reinterpret_cast<threadgroup float4*>(step_ks + c + j);
+                for (uint e = 0u; e < 4u; ++e) {
+                    uint key = p + c + j + e;
+                    sc[j + e] = key < last && mask.sees(f, key) ? v[e] : NEG_INF;
+                    lm = max(lm, sc[j + e]);
+                }
+            }
+            for (ushort x = 1; x < ATT_LPR; x <<= 1) lm = max(lm, simd_shuffle_xor(lm, x));
+            float pm = row_max[f], nm = max(pm, lm), ls = 0.0f;
+            for (uint j = 0u; j < ATT_TPL; j += 4u) {
+                half4 e;
+                for (uint k = 0u; k < 4u; ++k) {
+                    e[k] = half(sc[j + k] == NEG_INF ? 0.0f : exp(sc[j + k] - nm));
+                    ls += float(e[k]);
+                }
+                *reinterpret_cast<threadgroup half4*>(probs + f * N + c + j) =
+                    half4(float4(e) * *reinterpret_cast<threadgroup float4*>(step_vs + c + j));
+            }
+            for (ushort x = 1; x < ATT_LPR; x <<= 1) ls += simd_shuffle_xor(ls, x);
+            if (c == 0u) {
+                float scale = nm == NEG_INF || nm == pm ? 1.0f : exp(pm - nm);
+                row_scale[f] = scale;
+                row_sum[f] = row_sum[f] * scale + ls * ATT_VBIAS;
+                row_max[f] = nm;
+                if (scale != 1.0f) atomic_store_explicit(rescale + par, 1u, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (atomic_load_explicit(rescale + par, memory_order_relaxed)) {
+            for (uint rb = 0u; rb < RB; ++rb) {
+                float sc = row_scale[rb * 8u + fm];
+                for (uint t = 0u; t < OT; ++t) {
+                    o[rb][t].thread_elements()[0] *= sc;
+                    o[rb][t].thread_elements()[1] *= sc;
+                }
+            }
+        }
+        // P has a region of its own.
+        for (uint kb = 0u; kb < N / 8u; ++kb) {
+            device const int8_t* vr = vp + ulong(min(p + 8u * kb + fm, max_seq - 1u)) * KV_WIDTH + 8u * OT * sg + fn;
+            simdgroup_half8x8 a[RB];
+            for (uint rb = 0u; rb < RB; ++rb) simdgroup_load(a[rb], probs + rb * 8u * N + 8u * kb, N);
+            for (uint t = 0u; t < OT; ++t) {
+                simdgroup_half8x8 b;
+                b.thread_elements()[0] = half(vr[8u * t]);
+                b.thread_elements()[1] = half(vr[8u * t + 1u]);
+                for (uint rb = 0u; rb < RB; ++rb) simdgroup_multiply_accumulate(o[rb][t], a[rb], b, o[rb][t]);
+            }
+        }
+        par ^= 1u;
+    }
+    for (uint rb = 0u; rb < RB; ++rb)
+        for (uint t = 0u; t < OT; ++t)
+            for (uint e = 0u; e < 2u; ++e) emit(rb * 8u + fm, 8u * (OT * sg + t) + fn + e, o[rb][t].thread_elements()[e]);
+}

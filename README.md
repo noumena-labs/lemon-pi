@@ -131,4 +131,7 @@ See [development](https://github.com/noumena-labs/lemon-pi/blob/main/docs/DEVELO
 
 ## License
 
-Apache-2.0.
+Apache-2.0, except the model sources in
+[workspace](https://github.com/noumena-labs/lemon-pi/tree/main/workspace), which have
+[their own license](https://github.com/noumena-labs/lemon-pi/blob/main/workspace/README.md#license).
+The npm packages do not include them.

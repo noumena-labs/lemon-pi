@@ -63,6 +63,7 @@ scripts/eval/           evaluation tools:
 scripts/maintainer/     maintainer tools:
   vendor-sipp.mjs       replace vendor/sipp from the SIPP_SOURCE checkout
   pi-opening.mjs        write Pi's opening for a Forge baked prompt
+workspace/              model sources for reference: forge.toml, .forge and kernels (not built here)
 ```
 
 Pi loads `extensions/warp.ts` from source, so `dev` does not build. The scripts and the `lemon-pi`

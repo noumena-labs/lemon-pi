@@ -1,0 +1,570 @@
+constant uint LW_SIGN_BYTES = 4096u;  // the sign-mask table every grid format shares
+constant uint LW_TABLE_BYTES = 8192u;  // the largest per-format table (IQ2_S)
+constant uint LW_PAIR_BYTES = 12288u;
+
+// The 8x8 MMA lane layout (Apple9): thread_elements()[e] is element (lw_row, lw_col + e).
+inline uint lw_row(uint lane) { return ((lane >> 2u) & 4u) | ((lane >> 1u) & 3u); }
+inline uint lw_col(uint lane) { return ((lane >> 2u) & 2u) * 2u + (lane & 1u) * 2u; }
+
+// C += a x b for one 8x8x8 MMA of half operands into fp32.
+inline void lw_mma(thread float2& c, half2 a, half2 b) {
+    simdgroup_half8x8 A, B;
+    simdgroup_float8x8 C, D;
+    A.thread_elements()[0] = a.x; A.thread_elements()[1] = a.y;
+    B.thread_elements()[0] = b.x; B.thread_elements()[1] = b.y;
+    C.thread_elements()[0] = c.x; C.thread_elements()[1] = c.y;
+    simdgroup_multiply_accumulate(D, A, B, C);
+    c = float2(D.thread_elements()[0], D.thread_elements()[1]);
+}
+
+inline uint lw_byte(uint4 v, uint i) { return (v[i >> 2u] >> (8u * (i & 3u))) & 255u; }
+inline uint lw_byte2(uint2 v, uint i) { return (v[i >> 2u] >> (8u * (i & 3u))) & 255u; }
+inline float lw_half(uint bits) { return float(as_type<half>(ushort(bits & 0xffffu))); }
+// Four sign bits as the half sign-bit masks of a half4.
+inline uint2 lw_sign_mask(uint s4) {
+    return uint2(((s4 & 1u) << 15u) | ((s4 & 2u) << 30u), ((s4 & 4u) << 13u) | ((s4 & 8u) << 28u));
+}
+inline half4 lw_signed(uint2 magnitudes, uint2 mask) { return as_type<half4>(magnitudes ^ mask); }
+inline uint2 lw_halves(uchar4 v) { return as_type<uint2>(half4(v)); }
+
+template <uint F> struct Lw;
+
+// IQ3_S: payload i0 | i1 << 8 | signs << 16 | ninth index bits << 24 | block scale << 26; H: d.
+template <> struct Lw<FMT_IQ3S_AL> {
+    typedef uint Pay; enum : uint { P = 4u, HB = 2u, H2B = 0u, TAB = 4096u, MIN = 0u, BLOCK = 0u };
+    struct Head { float d; };
+    static Head head(device const uchar* h, device const uchar*) { return {lw_half(*(device const ushort*)h)}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint2* g = (threadgroup uint2*)t;
+        for (uint i = tid; i < 512u; i += n) g[i] = lw_halves(as_type<uchar4>(iq3s_grid[i]));
+    }
+    static uint i0(Pay w) { return (w & 255u) | ((w >> 16u) & 0x100u); }
+    static uint i1(Pay w) { return ((w >> 8u) & 255u) | ((w >> 17u) & 0x100u); }
+    static void ops(Pay w, Head, uint, uint, threadgroup const uchar* t, threadgroup const uint4* sign,
+                    thread half4& w0, thread half4& w1) {
+        threadgroup const uint2* g = (threadgroup const uint2*)t;
+        uint4 s = sign[(w >> 16u) & 255u];
+        half f = half(1u + 2u * ((w >> 26u) & 15u));
+        w0 = lw_signed(g[i0(w)], s.xy) * f; w1 = lw_signed(g[i1(w)], s.zw) * f;
+    }
+    static float4 coef(Pay, Head h, uint, uint) { return float4(h.d, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint, uint, thread float4& v0, thread float4& v1) {
+        uint s = (w >> 16u) & 255u;
+        float f = h.d * float(1u + 2u * ((w >> 26u) & 15u));
+        v0 = float4(as_type<char4>(mixed_signed_grid(iq3s_grid[i0(w)], s, 1u))) * f;
+        v1 = float4(as_type<char4>(mixed_signed_grid(iq3s_grid[i1(w)], s, 16u))) * f;
+    }
+};
+
+// IQ3_XXS: payload i0 | i1 << 8 | signs << 16 | block scale << 24; H: d.
+template <> struct Lw<FMT_IQ3XXS_AL> {
+    typedef uint Pay; enum : uint { P = 4u, HB = 2u, H2B = 0u, TAB = 2048u, MIN = 0u, BLOCK = 0u };
+    struct Head { float d; };
+    static Head head(device const uchar* h, device const uchar*) { return {lw_half(*(device const ushort*)h)}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint2* g = (threadgroup uint2*)t;
+        for (uint i = tid; i < 256u; i += n) g[i] = lw_halves(as_type<uchar4>(iq3xxs_grid[i]));
+    }
+    static void ops(Pay w, Head, uint, uint, threadgroup const uchar* t, threadgroup const uint4* sign,
+                    thread half4& w0, thread half4& w1) {
+        threadgroup const uint2* g = (threadgroup const uint2*)t;
+        uint4 s = sign[(w >> 16u) & 255u];
+        half f = half(2u * ((w >> 24u) & 15u) + 1u);
+        w0 = lw_signed(g[w & 255u], s.xy) * f; w1 = lw_signed(g[(w >> 8u) & 255u], s.zw) * f;
+    }
+    static float scale(Pay w, Head h) { return h.d * (0.5f + float((w >> 24u) & 15u)) * 0.5f; }
+    static float4 coef(Pay, Head h, uint, uint) { return float4(h.d * 0.25f, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint, uint, thread float4& v0, thread float4& v1) {
+        uint s = (w >> 16u) & 255u;
+        float f = scale(w, h);
+        v0 = float4(as_type<char4>(mixed_signed_grid(iq3xxs_grid[w & 255u], s, 1u))) * f;
+        v1 = float4(as_type<char4>(mixed_signed_grid(iq3xxs_grid[(w >> 8u) & 255u], s, 16u))) * f;
+    }
+};
+
+inline void lw_pairs(uint w, threadgroup const uchar* t, thread half4& w0, thread half4& w1) {
+    threadgroup const uint* p = (threadgroup const uint*)t;
+    w0 = as_type<half4>(uint2(p[w & 255u], p[(w >> 8u) & 255u]));
+    w1 = as_type<half4>(uint2(p[(w >> 16u) & 255u], p[w >> 24u]));
+}
+inline uint4 lw_nibbles(uint w) { return uint4(w, w >> 4u, w >> 8u, w >> 12u) & 15u; }
+
+// IQ4_XS: payload the eight codebook indices; H: the import's header words (ls + 32 bytes, d).
+template <> struct Lw<FMT_IQ4XS_AL> {
+    typedef uint Pay; enum : uint { P = 4u, HB = 16u, H2B = 0u, TAB = 1024u, MIN = 0u, BLOCK = 1u };
+    struct Head { uint4 h; };
+    static Head head(device const uchar* h, device const uchar*) { return {*(device const uint4*)h}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint* p = (threadgroup uint*)t;
+        for (uint i = tid; i < 256u; i += n) p[i] = as_type<uint>(half2(half(IQ4_NL[i & 15u]), half(IQ4_NL[i >> 4u])));
+    }
+    static void ops(Pay w, Head, uint, uint, threadgroup const uchar* t, threadgroup const uint4*,
+                    thread half4& w0, thread half4& w1) { lw_pairs(w, t, w0, w1); }
+    static float scale(Head h, uint j) { return lw_half(h.h.z) * float(int(lw_byte(h.h, j)) - 32); }
+    static float4 coef(Pay, Head h, uint j, uint) { return float4(scale(h, j), 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint j, uint, thread float4& v0, thread float4& v1) {
+        float f = scale(h, j);
+        uint4 a = lw_nibbles(w), b = lw_nibbles(w >> 16u);
+        v0 = float4(IQ4_NL[a.x], IQ4_NL[a.y], IQ4_NL[a.z], IQ4_NL[a.w]) * f;
+        v1 = float4(IQ4_NL[b.x], IQ4_NL[b.y], IQ4_NL[b.z], IQ4_NL[b.w]) * f;
+    }
+};
+
+// Q4_K: payload the eight 4-bit codes; H: ggml's header.
+template <> struct Lw<FMT_Q4K_AL> {
+    typedef uint Pay; enum : uint { P = 4u, HB = 16u, H2B = 0u, TAB = 1024u, MIN = 1u, BLOCK = 0u };
+    struct Head { uint4 h; };
+    static Head head(device const uchar* h, device const uchar*) { return {*(device const uint4*)h}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint* p = (threadgroup uint*)t;
+        for (uint i = tid; i < 256u; i += n) p[i] = as_type<uint>(half2(half(i & 15u), half(i >> 4u)));
+    }
+    static void ops(Pay w, Head h, uint j, uint, threadgroup const uchar* t, threadgroup const uint4*,
+                    thread half4& w0, thread half4& w1) {
+        lw_pairs(w, t, w0, w1);
+        half sc = half(scale_min(h, j).x);
+        w0 *= sc; w1 *= sc;
+    }
+    // get_scale_min_k4 over the header words.
+    static uint2 scale_min(Head h, uint j) {
+        uint shift = 8u * (j & 3u), y = (h.h.y >> shift) & 255u, z = (h.h.z >> shift) & 255u, x = (h.h.w >> shift) & 255u;
+        return uint2(j < 4u ? (y & 63u) : ((x & 15u) | ((y >> 6u) << 4u)),
+                     j < 4u ? (z & 63u) : ((x >> 4u) | ((z >> 6u) << 4u)));
+    }
+    static float4 coef(Pay, Head h, uint j, uint) {
+        uint2 sm = scale_min(h, j);
+        float m = as_type<half2>(h.h.x).y * float(sm.y);
+        return float4(float(as_type<half2>(h.h.x).x), m, m, 0.0f);
+    }
+    static void vals(Pay w, Head h, uint j, uint, thread float4& v0, thread float4& v1) {
+        uint2 sm = scale_min(h, j);
+        float d = mixed_half_low(h.h.x) * float(sm.x), m = mixed_half_at(h.h.x, 1u) * float(sm.y);
+        v0 = float4(lw_nibbles(w)) * d - m;
+        v1 = float4(lw_nibbles(w >> 16u)) * d - m;
+    }
+};
+
+// Q2_K: payload the eight 2-bit codes (value i at bits 2i).
+template <> struct Lw<FMT_Q2K> {
+    typedef ushort Pay; enum : uint { P = 2u, HB = 16u, H2B = 4u, TAB = 2048u, MIN = 1u, BLOCK = 0u };
+    struct Head { uint4 s; uint dm; };
+    static Head head(device const uchar* h, device const uchar* h2) { return {*(device const uint4*)h, *(device const uint*)h2}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint2* q = (threadgroup uint2*)t;
+        for (uint i = tid; i < 256u; i += n) q[i] = lw_halves(uchar4(i & 3u, (i >> 2u) & 3u, (i >> 4u) & 3u, i >> 6u));
+    }
+    static void ops(Pay w, Head h, uint j, uint g, threadgroup const uchar* t, threadgroup const uint4*,
+                    thread half4& w0, thread half4& w1) {
+        threadgroup const uint2* q = (threadgroup const uint2*)t;
+        half sc = half(lw_byte(h.s, 2u * j + (g >> 1u)) & 15u);
+        w0 = as_type<half4>(q[uint(w) & 255u]) * sc; w1 = as_type<half4>(q[uint(w) >> 8u]) * sc;
+    }
+    static float4 coef(Pay, Head h, uint j, uint) {
+        float dmin = lw_half(h.dm >> 16u);
+        return float4(lw_half(h.dm), dmin * float(lw_byte(h.s, 2u * j) >> 4u), dmin * float(lw_byte(h.s, 2u * j + 1u) >> 4u), 0.0f);
+    }
+    static void vals(Pay w, Head h, uint j, uint g, thread float4& v0, thread float4& v1) {
+        uint sc = lw_byte(h.s, 2u * j + (g >> 1u));
+        float scale = mixed_half_low(h.dm) * float(sc & 15u), minimum = mixed_half_at(h.dm, 1u) * float(sc >> 4u);
+        uint q = uint(w);
+        v0 = float4(q & 3u, (q >> 2u) & 3u, (q >> 4u) & 3u, (q >> 6u) & 3u) * scale - minimum;
+        v1 = float4((q >> 8u) & 3u, (q >> 10u) & 3u, (q >> 12u) & 3u, (q >> 14u) & 3u) * scale - minimum;
+    }
+};
+
+// IQ2_XXS: payload grid index | signs << 8; H: the eight block scales (4 bits each) and d.
+template <> struct Lw<FMT_IQ2XXS> {
+    typedef ushort Pay; enum : uint { P = 2u, HB = 8u, H2B = 0u, TAB = 4096u, MIN = 0u, BLOCK = 0u };
+    struct Head { uint scales; float d; };
+    static Head head(device const uchar* h, device const uchar*) { uint2 v = *(device const uint2*)h; return {v.x, lw_half(v.y)}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint4* g = (threadgroup uint4*)t;
+        for (uint i = tid; i < 256u; i += n) {
+            uint2 v = as_type<uint2>(iq2xxs_grid[i]);
+            g[i] = uint4(lw_halves(as_type<uchar4>(v.x)), lw_halves(as_type<uchar4>(v.y)));
+        }
+    }
+    static void ops(Pay w, Head h, uint j, uint, threadgroup const uchar* t, threadgroup const uint4* sign,
+                    thread half4& w0, thread half4& w1) {
+        uint4 g = ((threadgroup const uint4*)t)[uint(w) & 255u], s = sign[uint(w) >> 8u];
+        half f = half(2u * ((h.scales >> (4u * j)) & 15u) + 1u);
+        w0 = lw_signed(g.xy, s.xy) * f; w1 = lw_signed(g.zw, s.zw) * f;
+    }
+    static float scale(Head h, uint j) { return h.d * float(2u * ((h.scales >> (4u * j)) & 15u) + 1u) * 0.125f; }
+    static float4 coef(Pay, Head h, uint, uint) { return float4(h.d * 0.125f, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint j, uint, thread float4& v0, thread float4& v1) {
+        uint2 grid = as_type<uint2>(iq2xxs_grid[uint(w) & 255u]);
+        uint s = uint(w) >> 8u;
+        float f = scale(h, j);
+        v0 = float4(as_type<char4>(mixed_signed_grid(grid.x, s, 1u))) * f;
+        v1 = float4(as_type<char4>(mixed_signed_grid(grid.y, s, 16u))) * f;
+    }
+};
+
+// The IQ2 grids' bytes are stored (v0, v2, v1, v3) a word in threadgroup memory.
+inline uint lw_perm_bytes(uint x) { return (x & 0xff0000ffu) | ((x >> 8u) & 0x0000ff00u) | ((x << 8u) & 0x00ff0000u); }
+inline half4 lw_biased(uint x) { return as_type<half4>(uint2((x & 0x00ff00ffu) | 0x64006400u, ((x >> 8u) & 0x00ff00ffu) | 0x64006400u)); }
+inline void lw_grid8(uint2 grid, half ls, uint4 s, thread half4& w0, thread half4& w1) {
+    half4 bias = half4(-1024.0h * ls);
+    w0 = lw_signed(as_type<uint2>(fma(lw_biased(grid.x), half4(ls), bias)), s.xy);
+    w1 = lw_signed(as_type<uint2>(fma(lw_biased(grid.y), half4(ls), bias)), s.zw);
+}
+
+// The (2 ls + 1) scale of group g's 16 values from a block's scale byte.
+inline uint lw_ls16(uint b, uint g) { return g < 2u ? (b & 15u) : (b >> 4u); }
+
+// IQ2_XS: payload the source's u16 (grid index | 7-bit sign index << 9); H: the eight scale bytes, then d.
+template <> struct Lw<FMT_IQ2XS> {
+    typedef ushort Pay; enum : uint { P = 2u, HB = 16u, H2B = 0u, TAB = 4096u, MIN = 0u, BLOCK = 0u };
+    struct Head { uint2 sc; float d; };
+    static Head head(device const uchar* h, device const uchar*) { uint4 v = *(device const uint4*)h; return {v.xy, lw_half(v.z)}; }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint2* g = (threadgroup uint2*)t;
+        for (uint i = tid; i < 512u; i += n) { uint2 v = as_type<uint2>(iq2xs_grid[i]); g[i] = uint2(lw_perm_bytes(v.x), lw_perm_bytes(v.y)); }
+    }
+    static uint signs(Pay w) { return mixed_ksigns7(uint(w) >> 9u); }
+    static void ops(Pay w, Head h, uint j, uint g, threadgroup const uchar* t, threadgroup const uint4* sign,
+                    thread half4& w0, thread half4& w1) {
+        lw_grid8(((threadgroup const uint2*)t)[uint(w) & 511u], half(2u * lw_ls16(lw_byte2(h.sc, j), g) + 1u), sign[signs(w)], w0, w1);
+    }
+    static float4 coef(Pay, Head h, uint, uint) { return float4(h.d * 0.125f, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint j, uint g, thread float4& v0, thread float4& v1) {
+        uint2 grid = as_type<uint2>(iq2xs_grid[uint(w) & 511u]);
+        uint s = signs(w);
+        float f = h.d * (0.5f + float(lw_ls16(lw_byte2(h.sc, j), g))) * 0.25f;
+        v0 = float4(as_type<char4>(mixed_signed_grid(grid.x, s, 1u))) * f;
+        v1 = float4(as_type<char4>(mixed_signed_grid(grid.y, s, 16u))) * f;
+    }
+};
+
+// IQ2_S: payload index low byte | signs << 8.
+template <> struct Lw<FMT_IQ2S> {
+    typedef ushort Pay; enum : uint { P = 2u, HB = 16u, H2B = 2u, TAB = 8192u, MIN = 0u, BLOCK = 0u };
+    struct Head { uint2 qh; uint2 sc; float d; };
+    static Head head(device const uchar* h, device const uchar* h2) {
+        uint4 v = *(device const uint4*)h; return {v.xy, v.zw, lw_half(*(device const ushort*)h2)};
+    }
+    static void table(threadgroup uchar* t, uint tid, uint n) {
+        threadgroup uint2* g = (threadgroup uint2*)t;
+        for (uint i = tid; i < 1024u; i += n) { uint2 v = as_type<uint2>(iq2s_grid[i]); g[i] = uint2(lw_perm_bytes(v.x), lw_perm_bytes(v.y)); }
+    }
+    static uint index(Pay w, Head h, uint j, uint g) { return (uint(w) & 255u) | (((lw_byte2(h.qh, j) >> (2u * g)) & 3u) << 8u); }
+    static void ops(Pay w, Head h, uint j, uint g, threadgroup const uchar* t, threadgroup const uint4* sign,
+                    thread half4& w0, thread half4& w1) {
+        lw_grid8(((threadgroup const uint2*)t)[index(w, h, j, g)], half(2u * lw_ls16(lw_byte2(h.sc, j), g) + 1u), sign[uint(w) >> 8u], w0, w1);
+    }
+    static float4 coef(Pay, Head h, uint, uint) { return float4(h.d * 0.125f, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint j, uint g, thread float4& v0, thread float4& v1) {
+        uint2 grid = as_type<uint2>(iq2s_grid[index(w, h, j, g)]);
+        uint s = uint(w) >> 8u;
+        float f = h.d * (0.5f + float(lw_ls16(lw_byte2(h.sc, j), g))) * 0.25f;
+        v0 = float4(as_type<char4>(mixed_signed_grid(grid.x, s, 1u))) * f;
+        v1 = float4(as_type<char4>(mixed_signed_grid(grid.y, s, 16u))) * f;
+    }
+};
+
+// IQ1_M: payload grid index low byte | (index high bits | delta bit << 3) << 8.
+template <> struct Lw<FMT_IQ1M> {
+    typedef ushort Pay; enum : uint { P = 2u, HB = 8u, H2B = 0u, TAB = 0u, MIN = 0u, BLOCK = 0u };
+    struct Head { uint2 s; };
+    static Head head(device const uchar* h, device const uchar*) { return {*(device const uint2*)h}; }
+    static void table(threadgroup uchar*, uint, uint) {}
+    static float d(Head h) {
+        uint bits = ((h.s.x & 0xffffu) >> 12u) | (((h.s.x >> 16u) >> 8u) & 0x00f0u)
+                  | (((h.s.y & 0xffffu) >> 4u) & 0x0f00u) | ((h.s.y >> 16u) & 0xf000u);
+        return float(as_type<half>(ushort(bits)));
+    }
+    static uint scale(Head h, uint j, uint g) {
+        uint word = (j >> 1u) == 0u ? (h.s.x & 0xffffu) : (j >> 1u) == 1u ? (h.s.x >> 16u)
+                  : (j >> 1u) == 2u ? (h.s.y & 0xffffu) : (h.s.y >> 16u);
+        uint tmp = word >> (6u * (j & 1u));
+        return g < 2u ? 2u * (tmp & 7u) + 1u : 2u * ((tmp >> 3u) & 7u) + 1u;
+    }
+    static uint grid(Pay w) { return iq1s_grid_gpu[(uint(w) & 255u) | (((uint(w) >> 8u) & 7u) << 8u)]; }
+    static void ops(Pay w, Head h, uint j, uint g, threadgroup const uchar*, threadgroup const uint4*,
+                    thread half4& w0, thread half4& w1) {
+        uint q = grid(w);
+        float c = (uint(w) & 0x800u) != 0u ? -9.0f : -7.0f, s = float(scale(h, j, g));
+        w0 = half4((float4(as_type<uchar4>(q & 0x0f0f0f0fu)) * 8.0f + c) * s);
+        w1 = half4((float4(as_type<uchar4>((q >> 4u) & 0x0f0f0f0fu)) * 8.0f + c) * s);
+    }
+    static float4 coef(Pay, Head h, uint, uint) { return float4(d(h) * 0.125f, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint j, uint g, thread float4& v0, thread float4& v1) {
+        uint q = grid(w), qhl = (uint(w) >> 8u) & 15u;
+        float delta = -1.0f + IQ1M_DELTA - float(qhl & 8u) * (2.0f * IQ1M_DELTA / 8.0f);
+        float f = d(h) * float(scale(h, j, g));
+        v0 = (float4(as_type<uchar4>(q & 0x0f0f0f0fu)) + delta) * f;
+        v1 = (float4(as_type<uchar4>((q >> 4u) & 0x0f0f0f0fu)) + delta) * f;
+    }
+};
+
+// Q6_K (the drafter only), `q6k.lw6`.
+template <> struct Lw<FMT_Q6K> {
+    typedef packed_ushort3 Pay; enum : uint { P = 6u, HB = 16u, H2B = 2u, TAB = 0u, MIN = 0u, BLOCK = 0u };
+    struct Head { uint4 sc; float d; };
+    static Head head(device const uchar* h, device const uchar* h2) { return {*(device const uint4*)h, lw_half(*(device const ushort*)h2)}; }
+    static void table(threadgroup uchar*, uint, uint) {}
+    // (q - 32) x scale reaches 4096, past half's integers, and the scale changes every 16 values.
+    static void ops(Pay w, Head h, uint j, uint g, threadgroup const uchar*, threadgroup const uint4*,
+                    thread half4& w0, thread half4& w1) {
+        float4 v0, v1;
+        vals(w, h, j, g, v0, v1);
+        w0 = half4(v0); w1 = half4(v1);
+    }
+    static float4 coef(Pay, Head, uint, uint) { return float4(1.0f, 0.0f, 0.0f, 0.0f); }
+    static void vals(Pay w, Head h, uint j, uint g, thread float4& v0, thread float4& v1) {
+        float scale = h.d * float(as_type<char>(uchar(lw_byte(h.sc, 2u * j + (g >> 1u)))));
+        uint lo = uint(w.x) | (uint(w.y) << 16u), hi = uint(w.z);
+        uint4 l0 = lw_nibbles(lo), l1 = lw_nibbles(lo >> 16u);
+        uint4 h0 = uint4(hi, hi >> 2u, hi >> 4u, hi >> 6u) & 3u, h1 = uint4(hi >> 8u, hi >> 10u, hi >> 12u, hi >> 14u) & 3u;
+        v0 = (float4(l0 | (h0 << 4u)) - 32.0f) * scale;
+        v1 = (float4(l1 | (h1 << 4u)) - 32.0f) * scale;
+    }
+};
+
+// One matrix in a lane-word format: its planes over R rows and K inputs.
+template <uint F> struct LwMat {
+    device const uchar* w; uint rows, K;
+    typedef typename Lw<F>::Pay Pay;
+    typedef typename Lw<F>::Head Head;
+    LwMat(device const uint* weights, uint rows_, uint K_) : w(reinterpret_cast<device const uchar*>(weights)), rows(rows_), K(K_) {}
+    // Slot `slot` of tile `tile`: its payload of block kk is at [32 kk].
+    device const Pay* pays(uint tile, uint slot) const {
+        return reinterpret_cast<device const Pay*>(w) + tile * (K / 32u) * 32u + slot;
+    }
+    Pay pay(uint tile, uint kk, uint slot) const { return pays(tile, slot)[kk * 32u]; }
+    // Row m of tile `tile`: its header planes; super-block sb's are at sb * 8 headers.
+    device const uchar* heads(uint tile, uint m) const {
+        return w + rows * (K / 32u) * 4u * Lw<F>::P + ((tile * (K / 256u)) * 8u + m) * Lw<F>::HB;
+    }
+    device const uchar* heads2(uint tile, uint m) const {
+        return w + rows * (K / 32u) * 4u * Lw<F>::P + rows * (K / 256u) * Lw<F>::HB + ((tile * (K / 256u)) * 8u + m) * Lw<F>::H2B;
+    }
+    Head head(uint tile, uint sb, uint m) const {
+        return Lw<F>::head(heads(tile, m) + sb * 8u * Lw<F>::HB, heads2(tile, m) + sb * 8u * Lw<F>::H2B);
+    }
+    // Values 8g..8g+7 of row `row`'s block kk, dequantized.
+    void group(uint row, uint kk, uint g, thread float4& v0, thread float4& v1) const {
+        uint tile = row / 8u, m = row % 8u;
+        Lw<F>::vals(pay(tile, kk, 4u * m + g), head(tile, kk / 8u, m), kk & 7u, g, v0, v1);
+    }
+    // Value k of row `row`, dequantized.
+    float value(uint row, uint k) const {
+        float4 v0, v1;
+        group(row, k / 32u, (k / 8u) & 3u, v0, v1);
+        uint i = k & 7u;
+        return i < 4u ? v0[i] : v1[i - 4u];
+    }
+};
+
+// The shared sign-mask table: sign byte -> (quad 0's half masks, quad 1's).
+inline void lw_sign_table(threadgroup uint4* sign, uint tid, uint n) {
+    for (uint s = tid; s < 256u; s += n) sign[s] = uint4(lw_sign_mask(s & 15u), lw_sign_mask(s >> 4u));
+}
+
+// The verifier's activation table (XT).
+inline uint xt_group_words(uint K) { return 9u * K / 2u; }
+inline device uint* xt_group(device uint* xt, uint K, uint g) { return xt + g * xt_group_words(K); }
+inline device const uint* xt_group(device const uint* xt, uint K, uint g) { return xt + g * xt_group_words(K); }
+// Within a group (row < 8).
+inline uint xt_half_at(uint kk, uint row, uint plane) { return (kk * 32u + plane * 4u + (row >> 1u)) * 8u + (row & 1u) * 4u; }
+inline uint xt_sum_at(uint K, uint kk, uint h, uint row) { return 4u * K + (kk * 2u + h) * 8u + row; }
+
+// Publish word `word` (values 4 word..4 word+3) of row `row` (its group's table).
+inline void xt_word(device uint* xt, uint K, uint row, uint word, float4 v) {
+    xt = xt_group(xt, K, row >> 3u);
+    row &= 7u;
+    half4 h = half4(v);
+    uint kk = word >> 3u, plane = word & 7u;
+    *reinterpret_cast<device half4*>(reinterpret_cast<device half*>(xt) + xt_half_at(kk, row, plane)) = h;
+    float s = float(h.x) + float(h.y) + float(h.z) + float(h.w);
+    s += simd_shuffle_xor(s, 1u); s += simd_shuffle_xor(s, 2u);
+    if ((plane & 3u) == 0u) reinterpret_cast<device float*>(xt)[xt_sum_at(K, kk, plane >> 2u, row)] = s;
+}
+
+// The verifier tile
+template <uint FA, uint FB, bool TWO, uint NF, uint RG>
+inline void lw_tiles_rg(LwMat<FA> A, LwMat<FB> B, uint tile0, uint K, device const uint* xt, uint sb0, uint sb1,
+                        uint lane, threadgroup const uchar* tab_a, threadgroup const uchar* tab_b,
+                        threadgroup const uint4* sign, thread float2 (&acc)[RG][2][NF]) {
+    constexpr bool MINS = Lw<FA>::MIN != 0u || (TWO && Lw<FB>::MIN != 0u);
+    constexpr uint M = TWO ? 2u : 1u;
+    // The MMA chains: with one fragment a simdgroup, a super-block's blocks chain into two sums (even and odd blocks).
+    constexpr bool PER_BLOCK = NF > 1u;
+    uint fm = lw_row(lane), fn = lw_col(lane), g = fn >> 1u, slot = 4u * fm + g;
+    device const uint4* xh[RG];
+    device const float* xf[RG];
+    for (uint r = 0u; r < RG; ++r) {
+        xh[r] = reinterpret_cast<device const uint4*>(xt_group(xt, K, r)) + slot;
+        xf[r] = reinterpret_cast<device const float*>(xt_group(xt, K, r));
+    }
+    device const typename LwMat<FA>::Pay* pa[NF];
+    device const typename LwMat<FB>::Pay* pb[NF];
+    device const uchar* ha0[NF]; device const uchar* ha1[NF];
+    device const uchar* hb0[NF]; device const uchar* hb1[NF];
+    for (uint f = 0u; f < NF; ++f) {
+        for (uint r = 0u; r < RG; ++r) { acc[r][0][f] = 0.0f; acc[r][1][f] = 0.0f; }
+        pa[f] = A.pays(tile0 + f, slot); ha0[f] = A.heads(tile0 + f, fm); ha1[f] = A.heads2(tile0 + f, fm);
+        if (TWO) { pb[f] = B.pays(tile0 + f, slot); hb0[f] = B.heads(tile0 + f, fm); hb1[f] = B.heads2(tile0 + f, fm); }
+    }
+    for (uint sb = sb0; sb < sb1; ++sb) {
+        typename LwMat<FA>::Head ha[NF];
+        typename LwMat<FB>::Head hb[NF];
+        for (uint f = 0u; f < NF; ++f) {
+            ha[f] = Lw<FA>::head(ha0[f] + sb * 8u * Lw<FA>::HB, ha1[f] + sb * 8u * Lw<FA>::H2B);
+            if (TWO) hb[f] = Lw<FB>::head(hb0[f] + sb * 8u * Lw<FB>::HB, hb1[f] + sb * 8u * Lw<FB>::H2B);
+        }
+        float2 dot[RG][2][NF][2], mins[RG][2][NF];
+        float cx[2][NF];
+        for (uint r = 0u; r < RG; ++r)
+            for (uint m = 0u; m < 2u; ++m)
+                for (uint f = 0u; f < NF; ++f) { dot[r][m][f][0] = 0.0f; dot[r][m][f][1] = 0.0f; mins[r][m][f] = 0.0f; }
+        #pragma unroll
+        for (uint j = 0u; j < 8u; ++j) {
+            uint kk = 8u * sb + j;
+            half4 a0[RG], a1[RG];
+            float2 s0[RG], s1[RG];
+            for (uint r = 0u; r < RG; ++r) {
+                uint4 v = xh[r][kk * 32u];
+                a0[r] = as_type<half4>(v.xy); a1[r] = as_type<half4>(v.zw);
+                s0[r] = 0.0f; s1[r] = 0.0f;
+                if (MINS) {
+                    s0[r] = *reinterpret_cast<device const float2*>(xf[r] + xt_sum_at(K, kk, 0u, fn));
+                    s1[r] = *reinterpret_cast<device const float2*>(xf[r] + xt_sum_at(K, kk, 1u, fn));
+                }
+            }
+            for (uint f = 0u; f < NF; ++f) {
+                for (uint m = 0u; m < M; ++m) {
+                    half4 w0, w1;
+                    float4 c;
+                    if (m == 0u) {
+                        typename LwMat<FA>::Pay p = pa[f][kk * 32u];
+                        Lw<FA>::ops(p, ha[f], j, g, tab_a, sign, w0, w1);
+                        c = Lw<FA>::coef(p, ha[f], j, g);
+                    } else {
+                        typename LwMat<FB>::Pay p = pb[f][kk * 32u];
+                        Lw<FB>::ops(p, hb[f], j, g, tab_b, sign, w0, w1);
+                        c = Lw<FB>::coef(p, hb[f], j, g);
+                    }
+                    for (uint r = 0u; r < RG; ++r) {
+                        if ((m == 0u ? Lw<FA>::BLOCK : Lw<FB>::BLOCK) != 0u) {
+                            float2 d = 0.0f;
+                            for (uint q = 0u; q < 4u; ++q) lw_mma(d, half2(w0[q], w1[q]), half2(a0[r][q], a1[r][q]));
+                            dot[r][m][f][PER_BLOCK ? 0u : (j & 1u)] = fma(d, c.x, dot[r][m][f][PER_BLOCK ? 0u : (j & 1u)]);
+                        } else if (PER_BLOCK) {
+                            float2 d = 0.0f;
+                            for (uint q = 0u; q < 4u; ++q) lw_mma(d, half2(w0[q], w1[q]), half2(a0[r][q], a1[r][q]));
+                            dot[r][m][f][j & 1u] += d;
+                        } else {
+                            for (uint q = 0u; q < 4u; ++q) lw_mma(dot[r][m][f][j & 1u], half2(w0[q], w1[q]), half2(a0[r][q], a1[r][q]));
+                        }
+                        if (MINS && ((m == 0u ? Lw<FA>::MIN : Lw<FB>::MIN) != 0u)) mins[r][m][f] += c.y * s0[r] + c.z * s1[r];
+                    }
+                    if ((m == 0u ? Lw<FA>::BLOCK : Lw<FB>::BLOCK) != 0u) cx[m][f] = 1.0f;
+                    else if (j == 0u) cx[m][f] = c.x;
+                }
+            }
+        }
+        for (uint r = 0u; r < RG; ++r)
+            for (uint f = 0u; f < NF; ++f)
+                for (uint m = 0u; m < M; ++m)
+                    acc[r][m][f] = fma(dot[r][m][f][0] + dot[r][m][f][1], cx[m][f], acc[r][m][f]) - mins[r][m][f];
+    }
+}
+
+// One row group (xt is its table): the tile's form for callers that hold one group's sums.
+template <uint FA, uint FB, bool TWO, uint NF>
+inline void lw_tiles(LwMat<FA> A, LwMat<FB> B, uint tile0, uint K, device const uint* xt, uint sb0, uint sb1,
+                     uint lane, threadgroup const uchar* tab_a, threadgroup const uchar* tab_b,
+                     threadgroup const uint4* sign, thread float2 (&acc)[2][NF]) {
+    float2 one[1][2][NF];
+    lw_tiles_rg<FA, FB, TWO, NF, 1u>(A, B, tile0, K, xt, sb0, sb1, lane, tab_a, tab_b, sign, one);
+    for (uint f = 0u; f < NF; ++f) { acc[0][f] = one[0][0][f]; acc[1][f] = one[0][1][f]; }
+}
+
+// Fill the threadgroup tables of formats FA and FB: the sign masks, then A's table, then B's.
+template <uint FA, uint FB>
+inline void lw_tables(threadgroup uchar* tg, uint tid, uint n) {
+    static_assert(Lw<FA>::TAB + (FB != FA ? Lw<FB>::TAB : 0u) <= LW_PAIR_BYTES, "a format pair's tables exceed LW_PAIR_BYTES");
+    lw_sign_table(reinterpret_cast<threadgroup uint4*>(tg), tid, n);
+    Lw<FA>::table(tg + LW_SIGN_BYTES, tid, n);
+    if (FB != FA) Lw<FB>::table(tg + LW_SIGN_BYTES + Lw<FA>::TAB, tid, n);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+template <uint FA, uint FB>
+inline threadgroup const uchar* lw_tab_b(threadgroup const uchar* tg) {
+    return tg + LW_SIGN_BYTES + (FB != FA ? Lw<FA>::TAB : 0u);
+}
+
+// Projections of the rows.
+constant uint LW_TG_BYTES = LW_SIGN_BYTES + LW_PAIR_BYTES;
+
+template <uint FA, uint FB, bool TWO, uint NF, uint KS, uint RG = 1u, typename Emit>
+inline void lw_project(LwMat<FA> A, LwMat<FB> B, uint K, device const uint* xt, uint group0, uint sg, uint lane,
+                       threadgroup const uchar* tables, threadgroup float2* part, Emit emit, uint rgs = 1u) {
+    constexpr uint M = TWO ? 2u : 1u;
+    uint nsb = K / 256u, p = sg % KS, tile0 = (group0 + sg / KS) * NF;
+    uint fm = lw_row(lane), fn = lw_col(lane);
+    threadgroup const uchar* tab_a = tables + LW_SIGN_BYTES;
+    threadgroup const uchar* tab_b = lw_tab_b<FA, FB>(tables);
+    threadgroup const uint4* sign = reinterpret_cast<threadgroup const uint4*>(tables);
+    // A row group's sums: the K split's partials added in order (the first simdgroup of a tile group), then emitted.
+    auto finish = [&](uint r, thread float2 (&acc)[2][NF]) {
+        if (KS > 1u) {
+            // Partials [simdgroup][fragment][matrix][lane]: 8 NF M 32 float2, a row group at a time.
+            if (r != 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint f = 0u; f < NF; ++f)
+                for (uint m = 0u; m < M; ++m) part[((sg * NF + f) * M + m) * 32u + lane] = acc[m][f];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (p != 0u) return;
+            for (uint q = 1u; q < KS; ++q)
+                for (uint f = 0u; f < NF; ++f)
+                    for (uint m = 0u; m < M; ++m) acc[m][f] += part[(((sg + q) * NF + f) * M + m) * 32u + lane];
+        }
+        for (uint f = 0u; f < NF; ++f) emit(tile0 + f, fm, fn + 8u * r, acc[0][f], acc[1][f]);
+    };
+    if (RG > 1u && rgs == RG) {
+        float2 acc[RG][2][NF];
+        lw_tiles_rg<FA, FB, TWO, NF, RG>(A, B, tile0, K, xt, p * nsb / KS, (p + 1u) * nsb / KS, lane, tab_a, tab_b, sign, acc);
+        for (uint r = 0u; r < RG; ++r) finish(r, acc[r]);
+    } else {
+        for (uint r = 0u; r < RG; ++r) {
+            if (r >= rgs) break;
+            float2 acc[1][2][NF];
+            lw_tiles_rg<FA, FB, TWO, NF, 1u>(A, B, tile0, K, xt_group(xt, K, r), p * nsb / KS, (p + 1u) * nsb / KS, lane,
+                                             tab_a, tab_b, sign, acc);
+            finish(r, acc[0]);
+        }
+    }
+}
+
+// The drafter tile
+template <uint FA, uint FB, bool TWO, typename T>
+inline float4 lw_draft_rows(LwMat<FA> A, LwMat<FB> B, uint tile, uint K, device const T* input, uint lane,
+                            uint rows_valid) {
+    uint fm = lw_row(lane), fn = lw_col(lane), g = fn >> 1u, slot = 4u * fm + g;
+    device const vec<T, 4>* x0 = reinterpret_cast<device const vec<T, 4>*>(input + min(fn, rows_valid - 1u) * K) + fm;
+    device const vec<T, 4>* x1 = reinterpret_cast<device const vec<T, 4>*>(input + min(fn + 1u, rows_valid - 1u) * K) + fm;
+    device const typename LwMat<FA>::Pay* pa = A.pays(tile, slot);
+    device const typename LwMat<FB>::Pay* pb = B.pays(tile, slot);
+    device const uchar* ha0 = A.heads(tile, fm); device const uchar* ha1 = A.heads2(tile, fm);
+    device const uchar* hb0 = B.heads(tile, fm); device const uchar* hb1 = B.heads2(tile, fm);
+    float2 acc_a = 0.0f, acc_b = 0.0f;
+    for (uint sb = 0u; sb < K / 256u; ++sb) {
+        typename LwMat<FA>::Head ha = Lw<FA>::head(ha0 + sb * 8u * Lw<FA>::HB, ha1 + sb * 8u * Lw<FA>::H2B);
+        typename LwMat<FB>::Head hb;
+        if (TWO) hb = Lw<FB>::head(hb0 + sb * 8u * Lw<FB>::HB, hb1 + sb * 8u * Lw<FB>::H2B);
+        for (uint j = 0u; j < 8u; ++j) {
+            uint kk = 8u * sb + j;
+            half4 a0 = half4(x0[8u * kk]), a1 = half4(x1[8u * kk]);
+            float4 v0, v1;
+            Lw<FA>::vals(pa[kk * 32u], ha, j, g, v0, v1);
+            for (uint q = 0u; q < 4u; ++q) lw_mma(acc_a, half2(half(v0[q]), half(v1[q])), half2(a0[q], a1[q]));
+            if (TWO) {
+                Lw<FB>::vals(pb[kk * 32u], hb, j, g, v0, v1);
+                for (uint q = 0u; q < 4u; ++q) lw_mma(acc_b, half2(half(v0[q]), half(v1[q])), half2(a0[q], a1[q]));
+            }
+        }
+    }
+    return float4(acc_a, acc_b);
+}

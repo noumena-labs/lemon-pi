@@ -1,0 +1,29 @@
+constant uint GDN_GROUP = 8u;
+inline float gdn_group_sum(float v) {
+    v+=simd_shuffle_xor(v,1u); v+=simd_shuffle_xor(v,2u); v+=simd_shuffle_xor(v,4u); return v;
+}
+// One recurrence step on one state row: decay, the delta rule's correction along k, and the update.
+inline void gdn_row_step(thread float4* s,thread const float4* k,float v,float2 eb) {
+    for (uint i=0u;i<4u;++i) s[i]*=eb.x;
+    float d=dot(s[0],k[0])+dot(s[1],k[1])+dot(s[2],k[2])+dot(s[3],k[3]);
+    float delta=eb.y*(v-gdn_group_sum(d));
+    for (uint i=0u;i<4u;++i) s[i]+=k[i]*delta;
+}
+inline float gdn_row_out(thread const float4* s,thread const float4* q) {
+    return gdn_group_sum(dot(s[0],q[0])+dot(s[1],q[1])+dot(s[2],q[2])+dot(s[3],q[3]));
+}
+// The verification rows are a draft tree (dspine_block.metal dspine_tree).
+inline uint path_row(uint2 path,uint depth) { return (path[depth>>3u]>>(4u*(depth&7u)))&15u; }
+inline uint2 path_with(uint2 path,uint depth,uint row) { path[depth>>3u]|=row<<(4u*(depth&7u)); return path; }
+
+// Lazy settle.
+constant uint GDN_PEND_ROWS = 16u;
+constant uint GDN_PEND_WORDS = 2u * GDN_VDIM + 256u;
+constant uint GDN_STATE_WORDS = GDN_VHEADS * GDN_HDIM * GDN_HDIM;
+inline uint gdn_pending_count(device const uint* mtp_slot) { return mtp_slot[1] & 255u; }
+inline uint gdn_pending_half(device const uint* mtp_slot) { return (mtp_slot[1] >> 8u) & 1u; }
+inline uint2 gdn_pending_path(device const uint* mtp_slot) { return uint2(mtp_slot[2],mtp_slot[3]); }
+// Row `row` of pending half `part`.
+inline device float* gdn_pending(device float* gdn_state, uint part, uint row) {
+    return gdn_state + GDN_STATE_WORDS + (part * GDN_PEND_ROWS + row) * GDN_PEND_WORDS;
+}

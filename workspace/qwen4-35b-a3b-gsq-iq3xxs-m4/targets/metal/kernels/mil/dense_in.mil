@@ -1,0 +1,93 @@
+program(1.3)
+{
+    func rows256<ios18>(tensor_buffer<fp16, shape=[1, 1, 256, 2048], strides=[524288, 524288, 2048, 1], interleave_factors=[1, 1, 1, 1]> pmix, tensor_buffer<int8, shape=[1, 1, 8192, 2048], strides=[16777216, 16777216, 2048, 1], interleave_factors=[1, 1, 1, 1]> pdwi, tensor_buffer<fp16, shape=[1, 1, 8192, 1], strides=[262144, 262144, 32, 1], interleave_factors=[1, 1, 1, 1]> pdsi) {
+        tensor<fp16, [1, 1, 256, 2048]> pmix_t = tensor_buffer_to_tensor<ios17>(input = pmix);
+        tensor<int8, [1, 1, 8192, 2048]> pdwi_t = tensor_buffer_to_tensor<ios17>(input = pdwi);
+        tensor<fp16, [1, 1, 8192, 2048]> pdwi_h = dequantize(input = pdwi_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 8192, 1]> pdsi_t = tensor_buffer_to_tensor<ios17>(input = pdsi);
+        tensor<fp16, [1, 1, 1, 8192]> pdsi_r = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = pdsi_t);
+        tensor<fp16, [1, 1, 256, 8192]> v_p = matmul(transpose_x = bool(false), transpose_y = bool(true), x = pmix_t, y = pdwi_h);
+        tensor<fp16, [1, 1, 256, 8192]> v = mul(x = v_p, y = pdsi_r);
+        tensor_buffer<fp16, shape=[1, 1, 256, 8192], strides=[2097152, 2097152, 8192, 1], interleave_factors=[1, 1, 1, 1]> pyg = tensor_to_tensor_buffer<ios17>(input = v, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([2097152, 2097152, 8192, 1]));
+    } -> (pyg);
+    func rows384<ios18>(tensor_buffer<fp16, shape=[1, 1, 384, 2048], strides=[786432, 786432, 2048, 1], interleave_factors=[1, 1, 1, 1]> pmix, tensor_buffer<int8, shape=[1, 1, 8192, 2048], strides=[16777216, 16777216, 2048, 1], interleave_factors=[1, 1, 1, 1]> pdwi, tensor_buffer<fp16, shape=[1, 1, 8192, 1], strides=[262144, 262144, 32, 1], interleave_factors=[1, 1, 1, 1]> pdsi) {
+        tensor<fp16, [1, 1, 384, 2048]> pmix_t = tensor_buffer_to_tensor<ios17>(input = pmix);
+        tensor<int8, [1, 1, 8192, 2048]> pdwi_t = tensor_buffer_to_tensor<ios17>(input = pdwi);
+        tensor<fp16, [1, 1, 8192, 2048]> pdwi_h = dequantize(input = pdwi_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 8192, 1]> pdsi_t = tensor_buffer_to_tensor<ios17>(input = pdsi);
+        tensor<fp16, [1, 1, 1, 8192]> pdsi_r = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = pdsi_t);
+        tensor<fp16, [1, 1, 384, 8192]> v_p = matmul(transpose_x = bool(false), transpose_y = bool(true), x = pmix_t, y = pdwi_h);
+        tensor<fp16, [1, 1, 384, 8192]> v = mul(x = v_p, y = pdsi_r);
+        tensor_buffer<fp16, shape=[1, 1, 384, 8192], strides=[3145728, 3145728, 8192, 1], interleave_factors=[1, 1, 1, 1]> pyg = tensor_to_tensor_buffer<ios17>(input = v, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([3145728, 3145728, 8192, 1]));
+    } -> (pyg);
+    func rows512<ios18>(tensor_buffer<fp16, shape=[1, 1, 512, 2048], strides=[1048576, 1048576, 2048, 1], interleave_factors=[1, 1, 1, 1]> pmix, tensor_buffer<int8, shape=[1, 1, 8192, 2048], strides=[16777216, 16777216, 2048, 1], interleave_factors=[1, 1, 1, 1]> pdwi, tensor_buffer<fp16, shape=[1, 1, 8192, 1], strides=[262144, 262144, 32, 1], interleave_factors=[1, 1, 1, 1]> pdsi) {
+        tensor<fp16, [1, 1, 512, 2048]> pmix_t = tensor_buffer_to_tensor<ios17>(input = pmix);
+        tensor<int8, [1, 1, 8192, 2048]> pdwi_t = tensor_buffer_to_tensor<ios17>(input = pdwi);
+        tensor<fp16, [1, 1, 8192, 2048]> pdwi_h = dequantize(input = pdwi_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 8192, 1]> pdsi_t = tensor_buffer_to_tensor<ios17>(input = pdsi);
+        tensor<fp16, [1, 1, 1, 8192]> pdsi_r = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = pdsi_t);
+        tensor<fp16, [1, 1, 512, 8192]> v_p = matmul(transpose_x = bool(false), transpose_y = bool(true), x = pmix_t, y = pdwi_h);
+        tensor<fp16, [1, 1, 512, 8192]> v = mul(x = v_p, y = pdsi_r);
+        tensor_buffer<fp16, shape=[1, 1, 512, 8192], strides=[4194304, 4194304, 8192, 1], interleave_factors=[1, 1, 1, 1]> pyg = tensor_to_tensor_buffer<ios17>(input = v, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([4194304, 4194304, 8192, 1]));
+    } -> (pyg);
+    func rows768<ios18>(tensor_buffer<fp16, shape=[1, 1, 768, 2048], strides=[1572864, 1572864, 2048, 1], interleave_factors=[1, 1, 1, 1]> pmix, tensor_buffer<int8, shape=[1, 1, 8192, 2048], strides=[16777216, 16777216, 2048, 1], interleave_factors=[1, 1, 1, 1]> pdwi, tensor_buffer<fp16, shape=[1, 1, 8192, 1], strides=[262144, 262144, 32, 1], interleave_factors=[1, 1, 1, 1]> pdsi) {
+        tensor<fp16, [1, 1, 768, 2048]> pmix_t = tensor_buffer_to_tensor<ios17>(input = pmix);
+        tensor<int8, [1, 1, 8192, 2048]> pdwi_t = tensor_buffer_to_tensor<ios17>(input = pdwi);
+        tensor<fp16, [1, 1, 8192, 2048]> pdwi_h = dequantize(input = pdwi_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 8192, 1]> pdsi_t = tensor_buffer_to_tensor<ios17>(input = pdsi);
+        tensor<fp16, [1, 1, 1, 8192]> pdsi_r = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = pdsi_t);
+        tensor<fp16, [1, 1, 768, 8192]> v_p = matmul(transpose_x = bool(false), transpose_y = bool(true), x = pmix_t, y = pdwi_h);
+        tensor<fp16, [1, 1, 768, 8192]> v = mul(x = v_p, y = pdsi_r);
+        tensor_buffer<fp16, shape=[1, 1, 768, 8192], strides=[6291456, 6291456, 8192, 1], interleave_factors=[1, 1, 1, 1]> pyg = tensor_to_tensor_buffer<ios17>(input = v, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([6291456, 6291456, 8192, 1]));
+    } -> (pyg);
+    func rows1024<ios18>(tensor_buffer<fp16, shape=[1, 1, 1024, 2048], strides=[2097152, 2097152, 2048, 1], interleave_factors=[1, 1, 1, 1]> pmix, tensor_buffer<int8, shape=[1, 1, 8192, 2048], strides=[16777216, 16777216, 2048, 1], interleave_factors=[1, 1, 1, 1]> pdwi, tensor_buffer<fp16, shape=[1, 1, 8192, 1], strides=[262144, 262144, 32, 1], interleave_factors=[1, 1, 1, 1]> pdsi) {
+        tensor<fp16, [1, 1, 1024, 2048]> pmix_t = tensor_buffer_to_tensor<ios17>(input = pmix);
+        tensor<int8, [1, 1, 8192, 2048]> pdwi_t = tensor_buffer_to_tensor<ios17>(input = pdwi);
+        tensor<fp16, [1, 1, 8192, 2048]> pdwi_h = dequantize(input = pdwi_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 8192, 1]> pdsi_t = tensor_buffer_to_tensor<ios17>(input = pdsi);
+        tensor<fp16, [1, 1, 1, 8192]> pdsi_r = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = pdsi_t);
+        tensor<fp16, [1, 1, 1024, 8192]> v_p = matmul(transpose_x = bool(false), transpose_y = bool(true), x = pmix_t, y = pdwi_h);
+        tensor<fp16, [1, 1, 1024, 8192]> v = mul(x = v_p, y = pdsi_r);
+        tensor_buffer<fp16, shape=[1, 1, 1024, 8192], strides=[8388608, 8388608, 8192, 1], interleave_factors=[1, 1, 1, 1]> pyg = tensor_to_tensor_buffer<ios17>(input = v, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([8388608, 8388608, 8192, 1]));
+    } -> (pyg);
+    func rows1536<ios18>(tensor_buffer<fp16, shape=[1, 1, 1536, 2048], strides=[3145728, 3145728, 2048, 1], interleave_factors=[1, 1, 1, 1]> pmix, tensor_buffer<int8, shape=[1, 1, 8192, 2048], strides=[16777216, 16777216, 2048, 1], interleave_factors=[1, 1, 1, 1]> pdwi, tensor_buffer<fp16, shape=[1, 1, 8192, 1], strides=[262144, 262144, 32, 1], interleave_factors=[1, 1, 1, 1]> pdsi) {
+        tensor<fp16, [1, 1, 1536, 2048]> pmix_t = tensor_buffer_to_tensor<ios17>(input = pmix);
+        tensor<int8, [1, 1, 8192, 2048]> pdwi_t = tensor_buffer_to_tensor<ios17>(input = pdwi);
+        tensor<fp16, [1, 1, 8192, 2048]> pdwi_h = dequantize(input = pdwi_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 8192, 1]> pdsi_t = tensor_buffer_to_tensor<ios17>(input = pdsi);
+        tensor<fp16, [1, 1, 1, 8192]> pdsi_r = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = pdsi_t);
+        tensor<fp16, [1, 1, 1536, 8192]> v_p = matmul(transpose_x = bool(false), transpose_y = bool(true), x = pmix_t, y = pdwi_h);
+        tensor<fp16, [1, 1, 1536, 8192]> v = mul(x = v_p, y = pdsi_r);
+        tensor_buffer<fp16, shape=[1, 1, 1536, 8192], strides=[12582912, 12582912, 8192, 1], interleave_factors=[1, 1, 1, 1]> pyg = tensor_to_tensor_buffer<ios17>(input = v, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([12582912, 12582912, 8192, 1]));
+    } -> (pyg);
+    func rows2048<ios18>(tensor_buffer<fp16, shape=[1, 1, 2048, 2048], strides=[4194304, 4194304, 2048, 1], interleave_factors=[1, 1, 1, 1]> pmix, tensor_buffer<int8, shape=[1, 1, 8192, 2048], strides=[16777216, 16777216, 2048, 1], interleave_factors=[1, 1, 1, 1]> pdwi, tensor_buffer<fp16, shape=[1, 1, 8192, 1], strides=[262144, 262144, 32, 1], interleave_factors=[1, 1, 1, 1]> pdsi) {
+        tensor<fp16, [1, 1, 2048, 2048]> pmix_t = tensor_buffer_to_tensor<ios17>(input = pmix);
+        tensor<int8, [1, 1, 8192, 2048]> pdwi_t = tensor_buffer_to_tensor<ios17>(input = pdwi);
+        tensor<fp16, [1, 1, 8192, 2048]> pdwi_h = dequantize(input = pdwi_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 8192, 1]> pdsi_t = tensor_buffer_to_tensor<ios17>(input = pdsi);
+        tensor<fp16, [1, 1, 1, 8192]> pdsi_r = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = pdsi_t);
+        tensor<fp16, [1, 1, 2048, 8192]> v_p = matmul(transpose_x = bool(false), transpose_y = bool(true), x = pmix_t, y = pdwi_h);
+        tensor<fp16, [1, 1, 2048, 8192]> v = mul(x = v_p, y = pdsi_r);
+        tensor_buffer<fp16, shape=[1, 1, 2048, 8192], strides=[16777216, 16777216, 8192, 1], interleave_factors=[1, 1, 1, 1]> pyg = tensor_to_tensor_buffer<ios17>(input = v, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([16777216, 16777216, 8192, 1]));
+    } -> (pyg);
+    func rows3072<ios18>(tensor_buffer<fp16, shape=[1, 1, 3072, 2048], strides=[6291456, 6291456, 2048, 1], interleave_factors=[1, 1, 1, 1]> pmix, tensor_buffer<int8, shape=[1, 1, 8192, 2048], strides=[16777216, 16777216, 2048, 1], interleave_factors=[1, 1, 1, 1]> pdwi, tensor_buffer<fp16, shape=[1, 1, 8192, 1], strides=[262144, 262144, 32, 1], interleave_factors=[1, 1, 1, 1]> pdsi) {
+        tensor<fp16, [1, 1, 3072, 2048]> pmix_t = tensor_buffer_to_tensor<ios17>(input = pmix);
+        tensor<int8, [1, 1, 8192, 2048]> pdwi_t = tensor_buffer_to_tensor<ios17>(input = pdwi);
+        tensor<fp16, [1, 1, 8192, 2048]> pdwi_h = dequantize(input = pdwi_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 8192, 1]> pdsi_t = tensor_buffer_to_tensor<ios17>(input = pdsi);
+        tensor<fp16, [1, 1, 1, 8192]> pdsi_r = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = pdsi_t);
+        tensor<fp16, [1, 1, 3072, 8192]> v_p = matmul(transpose_x = bool(false), transpose_y = bool(true), x = pmix_t, y = pdwi_h);
+        tensor<fp16, [1, 1, 3072, 8192]> v = mul(x = v_p, y = pdsi_r);
+        tensor_buffer<fp16, shape=[1, 1, 3072, 8192], strides=[25165824, 25165824, 8192, 1], interleave_factors=[1, 1, 1, 1]> pyg = tensor_to_tensor_buffer<ios17>(input = v, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([25165824, 25165824, 8192, 1]));
+    } -> (pyg);
+    func rows4096<ios18>(tensor_buffer<fp16, shape=[1, 1, 4096, 2048], strides=[8388608, 8388608, 2048, 1], interleave_factors=[1, 1, 1, 1]> pmix, tensor_buffer<int8, shape=[1, 1, 8192, 2048], strides=[16777216, 16777216, 2048, 1], interleave_factors=[1, 1, 1, 1]> pdwi, tensor_buffer<fp16, shape=[1, 1, 8192, 1], strides=[262144, 262144, 32, 1], interleave_factors=[1, 1, 1, 1]> pdsi) {
+        tensor<fp16, [1, 1, 4096, 2048]> pmix_t = tensor_buffer_to_tensor<ios17>(input = pmix);
+        tensor<int8, [1, 1, 8192, 2048]> pdwi_t = tensor_buffer_to_tensor<ios17>(input = pdwi);
+        tensor<fp16, [1, 1, 8192, 2048]> pdwi_h = dequantize(input = pdwi_t, scale = fp16(0x1p-7));
+        tensor<fp16, [1, 1, 8192, 1]> pdsi_t = tensor_buffer_to_tensor<ios17>(input = pdsi);
+        tensor<fp16, [1, 1, 1, 8192]> pdsi_r = transpose(perm = tensor<int32, [4]>([0, 1, 3, 2]), x = pdsi_t);
+        tensor<fp16, [1, 1, 4096, 8192]> v_p = matmul(transpose_x = bool(false), transpose_y = bool(true), x = pmix_t, y = pdwi_h);
+        tensor<fp16, [1, 1, 4096, 8192]> v = mul(x = v_p, y = pdsi_r);
+        tensor_buffer<fp16, shape=[1, 1, 4096, 8192], strides=[33554432, 33554432, 8192, 1], interleave_factors=[1, 1, 1, 1]> pyg = tensor_to_tensor_buffer<ios17>(input = v, interleave_factors = tensor<uint8, [4]>([1, 1, 1, 1]), strides = tensor<int64, [4]>([33554432, 33554432, 8192, 1]));
+    } -> (pyg);
+}

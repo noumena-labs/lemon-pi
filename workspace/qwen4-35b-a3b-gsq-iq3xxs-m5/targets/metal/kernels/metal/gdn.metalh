@@ -1,0 +1,37 @@
+// The Gated DeltaNet layer's own helpers (gdn.metal).
+#pragma once
+#include "hc.metalh"
+#include "tree.metalh"
+
+#define RING 32u  // positions a ring holds
+#define KHEADS 16u
+#define VHEADS 32u
+#define HEAD 128u
+#define CONV_DIM 8192u
+#define QKVZ (CONV_DIM + VHEADS * HEAD)
+#define L2_EPS 1e-6f
+
+// Sums of 32 values a lane over the simdgroup, value i left in lane i.
+template <uint N> inline void scatter_step(thread float (&v)[32], uint lane) {
+    const bool up = (lane & N) != 0u;
+    for (uint i = 0u; i < N; ++i) {
+        const float keep = up ? v[i + N] : v[i], give = up ? v[i] : v[i + N];
+        v[i] = keep + simd_shuffle_xor(give, N);
+    }
+}
+inline float scatter32(thread float (&v)[32], uint lane) {
+    scatter_step<16u>(v, lane); scatter_step<8u>(v, lane); scatter_step<4u>(v, lane); scatter_step<2u>(v, lane); scatter_step<1u>(v, lane);
+    return v[0];
+}
+inline float fdot4(float4 a, float4 b) { return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w; }
+
+// The decay, exp(ssm_a softplus(alpha + dt)).
+inline float softplus_precise(float a) {
+    const float y = precise::exp(-fabs(a));
+    const float z = precise::divide(y, 2.0f + y), z2 = z * z;
+    float p = 1.0f / 19.0f;
+    p = fma(p, z2, 1.0f / 17.0f); p = fma(p, z2, 1.0f / 15.0f); p = fma(p, z2, 1.0f / 13.0f); p = fma(p, z2, 1.0f / 11.0f);
+    p = fma(p, z2, 1.0f / 9.0f); p = fma(p, z2, 1.0f / 7.0f); p = fma(p, z2, 1.0f / 5.0f); p = fma(p, z2, 1.0f / 3.0f); p = fma(p, z2, 1.0f);
+    return fmax(a, 0.0f) + 2.0f * z * p;
+}
+inline float gdn_decay(float ssm_a, float a) { return precise::exp(ssm_a * softplus_precise(a)); }

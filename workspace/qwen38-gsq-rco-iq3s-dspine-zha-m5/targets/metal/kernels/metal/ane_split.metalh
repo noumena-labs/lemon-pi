@@ -1,0 +1,17 @@
+// Constants of the Neural Engine split. They and ../mil/ffn_split_*.mil are adapted from Splash's AneFfn.cpp
+// (https://github.com/incoai/splash). Apache License 2.0, modified for this package's buffers.
+constant uint ANE_SIGN_BITS[16] = {
+    0x67866c26u, 0x216cf112u, 0xcff16282u, 0xc561d144u, 0x1326bd94u, 0x0ec3be3du, 0x86d61dbdu, 0xf1933d6bu,
+    0x766b1beeu, 0x496be428u, 0xe0ae15b3u, 0x0924137eu, 0x2ddf186au, 0x6843d2c1u, 0x2022c2e2u, 0x3a50bfd7u};
+
+constant bool ANE_PRESIGN = false;  // seed 0
+constant uint ANE_PRESIGN_BITS[16] = {
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u,
+    0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u, 0x00000000u};
+
+// The share per length band.
+constant uint ANE_BAND_ROWS = 0u;
+constant uint ANE_CHANNELS_SMALL = 4608u;
+constant uint ANE_CHANNELS_LARGE = 4608u;
+
+constant uint ANE_HALF_ROWS = 1024u;

@@ -1,0 +1,42 @@
+// The prompt pass's attention layer.
+#pragma once
+#include "prefill.metalh"
+#include "kv.metalh"
+
+//! plane pidx: 4099 * 640 * 4 bytes unfilled
+//! plane paq: 16 * 4096 * 256 bytes unfilled
+//! plane paq_d: 16 * 4096 * 4 bytes
+//! plane piq: 4096 * 512 * 2 bytes unfilled
+// Pscore: PT rows of score_stride(max_seq) halves, 32 halves (64 bytes) a row per 128 positions.
+//! plane pscore: 4096 * 64 bytes per 128 positions unfilled
+//! plane pkeep: 4096 * 514 * 4 bytes unfilled
+
+#define AHEADS 16u
+#define KV_COLS 1024u  // y's width: attn_k's 512 rows, attn_v's 512
+#define KVALUE 512u  // y's first value column
+#define PIDX 640u  // pidx's row: the key, then four query heads
+#define KEEP_ROW (KEPT + 2u)  // pkeep's row: the count, KEPT blocks, the tail
+
+// Eight normalized values of a lane rotated by the row's angles when they are among the first 64 dims (lanes 0..7).
+inline void rotate8(thread float (&v)[8], device const float2* cs, uint lane) {
+    float w[8];
+    for (uint i = 0u; i < 8u; ++i) w[i] = simd_shuffle_xor(v[i], 4u);
+    if (lane >= 8u) return;
+    const uint at = 8u * (lane & 3u);
+    for (uint i = 0u; i < 8u; ++i) {
+        const float2 a = cs[at + i];
+        v[i] = lane & 4u ? w[i] * a.y + v[i] * a.x : v[i] * a.x - w[i] * a.y;
+    }
+}
+// An indexer head of 128 (four dims a lane, 4 lane ..): RMS-normed by `gain`, rotated by `cs`.
+inline float4 idx_finish4(float4 a, device const float* gain, device const float2* cs, uint lane) {
+    const float inv = rsqrt(xor_sum(a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w) * (1.0f / IDX_DIM) + RMS_EPS);
+    const float4 n = reinterpret_cast<device const float4*>(gain)[lane];
+    a.x *= inv * n.x; a.y *= inv * n.y; a.z *= inv * n.z; a.w *= inv * n.w;
+    const float4 b = float4(simd_shuffle_xor(a.x, 8u), simd_shuffle_xor(a.y, 8u), simd_shuffle_xor(a.z, 8u), simd_shuffle_xor(a.w, 8u));
+    if (lane >= 16u) return a;
+    device const float2* e = cs + 4u * (lane & 7u);
+    const bool hi = (lane & 8u) != 0u;
+    const auto turn = [&](float v, float w, float2 q) { return hi ? w * q.y + v * q.x : v * q.x - w * q.y; };
+    return float4(turn(a.x, b.x, e[0]), turn(a.y, b.y, e[1]), turn(a.z, b.z, e[2]), turn(a.w, b.w, e[3]));
+}

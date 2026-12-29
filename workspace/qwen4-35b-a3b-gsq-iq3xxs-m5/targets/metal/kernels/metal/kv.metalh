@@ -1,0 +1,108 @@
+// What decode (qsa.metalh) and the prompt pass share of an attention layer.
+#pragma once
+#include "tree.metalh"
+
+#define RING 32u
+#define KV_HEADS 2u
+#define HEAD_DIM 256u
+#define IDX_DIM 128u
+#define POOL 4u
+#define KEPT 512u
+#define MASKED (-1e30f)
+
+inline ulong kv_at(uint p, uint kv) { return (ulong(p >> 2) * KV_HEADS + kv) * 1024u + (p & 3u) * 256u; }  // bytes: a head's 256
+inline ulong kv_step(uint p, uint kv) { return ((ulong(p >> 2) * KV_HEADS + kv) * 4u + (p & 3u)) * 2u; }  // floats: {key, value}
+inline ulong pool_at(uint blk) { return ulong(blk) * IDX_DIM; }  // halves
+inline ulong raw_at(uint p) { return (p % RING) * IDX_DIM; }  // floats
+
+// Block scores: a row's `block_score` is a run of score_stride halves (whole words of a bitmap of blocks).
+inline uint score_stride(uint max_seq) { return (max_seq + 127u) / 128u * 32u; }
+
+// A block's score for a row.
+inline half idx_block_score(device const half* q, float4 key, uint lane) {
+    float h[4];
+    for (uint i = 0u; i < 4u; ++i) {
+        const float4 x = float4(reinterpret_cast<device const half4*>(q + i * IDX_DIM)[lane]);
+        float p = x.x * key.x + x.y * key.y + x.z * key.z + x.w * key.w;
+        for (uint m = 16u; m; m >>= 1) p += simd_shuffle_xor(p, m);
+        h[i] = fmax(p, 0.0f);
+    }
+    return half((h[0] + h[1]) + (h[2] + h[3]));
+}
+
+// The KEPT best of a row's `visible` blocks, by a threadgroup of SELECT_THREADS.
+#define SELECT_THREADS 1024u
+struct SelectStage {
+    atomic_uint hist[2048];
+    uint sums[32];
+    uint cut, need;  // the score of the last block kept, how many at that score
+    uint flag;  // idx_select
+};
+// The exact cut, from two histogram passes over the scores' bits (a score's bit 15 is zero).
+inline void find_cut(threadgroup SelectStage& st, device const ushort* keys, uint visible, uint lid) {
+    const uint lane = lid & 31u, wid = lid >> 5;
+    if (lid == 0u) { st.cut = 0u; st.need = KEPT; }
+    for (uint pass = 0u; pass < 2u; ++pass) {
+        for (uint i = lid; i < 2048u; i += SELECT_THREADS) atomic_store_explicit(&st.hist[i], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+        const uint fixed = st.cut;
+        for (uint i = lid; i < visible; i += SELECT_THREADS) {
+            const uint k = keys[i];
+            if (pass == 0u) atomic_fetch_add_explicit(&st.hist[k >> 4], 1u, memory_order_relaxed);
+            else if ((k >> 4) == (fixed >> 4)) atomic_fetch_add_explicit(&st.hist[k & 15u], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (wid == 0u) {  // lane l
+            uint s = 0u;
+            for (uint j = 0u; j < 64u; ++j) s += atomic_load_explicit(&st.hist[2047u - 64u * lane - j], memory_order_relaxed);
+            const uint incl = simd_prefix_inclusive_sum(s), need = st.need;
+            const uint l = simd_min(incl >= need ? lane : 32u);
+            if (lane == l) {
+                uint over = incl - s, bin = 0u;
+                for (uint j = 0u; j < 64u; ++j) {
+                    bin = 2047u - 64u * lane - j;
+                    const uint c = atomic_load_explicit(&st.hist[bin], memory_order_relaxed);
+                    if (over + c >= need) break;
+                    over += c;
+                }
+                st.cut = fixed | (bin << (pass == 0u ? 4u : 0u));
+                st.need = need - over;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+// The sum of `n` over the threads before this one; `total` over all.
+inline uint scan_select(uint n, threadgroup uint* sums, thread uint& total, uint lid) {
+    const uint lane = lid & 31u, wid = lid >> 5;
+    const uint before = simd_prefix_exclusive_sum(n);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane == 31u) sums[wid] = before + n;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint w = lane < SELECT_THREADS / 32u ? sums[lane] : 0u;
+    const uint wb = simd_prefix_exclusive_sum(w);
+    total = simd_sum(w);
+    return before + simd_shuffle(wb, wid);
+}
+inline void list_kept(threadgroup SelectStage& st, device const ushort* keys, uint visible, device uint* list, uint lid) {
+    const uint cut = st.cut, need = st.need;
+    uint tied = 0u, listed = 0u, total;
+    for (uint base = 0u; base < visible; base += 32u * SELECT_THREADS) {
+        const uint w = base / 32u + lid;
+        uint above = 0u, equal = 0u;
+        for (uint i = 0u; i < 32u; ++i) {
+            const uint b = 32u * w + i;
+            if (b >= visible) break;
+            const uint k = keys[b];
+            above |= uint(k > cut) << i;
+            equal |= uint(k == cut) << i;
+        }
+        const uint n = popcount(equal), at = tied + scan_select(n, st.sums, total, lid), room = need > at ? need - at : 0u;
+        tied += total;
+        for (uint i = room; i < n; ++i) equal &= ~(1u << (31u - clz(equal)));  // the lowest `room` of the ties stay
+        uint b = above | equal;
+        uint o = listed + scan_select(popcount(b), st.sums, total, lid);
+        listed += total;
+        while (b) { list[o++] = 32u * w + ctz(b); b &= b - 1u; }
+    }
+}

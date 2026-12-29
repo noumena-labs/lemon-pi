@@ -1,0 +1,205 @@
+// The prompt pass's mixture of experts on Apple10 matmul2d (`lanes.metalh`).
+//! plane pid: 4096 * 8 * 4 bytes
+//! plane pp: 4096 * 9 * 4 bytes
+//! plane pchosen: 256 * 256 * 4 bytes
+//! plane pplace: 256 * 4096 * 2 bytes
+//! plane plist: 256 * 4096 * 4 bytes unfilled
+//! plane poff: 257 * 4 bytes
+//! plane ptask: 1281 * 16 bytes
+//! plane pgx: 32800 * 2048 * 2 bytes unfilled
+//! plane pmid: 32800 * 512 * 2 bytes unfilled
+//! plane eo: 32768 * 2048 * 2 bytes unfilled
+//! plane pfo: 4096 * 2048 * 4 bytes unfilled
+//! plane pwork: 256 * 16 bytes
+#pragma once
+#include "prefill.metalh"
+#include "lanes.metalh"
+#include "engine_split.metalh"
+
+#define PN (8u * PT)
+#define GN 4u
+#define GB (8u * GN)  // a task's rows at most (32)
+#define MOE_THREADS 256u
+
+inline uint4 task_at(device const uint* ptask, uint i) { return reinterpret_cast<device const uint4*>(ptask)[i]; }
+
+// Routing (CUDA's pf_route): a simdgroup a row, lane l the experts 8 l .. 8 l + 7.
+inline void pf_route_row(device const float* z, uint r, device uint* pid, device float* pp, device uint* pchosen, uint lane) {
+    float v[8];
+    for (uint j = 0u; j < 8u; ++j) v[j] = z[8u * lane + j];
+    float top = 0.0f, w = 0.0f, total = 0.0f;
+    uint id = 0u;
+    for (uint k = 0u; k < EXPERTS_USED; ++k) {
+        float b = v[0];
+        for (uint j = 1u; j < 8u; ++j) b = fmax(b, v[j]);
+        const uint kb = as_type<uint>(b), key = simd_max(kb ^ (uint(int(kb) >> 31) | 0x80000000u));
+        const float m = as_type<float>((key & 0x80000000u) ? key ^ 0x80000000u : ~key);
+        const uint src = simd_min(b == m ? lane : 32u);
+        uint j0 = 8u;
+        for (uint j = 8u; j-- > 0u;) if (v[j] == m) j0 = j;
+        if (lane == src) v[j0] = -3.402823466e38f;
+        j0 = simd_shuffle(j0, ushort(src));
+        if (k == 0u) top = m;
+        const float e = fast::exp(m - top);
+        total += e;
+        if (lane == k) { w = e; id = 8u * src + j0; }
+    }
+    if (lane < EXPERTS_USED) {
+        atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(pchosen + id * (PT / 32u) + (r >> 5)), 1u << (r & 31u), memory_order_relaxed);
+        pid[r * EXPERTS_USED + lane] = id;
+        pp[r * EXPERT_SLOTS + lane] = w / total;
+    }
+    if (lane == EXPERTS_USED) pp[r * EXPERT_SLOTS + EXPERTS_USED] = sigmoidf(z[EXPERTS]);
+}
+
+// A task's n rows (n <= R) of gate tile t and up tile t + 16 on an R-row matmul2d tile.
+template <uint F, ushort R>
+inline void gu_rows(A10Mat<F> M, uint t, device half* x, uint n, uint at, uint lane, threadgroup const uchar* tab, device half* pmid) {
+    constexpr uint RG = R / 8u;
+    const uint r0 = l32_r0(lane), c0 = l32_c0(lane), c1 = c0 + 16u;
+    float4 g[2u * RG], u[2u * RG];
+    a10_matrix_dev<F, R>(M, t,       x, HIDDEN, (device const float*)nullptr, 0u, HIDDEN / 32u, lane, tab, g);
+    a10_matrix_dev<F, R>(M, t + 16u, x, HIDDEN, (device const float*)nullptr, 0u, HIDDEN / 32u, lane, tab, u);
+    for (uint rg = 0u; rg < RG; ++rg) {
+        const uint rr = rg * 8u + r0;
+        if (rr >= n) continue;
+        device half* dst = pmid + ulong(at + rr) * EXPERT_WIDTH + t * 32u;  // the downs' operand: X order
+        for (uint i = 0u; i < 4u; ++i) {
+            dst[l32_x(c0) + i] = half(silu(g[2u * rg][i])      * u[2u * rg][i]);
+            dst[l32_x(c1) + i] = half(silu(g[2u * rg + 1u][i]) * u[2u * rg + 1u][i]);
+        }
+    }
+}
+// A tail of N rows, N up to 4: its rows alone, no tile.
+template <uint F, uint N>
+inline void gu_few(A10Mat<F> M, uint t, device const half* x, uint at, uint lane, threadgroup const uchar* tab, device half* pmid) {
+    device const half* xs[N];
+    for (uint n = 0u; n < N; ++n) xs[n] = x + n * HIDDEN;
+    const uint quarter = (lane & 1u) | ((lane >> 2u) & 2u), col = l32_x(l32_n0(lane) + 8u * quarter);
+    float4 g[N], u[N];
+    a9_rows<F, N>(M, t,       xs, 0u, HIDDEN / 32u, lane, tab, g);
+    a9_rows<F, N>(M, t + 16u, xs, 0u, HIDDEN / 32u, lane, tab, u);
+    for (uint n = 0u; n < N; ++n) pmid[ulong(at + n) * EXPERT_WIDTH + t * 32u + col] = half(silu(g[n][quarter]) * u[n][quarter]);
+}
+// Gate/up on matmul2d: 2 TGs per task, 256 threads.
+template <uint F>
+inline void expert_gu(threadgroup A10Tab<A10<F>::TAB>& tab, device const uint* ptask, device const half* pgx,
+                      device const uchar* w, device half* pmid, uint tg, uint lid) {
+    const uint task = tg >> 1u, half_id = tg & 1u;
+    if (task >= ptask[0]) return;
+    const uint4 job = task_at(ptask, task + 1u);
+    const uint e = job.x, n = job.z, at = job.w;
+    const uint lane = lid & 31u, sid = lid >> 5u;
+    const uint t = half_id * 8u + sid;
+
+    A10<F>::table(tab.ptr(), lid, MOE_THREADS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong exp_bytes = A10Mat<F>(w, 2u * EXPERT_WIDTH, HIDDEN).bytes();
+    const A10Mat<F> M(w + ulong(e) * exp_bytes, 2u * EXPERT_WIDTH, HIDDEN);
+    device half* x = const_cast<device half*>(pgx + ulong(at) * HIDDEN);
+    if (n == 1u) gu_few<F, 1>(M, t, x, at, lane, tab.ptr(), pmid);
+    else if (n == 2u) gu_few<F, 2>(M, t, x, at, lane, tab.ptr(), pmid);
+    else if (n == 3u) gu_few<F, 3>(M, t, x, at, lane, tab.ptr(), pmid);
+    else if (n == 4u) gu_few<F, 4>(M, t, x, at, lane, tab.ptr(), pmid);
+    else if (n <= 8u) gu_rows<F, 8>(M, t, x, n, at, lane, tab.ptr(), pmid);
+    else if (n <= 16u) gu_rows<F, 16>(M, t, x, n, at, lane, tab.ptr(), pmid);
+    else gu_rows<F, GB>(M, t, x, n, at, lane, tab.ptr(), pmid);
+}
+
+template <uint F, ushort R>
+inline void down_rows(A10Mat<F> M, uint t0, device half* x, uint n, uint at, uint lane, threadgroup const uchar* tab, device half* eo) {
+    constexpr uint RG = R / 8u;
+    const uint r0 = l32_r0(lane), c0 = l32_c0(lane), c1 = c0 + 16u;
+    for (uint k = 0u; k < 4u; ++k) {
+        const uint t = t0 + k;
+        float4 o[2u * RG];
+        a10_matrix_dev<F, R>(M, t, x, EXPERT_WIDTH, (device const float*)nullptr, 0u, EXPERT_WIDTH / 32u, lane, tab, o);
+        for (uint rg = 0u; rg < RG; ++rg) {
+            const uint rr = rg * 8u + r0;
+            if (rr >= n) continue;
+            device half* dst = eo + ulong(at + rr) * HIDDEN + t * 32u;
+            for (uint i = 0u; i < 4u; ++i) { dst[c0 + i] = half(o[2u * rg][i]); dst[c1 + i] = half(o[2u * rg + 1u][i]); }
+        }
+    }
+}
+template <uint F, uint N>
+inline void down_few(A10Mat<F> M, uint t0, device const half* x, uint at, uint lane, threadgroup const uchar* tab, device half* eo) {
+    device const half* xs[N];
+    for (uint n = 0u; n < N; ++n) xs[n] = x + n * EXPERT_WIDTH;
+    const uint quarter = (lane & 1u) | ((lane >> 2u) & 2u), col = l32_n0(lane) + 8u * quarter;
+    for (uint t = t0; t < t0 + 4u; ++t) {
+        float4 o[N];
+        a9_rows<F, N>(M, t, xs, 0u, EXPERT_WIDTH / 32u, lane, tab, o);
+        for (uint n = 0u; n < N; ++n) eo[ulong(at + n) * HIDDEN + t * 32u + col] = half(o[n][quarter]);
+    }
+}
+// Down on matmul2d: 2 TGs per task, 256 threads.
+template <uint F>
+inline void expert_down(threadgroup A10Tab<A10<F>::TAB>& tab, device const uint* ptask, device const half* pmid,
+                        device const uchar* w, device half* eo, uint tg, uint lid) {
+    const uint task = tg >> 1u, half_id = tg & 1u;
+    if (task >= ptask[0]) return;
+    const uint4 job = task_at(ptask, task + 1u);
+    const uint e = job.x, n = job.z, at = job.w;
+    const uint lane = lid & 31u, sid = lid >> 5u;
+
+    A10<F>::table(tab.ptr(), lid, MOE_THREADS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const ulong exp_bytes = A10Mat<F>(w, HIDDEN, EXPERT_WIDTH).bytes();
+    const A10Mat<F> M(w + ulong(e) * exp_bytes, HIDDEN, EXPERT_WIDTH);
+    device half* x = const_cast<device half*>(pmid + ulong(at) * EXPERT_WIDTH);
+
+    if (n == 1u) down_few<F, 1>(M, half_id * 32u + sid * 4u, x, at, lane, tab.ptr(), eo);
+    else if (n == 2u) down_few<F, 2>(M, half_id * 32u + sid * 4u, x, at, lane, tab.ptr(), eo);
+    else if (n == 3u) down_few<F, 3>(M, half_id * 32u + sid * 4u, x, at, lane, tab.ptr(), eo);
+    else if (n == 4u) down_few<F, 4>(M, half_id * 32u + sid * 4u, x, at, lane, tab.ptr(), eo);
+    else if (n <= 8u) down_rows<F, 8>(M, half_id * 32u + sid * 4u, x, n, at, lane, tab.ptr(), eo);
+    else if (n <= 16u) down_rows<F, 16>(M, half_id * 32u + sid * 4u, x, n, at, lane, tab.ptr(), eo);
+    else down_rows<F, GB>(M, half_id * 32u + sid * 4u, x, n, at, lane, tab.ptr(), eo);
+}
+
+// The FFN's output (CUDA's ExpertOut).
+struct ExpertOut {
+    device const uint* pid;
+    device const ushort* pplace;
+    device const float* pp;
+    device const uint* poff;
+    device const half* eo;
+    float4 value(uint r, uint i, float4 a_sh) const {
+        float4 o = float4(0.0f);
+        for (uint j = 0u; j < EXPERTS_USED; ++j) {
+            const uint id = pid[r * EXPERTS_USED + j];
+            const float4 a = half4_at(eo + ulong(poff[id] + uint(pplace[ulong(id) * PT + r])) * HIDDEN + i);
+            const float p = pp[r * EXPERT_SLOTS + j];
+            o.x += p * a.x; o.y += p * a.y; o.z += p * a.z; o.w += p * a.w;
+        }
+        const float p = pp[r * EXPERT_SLOTS + EXPERTS_USED];
+        o.x += p * a_sh.x; o.y += p * a_sh.y; o.z += p * a_sh.z; o.w += p * a_sh.w;
+        return o;
+    }
+};
+// The same where the Neural Engine computed the first rows of some experts' lists.
+struct ExpertOutSplit {
+    device const uint* pid;
+    device const ushort* pplace;
+    device const float* pp;
+    device const uint4* pwork;
+    device const half* eo;
+    device const half* pey;
+    float4 value(uint r, uint i, float4 a_sh) const {
+        float4 o = pp[r * EXPERT_SLOTS + EXPERTS_USED] * a_sh;
+        for (uint j = 0u; j < EXPERTS_USED; ++j) {
+            const uint id = pid[r * EXPERTS_USED + j], at = pplace[ulong(id) * PT + r];
+            const uint4 work = pwork[id];
+            o += pp[r * EXPERT_SLOTS + j] * half4_at((at < work.x ? pey + ulong(work.y + at) * HIDDEN : eo + ulong(work.z + at - work.x) * HIDDEN) + i);
+        }
+        return o;
+    }
+};
+// res_down's view of `pfo`.
+struct FfnOut {
+    device const float* pfo;
+    float4 value(uint r, uint i) const { return *reinterpret_cast<device const float4*>(pfo + ulong(r) * HIDDEN + i); }
+};
