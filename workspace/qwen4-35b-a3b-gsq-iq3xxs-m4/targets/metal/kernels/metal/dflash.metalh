@@ -1,0 +1,255 @@
+// The output head and the DFlash2 block drafter on Metal: what head.metal and dflash.metal share.
+#pragma once
+#include "qwen4.metalh"
+#include "lanes.metalh"
+#include "tree.metalh"
+
+// The head
+#define VOCAB 248320u
+#define VOCAB_TILES (VOCAB / 16u)
+#define Q6K_ROW (8u * 210u)  // bytes of an output row: eight Q6_K superblocks
+#define DF_DRAFT_ROWS 98304u
+#define ADDED_TOKENS_BASE 248044u
+#define DF_WIDE_STEPS 4u
+#define OUT_WARPS_V 10u  // simdgroups a head threadgroup (320 threads)
+
+// A row's best id in one order-free maximum.
+inline ulong rank_key(float v, uint id) {
+    const uint x = as_type<uint>(v);
+    return (ulong(x ^ ((x >> 31) ? 0xffffffffu : 0x80000000u)) << 32) | ulong(~id);
+}
+inline uint rank_id(ulong k) { return ~uint(k); }
+inline float rank_logit(ulong k) { const uint v = uint(k >> 32); return as_type<float>((v & 0x80000000u) ? v ^ 0x80000000u : ~v); }
+inline ulong shfl_xor64(ulong v, ushort m) {
+    uint2 x = as_type<uint2>(v);
+    x.x = simd_shuffle_xor(x.x, m); x.y = simd_shuffle_xor(x.y, m);
+    return as_type<ulong>(x);
+}
+inline ulong simd_max64(ulong k) {
+    for (ushort x = 1u; x < 32u; x <<= 1) { const ulong y = shfl_xor64(k, x); k = y > k ? y : k; }
+    return k;
+}
+
+// The drafter
+#define DF_ROWS 8u
+#define DF_DYN 512u  // a row's kernel: side * 256 + tap * 128 + channel / 16
+#define DF_MASK 248077u
+#define DF_RING 2048u
+#define DF_WINDOW (DF_RING - ROWS)
+#define DF_HEADS 16u
+#define DF_DIM 128u
+#define DF_TOP 16u
+#define DF_MASKED (-1e30f)
+#define Q40_BLOCK 18u
+// The drafter's block is DF_ROWS (the anchor and seven positions).
+static_assert(DF_ROWS <= ROWS, "a verified step holds the drafter's block");
+// The drafter's rows of a step.
+#define TREE_ROWS 8u
+static_assert(TREE_ROWS <= ROWS, "a tree's node is a verified row");
+
+#define DF_CAL_PRIOR 4.0f
+#define DF_CAL_Z 1.0f
+inline float df_cal_log(float right, float sum) {
+    if (right + DF_CAL_Z * sqrt(max(right, 1.0f)) >= sum) return 0.0f;
+    return min(log((right + DF_CAL_PRIOR) / (sum + DF_CAL_PRIOR)), 0.0f);
+}
+
+inline float df_inv(device const float* ss, uint r) { return part_irms<HIDDEN_BLOCKS>(ss + r * HIDDEN_BLOCKS); }
+
+// Drafter fire-and-forget 2-limb fixed point.
+#define DF_FIX24 16777216.0f
+inline void df_fix_add(device long* p, float v) {
+    const long x = long(rint(v * DF_FIX24));
+    const uint lo = uint(x) & 0x03ffffffu;
+    const int hi = int((x - long(lo)) >> 26);
+    if (lo) atomic_fetch_add_explicit(reinterpret_cast<device atomic_uint*>(p), lo, memory_order_relaxed);
+    if (hi) atomic_fetch_add_explicit(reinterpret_cast<device atomic_int*>(p) + 1, hi, memory_order_relaxed);
+}
+inline float df_fix_get(long v) {
+    const uint lo = uint(ulong(v));
+    const int h = int(uint(ulong(v) >> 32)) + int(lo >> 26u);
+    const uint l = lo & 0x03ffffffu;
+    const bool neg = h < 0;
+    const uint H = neg ? (l != 0u ? uint(~h) : 0u - uint(h)) : uint(h);
+    const uint L = neg && l != 0u ? (1u << 26u) - l : l;
+    const uint n = 32u - clz(H);  // H's bit length
+    float m;
+    if (n <= 6u) {
+        m = float((H << 26u) | L);
+    } else {
+        const uint s = n - 6u;  // 1 .. 26: |X| >> s has 32 bits
+        const uint w = (H << (26u - s)) | (L >> s) | ((L & ((1u << s) - 1u)) != 0u ? 1u : 0u);
+        m = float(w) * float(1u << s);
+    }
+    return (neg ? -m : m) * (1.0f / DF_FIX24);
+}
+
+// The block's input rows.
+inline half4 df_stage_quad(device const float* h, device const ushort* norm, device const ushort* base, device const long* dyn,
+                           thread const float (&irms)[DF_ROWS], uint i) {
+    const uint r = i / (HIDDEN / 4u), w = i % (HIDDEN / 4u), g = w >> 2, c = 4u * w;
+    const float inv = irms[r], prev = r ? irms[r - 1u] : 0.0f;
+    const float k0 = df_fix_get(dyn[r * DF_DYN + g]) * inv, k1 = df_fix_get(dyn[r * DF_DYN + DF_DYN / 4u + g]) * inv;
+    const float4 v = reinterpret_cast<device const float4*>(h)[i];
+    const float4 q = reinterpret_cast<device const float4*>(h)[r ? i - HIDDEN / 4u : i];
+    float4 o;
+    for (uint e = 0u; e < 4u; ++e) {
+        const float m = bf16f(norm[c + e]), c0 = bf16f(base[c + e]), c1 = bf16f(base[HIDDEN + c + e]);
+        o[e] = m * ((c0 + k0) * v[e] * inv + (c1 + k1) * q[e] * prev);
+    }
+    return half4(o);
+}
+// Row r into device memory, once for the next launch.
+inline void df_stage_row(device half* x, device const float* h, device const ushort* norm, device const ushort* base,
+                         device const long* dyn, device const float* ss, threadgroup float* inv, uint r, uint lid) {
+    if (lid < 2u) inv[lid] = lid == 0u ? df_inv(ss, r) : (r ? df_inv(ss, r - 1u) : 0.0f);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float irms[DF_ROWS];
+    for (uint k = 0u; k < DF_ROWS; ++k) irms[k] = 0.0f;
+    irms[r] = inv[0];
+    if (r) irms[r - 1u] = inv[1];
+    for (uint w = lid; w < HIDDEN / 4u; w += 256u) {
+        const uint i = r * (HIDDEN / 4u) + w;
+        reinterpret_cast<device half4*>(x)[i] = df_stage_quad(h, norm, base, dyn, irms, i);
+    }
+}
+
+// What a writer of h leaves behind (df_write).
+struct DfRows {
+    float v[DF_ROWS][HIDDEN_BLOCK];
+    bfloat x_bf[DF_ROWS][HIDDEN_BLOCK];
+    float inv[DF_ROWS];
+};
+template <uint OUT>
+inline void df_write(threadgroup DfRows& st, uint hb, device const ushort* norm, device const ushort* project, device long* dyn,
+                     device float* ss, device uint* amax, uint lid, uint threads) {
+    const uint lane = lid & 31u, wid = lid >> 5u, nsg = threads >> 5u;
+    const float n = bf16f(norm[hb * HIDDEN_BLOCK + lane]);
+    for (uint r = wid; r < DF_ROWS; r += nsg) {
+        const float v = st.v[r][lane], x = v * n;
+        st.x_bf[r][lane] = bfloat(x);
+        float sq = v * v, a = fabs(x);
+        for (ushort k = 16u; k; k >>= 1) { sq += simd_shuffle_xor(sq, k); a = fmax(a, simd_shuffle_xor(a, k)); }
+        if (lane == 0u) { ss[r * HIDDEN_BLOCKS + hb] = sq; if (amax) amax_put(amax + r * 8u + (hb >> 3), a); }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // Apple9: the native tile on the float MMA, natural order (lanes.metalh `a9_block_bf`).
+    device const bfloat* pw = reinterpret_cast<device const bfloat*>(project);
+    auto x4 = [&](uint r, uint k) { return float4(*reinterpret_cast<threadgroup const bfloat4*>(&st.x_bf[r][k])); };
+    const uint r0 = l32_r0(lane), c0 = l32_c0(lane), c1 = c0 + 16u;
+    for (uint ti = wid; ti < OUT / 32u; ti += nsg) {
+        const uint t = (ti + hb * 3u) % (OUT / 32u);
+        float2 sum[4][1];
+        a9_zero<1u>(sum);
+        a9_block_bf<1u>(sum, pw + ulong(t * 32u) * HIDDEN + hb * 32u, HIDDEN, x4, lane);
+        const float4 o0 = a9_quad<1u>(sum, lane, 0u, 0u), o1 = a9_quad<1u>(sum, lane, 0u, 1u);
+        for (uint e = 0u; e < 4u; ++e) {
+            df_fix_add(dyn + r0 * DF_DYN + t * 32u + c0 + e, o0[e]);
+            df_fix_add(dyn + r0 * DF_DYN + t * 32u + c1 + e, o1[e]);
+        }
+    }
+}
+// The block's output through the second convolution and into h.
+inline void df_residual(threadgroup DfRows& st, threadgroup const float (*out)[HIDDEN_BLOCK], uint hb, device float* h, device const ushort* base,
+                        device const long* dyn, device const float* ss, uint lid, uint threads) {
+    const uint lane = lid & 31u, wid = lid >> 5, c = hb * HIDDEN_BLOCK + lane, g = c >> 4;
+    const float b0 = bf16f(base[2u * HIDDEN + c]), b1 = bf16f(base[3u * HIDDEN + c]);
+    if (lid < DF_ROWS) st.inv[lid] = df_inv(ss, lid);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint r = wid; r < DF_ROWS; r += threads / 32u) {
+        const float inv = st.inv[r], k0 = df_fix_get(dyn[r * DF_DYN + 256u + g]) * inv, k1 = df_fix_get(dyn[r * DF_DYN + 384u + g]) * inv;
+        const float v = h[r * HIDDEN + c] + (b0 + k0) * out[r][lane] + (r ? (b1 + k1) * out[r - 1u][lane] : 0.0f);
+        h[r * HIDDEN + c] = v;
+        st.v[r][lane] = v;
+    }
+}
+
+// 1e7^(-d / 64) as two floats: Metal has no double.
+constant float DF_FREQ_HI[64] = {1.0f, 0.7773650288581848f, 0.6042963862419128f, 0.46975886821746826f, 0.3651741147041321f, 0.283873587846756f, 0.22067341208457947f, 0.17154379189014435f, 0.1333521455526352f, 0.10366329550743103f, 0.08058422058820724f, 0.06264335662126541f, 0.04869675263762474f, 0.037855152040719986f, 0.029427271336317062f, 0.02287573181092739f, 0.017782794311642647f, 0.01382372248917818f, 0.010746078565716743f, 0.008353625424206257f, 0.006493816152215004f, 0.005048065911978483f, 0.003924189601093531f, 0.0030505280010402203f, 0.0023713738191872835f, 0.001843423000536859f, 0.0014330125413835049f, 0.0011139739071950316f, 0.0008659643353894353f, 0.0006731703761033714f, 0.0005232990952208638f, 0.00040679442463442683f, 0.0003162277571391314f, 0.00024582439800724387f, 0.00019109529966954142f, 0.00014855079643893987f, 0.00011547820031410083f, 8.976871322374791e-05f, 6.978306191740558e-05f, 5.4246909712674096e-05f, 4.2169649532297626e-05f, 3.278121221228503e-05f, 2.5482968339929357e-05f, 1.9809567675110884e-05f, 1.539926597615704e-05f, 1.197085020976374e-05f, 9.305720595875755e-06f, 7.233941687445622e-06f, 5.62341347176698e-06f, 4.371444902062649e-06f, 3.398208264115965e-06f, 2.641648279677611e-06f, 2.053525122391875e-06f, 1.5963385067152558e-06f, 1.2409377632138785e-06f, 9.646615808378556e-07f, 7.498941840822226e-07f, 5.829415385960601e-07f, 4.531583499556291e-07f, 3.522694669300108e-07f, 2.7384197665014653e-07f, 2.1287516460688494e-07f, 1.6548170833630138e-07f, 1.286396980049176e-07f};
+constant float DF_FREQ_LO[64] = {0.0f, 1.3805909748754175e-09f, 3.99622024360724e-09f, 1.3453180791600516e-08f, 1.2550705363878478e-08f, 8.62911964105706e-09f, -5.176120421168662e-09f, -2.2558563905761275e-09f, -2.3363027068512565e-09f, -2.6636612915353908e-09f, -1.8120590583592389e-09f, -2.9555768943367866e-09f, -1.2103842927935204e-10f, 4.5186632213756184e-10f, 4.2577574799196327e-10f, 1.9225657177379674e-10f, -2.112534175369163e-10f, -2.1559917739999435e-10f, -2.825035760878336e-10f, 4.5372004764399065e-11f, 1.635471064131977e-10f, -1.9531101735914547e-10f, 1.5739100300837805e-10f, -1.1077319617136538e-10f, -1.1352562639954655e-10f, -8.127748474251462e-12f, 2.885345781744597e-11f, -4.720022983573102e-11f, -1.2029369687860392e-11f, 6.3111269682503135e-12f, 1.9460631023315855e-11f, 7.473878287089786e-12f, 8.877706729470969e-12f, 8.884775727635574e-12f, -2.172497425012576e-12f, 5.278337662784072e-12f, -1.8451551050957526e-12f, 2.0983513321012892e-14f, -3.431418994434554e-12f, -3.4256083213113353e-13f, 8.105606030123225e-13f, -6.983504486496317e-13f, -8.60135909979548e-13f, 1.1039250297304598e-13f, -7.155621039277305e-13f, 9.519356060794931e-14f, -1.865787662173532e-13f, -6.007887465514852e-14f, -2.198634883095879e-13f, -8.94515581398303e-14f, 6.482659596846255e-14f, 4.070848137207282e-14f, -9.593472798932398e-14f, 3.7572687474306254e-14f, -2.462158970968826e-15f, 3.90733452537706e-14f, 2.5250233422701406e-14f, -3.882452593738286e-15f, 1.3804452542274127e-14f, -1.7827006926587115e-15f, -1.322371066001058e-14f, 1.572752353495182e-15f, 1.658016807548168e-15f, -3.5112200758133545e-15f};
+// Pair (d, d + 64) of a head at a position: theta 1e7 over the head's 128 dims.
+inline void df_rope(uint at, uint d, thread float& a, thread float& b) {
+    const float t = float(at);
+    const float p = t * DF_FREQ_HI[d], e = fma(t, DF_FREQ_HI[d], -p) + t * DF_FREQ_LO[d];
+    const float n = rint(p * 0.15915494309189535f);
+    float x = fma(-n, 6.2831854820251465f, p);  // exact: a multiple of 2^-21 under 4
+    x = fma(-n, -1.7484555314695172e-07f, x);
+    x = fma(-n, -7.1054274e-15f, x + e);
+    float c;
+    const float s = precise::sincos(x, c);
+    const float y = a * c - b * s;
+    b = a * s + b * c;
+    a = y;
+}
+
+// Shared 32 KiB threadgroup scratchpad for df_qkv / pf_df_kv.
+union DfQkvTg {
+    half x[DF_ROWS * HIDDEN];
+    struct {
+        float part[2][4][DF_ROWS][32];
+        float out[DF_DIM][DF_ROWS];
+        float inv_s[DF_ROWS];
+        float row_sq[DF_ROWS];
+    } s;
+};
+
+// The drafter's context keys and values.
+inline void df_context_kv(device const float* c, thread const uint (&row)[DF_ROWS], uint n, uint p0, uint u,
+                          device const uchar* df_qkv_proj, device const ushort* df_k_norm, device const ushort* df_context_norm,
+                          device half* df_k, device half* df_v, threadgroup DfQkvTg& sm, uint lid) {
+    const uint unit = u - 4u, kv = unit & 1u, lane = lid & 31u, sid = lid >> 5u;
+    const bool key = ((u - 16u) & 2u) == 0u;
+    for (uint i = lid; i < DF_ROWS * (HIDDEN / 4u); i += 256u) {
+        const uint r = i / (HIDDEN / 4u), w = i % (HIDDEN / 4u);
+        const float4 x = reinterpret_cast<device const float4*>(c)[ulong(row[r]) * (HIDDEN / 4u) + w];
+        const float4 g = float4(bf16f(df_context_norm[4u * w]), bf16f(df_context_norm[4u * w + 1u]), bf16f(df_context_norm[4u * w + 2u]), bf16f(df_context_norm[4u * w + 3u]));
+        reinterpret_cast<threadgroup half4*>(sm.x)[i] = half4(x * g);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const A10Mat<FMT_Q40> M(df_qkv_proj, 2560u, HIDDEN);
+    const uint t_local = sid >> 1u, p = sid & 1u;
+    float4 o[2];
+    a10_matrix_tg<FMT_Q40, DF_ROWS>(M, unit * 4u + t_local, sm.x, HIDDEN, (device const float*)nullptr, p * 32u, (p + 1u) * 32u, lane, nullptr, o);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint r0 = l32_r0(lane), c0 = l32_c0(lane);
+    for (uint e = 0u; e < 4u; ++e) {
+        sm.s.part[p][t_local][r0][c0 + e] = o[0][e];
+        sm.s.part[p][t_local][r0][c0 + 16u + e] = o[1][e];
+    }
+    if (!key) {
+        float sq = 0.0f;
+        for (uint i = 0u; i < HIDDEN / 32u; ++i) { const float x = c[ulong(row[sid]) * HIDDEN + i * 32u + lane]; sq += x * x; }
+        for (ushort k = 16u; k; k >>= 1) sq += simd_shuffle_xor(sq, k);
+        if (lane == 0u) sm.s.row_sq[sid] = sq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lid; i < DF_DIM * DF_ROWS; i += 256u) {
+        const uint r = i / DF_DIM, d = i % DF_DIM;
+        sm.s.out[d][r] = sm.s.part[0][d >> 5u][r][d & 31u] + sm.s.part[1][d >> 5u][r][d & 31u];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid < DF_ROWS) {
+        const uint r = lid;
+        if (key) {
+            float v = 0.0f;
+            for (uint d = 0u; d < DF_DIM; ++d) v += sm.s.out[d][r] * sm.s.out[d][r];
+            sm.s.inv_s[r] = rsqrt(v * (1.0f / DF_DIM) + RMS_EPS);
+        } else {
+            sm.s.inv_s[r] = rsqrt(sm.s.row_sq[r] * (1.0f / HIDDEN) + RMS_EPS);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lid; i < DF_ROWS * 64u; i += 256u) {
+        const uint r = i / 64u, d0 = i % 64u, d1 = d0 + 64u, at = p0 + r;
+        if (r >= n) continue;
+        float va = sm.s.out[d0][r], vb = sm.s.out[d1][r];
+        if (key) {
+            const float inv = sm.s.inv_s[r];
+            va *= inv * bf16f(df_k_norm[d0]); vb *= inv * bf16f(df_k_norm[d1]);
+            df_rope(at, d0, va, vb);
+        } else {
+            va *= sm.s.inv_s[r]; vb *= sm.s.inv_s[r];
+        }
+        for (uint e = 0u; e < 2u; ++e) (key ? df_k : df_v)[(ulong(kv) * DF_RING + at % DF_RING) * DF_DIM + (e ? d1 : d0)] = half(e ? vb : va);
+    }
+}

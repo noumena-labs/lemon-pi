@@ -1,0 +1,190 @@
+// The image tower
+//! plane v_x: 128 * 1152 * 4 bytes per 32 positions
+//! plane v_xn: 128 * 1152 * 2 bytes per 32 positions
+//! plane v_qkv_out: 128 * 3456 * 2 bytes per 32 positions
+//! plane v_a: 128 * 1152 * 2 bytes per 32 positions
+//! plane v_y: 128 * 1152 * 2 bytes per 32 positions
+//! plane v_ff: 128 * 4304 * 2 bytes per 32 positions
+//! plane v_px: 128 * 768 * 2 bytes per 32 positions
+//! plane image_output: 32 * 2048 * 2 bytes per 32 positions
+#pragma once
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+
+#define VE 1152u
+#define V_HEADS 16u
+#define V_DIM 72u
+#define V_FF 4304u
+#define V_ROWS 128u  // patches a threadgroup
+#define V_GRID 48u  // the learned positions' side
+#define V_OUT 128u  // outputs a threadgroup
+#define V_KC 32u  // k a stage
+#define V_KS 40u  // a staged row's halves (32 and 8 of padding)
+
+// v_layer: the matrices' offsets in halves, the floats' in floats after them.
+#define V_W_QKV 0u
+#define V_W_OUT (3456u * VE)
+#define V_W_UP (V_W_OUT + VE * VE)
+#define V_W_DOWN (V_W_UP + V_FF * VE)
+#define V_HALVES (V_W_DOWN + VE * V_FF)
+#define V_F_LN1 0u  // weight, bias
+#define V_F_QKV (2u * VE)
+#define V_F_OUT (V_F_QKV + 3456u)
+#define V_F_LN2 (V_F_OUT + VE)
+#define V_F_UP (V_F_LN2 + 2u * VE)
+#define V_F_DOWN (V_F_UP + V_FF)
+
+// A picture's shape, from its size in pixels (multiples of 32).
+struct VShape {
+    uint gh, gw, P, ST, M;
+    VShape(uint height, uint width) : gh(height / 16u), gw(width / 16u), P(gh * gw), ST((gh * gw + 127u) / 128u * 128u), M(gh * gw / 4u) {}
+};
+inline device const float* v_floats(device const ushort* w, uint halves) { return reinterpret_cast<device const float*>(w + halves); }
+inline half v_bf16_half(ushort b) { return half(as_type<float>(uint(b) << 16)); }
+// CUDA's v_gelu (tanh form).
+inline float v_gelu(float x) { return 0.5f * x * (1.0f + fast::tanh(clamp(0.79788456f * (x + 0.044715f * x * x * x), -10.0f, 10.0f))); }
+// The row and column of patch p: 2 x 2 squares in rows, a square's patches in rows.
+inline uint2 v_place(uint p, uint grid_w) {
+    const uint sq = p >> 2, w2 = grid_w >> 1;
+    return uint2((sq / w2) * 2u + ((p >> 1) & 1u), (sq % w2) * 2u + (p & 1u));
+}
+
+#define V_PLAIN 0u
+#define V_GELU 1u
+#define V_QKV 2u
+// The weight row an output reads.
+template<uint MODE> inline uint v_row(uint o) {
+    if (MODE != V_QKV || o >= 2u * VE) return o;
+    const uint w = o % VE, d = w % V_DIM;
+    return (o / VE) * VE + (w / V_DIM) * V_DIM + (d >> 1) + 36u * (d & 1u);
+}
+
+// Eight consecutive weights of a row as halves.
+struct WBf16 {  // the source's BF16 rows of `in`
+    device const ushort* w;
+    uint in;
+    void load8(uint row, uint k, threadgroup half* d) const {
+        const uint4 u = *reinterpret_cast<device const uint4*>(w + ulong(row) * in + k);
+        const uint q[4] = {u.x, u.y, u.z, u.w};
+        for (uint i = 0u; i < 4u; i++) { d[2u * i] = half(as_type<float>(q[i] << 16)); d[2u * i + 1u] = half(as_type<float>(q[i] & 0xffff0000u)); }
+    }
+};
+struct WPatch {
+    device const float* w;
+    void load8(uint row, uint k, threadgroup half* d) const {
+        device const float4* a = reinterpret_cast<device const float4*>(w + row * 768u + k);
+        device const float4* b = reinterpret_cast<device const float4*>(w + VE * 768u + row * 768u + k);
+        const float4 a0 = a[0], a1 = a[1], b0 = b[0], b1 = b[1];
+        d[0] = half(a0.x + b0.x); d[1] = half(a0.y + b0.y); d[2] = half(a0.z + b0.z); d[3] = half(a0.w + b0.w);
+        d[4] = half(a1.x + b1.x); d[5] = half(a1.y + b1.y); d[6] = half(a1.z + b1.z); d[7] = half(a1.w + b1.w);
+    }
+};
+
+// Threadgroup memory of v_dense: the stage of 128 patches and 128 weight rows by 32 k (20 KB).
+struct VDenseStage { half x[V_ROWS * V_KS]; half w[V_OUT * V_KS]; };
+
+// Y = act(W x + b) for `rows` patches.
+template<uint IN, uint OUT, uint MODE, class W>
+inline void v_dense(threadgroup VDenseStage& st, device const half* x, const W w, device const float* bias, device half* y, uint rows, uint grid_w,
+                    uint stride, uint tg, uint lid) {
+    constexpr uint STEPS = (IN + V_KC - 1u) / V_KC;
+    const uint lane = lid & 31u, sg = lid >> 5, so = (sg & 3u) * 32u, sp = (sg >> 2) * 64u;
+    const uint tb = (rows + V_ROWS - 1u) / V_ROWS, p0 = (tg % tb) * V_ROWS, ob = tg / tb;
+    simdgroup_float8x8 c[8][4];
+    for (uint i = 0u; i < 8u; i++)
+        for (uint j = 0u; j < 4u; j++) c[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint s = 0u; s < STEPS; s++) {
+        const uint k0 = s * V_KC;
+        for (uint i = 0u; i < 2u; i++) {
+            const uint j = lid + i * 256u, r = j >> 2, kc = (j & 3u) * 8u, k = k0 + kc, p = p0 + r, o = ob * V_OUT + r;
+            threadgroup uint4* xs = reinterpret_cast<threadgroup uint4*>(st.x + r * V_KS + kc);
+            *xs = p < rows && k < IN ? *reinterpret_cast<device const uint4*>(x + ulong(p) * IN + k) : uint4(0u);
+            if (o < OUT && k < IN) w.load8(v_row<MODE>(o), k, st.w + r * V_KS + kc);
+            else *reinterpret_cast<threadgroup uint4*>(st.w + r * V_KS + kc) = uint4(0u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0u; kk < V_KC; kk += 8u) {
+            simdgroup_half8x8 b[4];
+            for (uint j = 0u; j < 4u; j++) simdgroup_load(b[j], st.w + (so + 8u * j) * V_KS + kk, V_KS, ulong2(0, 0), true);
+            for (uint i = 0u; i < 8u; i++) {
+                simdgroup_half8x8 a;
+                simdgroup_load(a, st.x + (sp + 8u * i) * V_KS + kk, V_KS);
+                for (uint j = 0u; j < 4u; j++) simdgroup_multiply_accumulate(c[i][j], a, b[j], c[i][j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    threadgroup float* sc = reinterpret_cast<threadgroup float*>(&st) + sg * 256u;  // [8 patches][32 outputs]
+    const uint pr = lane >> 2, oc = (lane & 3u) * 8u, o0 = ob * V_OUT + so + oc;
+    for (uint i = 0u; i < 8u; i++) {
+        for (uint j = 0u; j < 4u; j++) simdgroup_store(c[i][j], sc + 8u * j, 32u);
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const uint p = p0 + sp + 8u * i + pr;
+        if (p < rows && o0 < OUT) {
+            float v[8];
+            for (uint e = 0u; e < 8u; e++) {
+                v[e] = sc[pr * 32u + oc + e] + bias[v_row<MODE>(o0 + e)];
+                if (MODE == V_GELU) v[e] = v_gelu(v[e]);
+            }
+            if (MODE == V_QKV) {
+                const uint sec = o0 / VE, wv = o0 % VE, head = wv / V_DIM, d0 = wv % V_DIM;
+                device half* dst = y + (ulong(sec * V_HEADS + head) * stride + p) * V_DIM;
+                if (sec < 2u) {  // four rotated pairs: dims j .. j + 3 and j + 36 .. j + 39
+                    const uint j0 = d0 >> 1;
+                    const uint2 at = v_place(p, grid_w);
+                    for (uint t = 0u; t < 4u; t++) {
+                        const uint d = j0 + t;
+                        float cs;
+                        const float sn = precise::sincos(float(d < 18u ? at.x : at.y) * fast::exp(float(d % 18u) * -0.5116855762f), cs);  // ln(1e4) / 18
+                        const float u = v[2u * t], q = v[2u * t + 1u];
+                        v[2u * t] = u * cs - q * sn;
+                        v[2u * t + 1u] = q * cs + u * sn;
+                    }
+                    *reinterpret_cast<device half4*>(dst + j0) = half4(half(v[0]), half(v[2]), half(v[4]), half(v[6]));
+                    *reinterpret_cast<device half4*>(dst + j0 + 36u) = half4(half(v[1]), half(v[3]), half(v[5]), half(v[7]));
+                } else {
+                    *reinterpret_cast<device half4*>(dst + d0) = half4(half(v[0]), half(v[1]), half(v[2]), half(v[3]));
+                    *reinterpret_cast<device half4*>(dst + d0 + 4u) = half4(half(v[4]), half(v[5]), half(v[6]), half(v[7]));
+                }
+            } else {
+                device half* dst = y + ulong(p) * OUT + o0;
+                *reinterpret_cast<device half4*>(dst) = half4(half(v[0]), half(v[1]), half(v[2]), half(v[3]));
+                *reinterpret_cast<device half4*>(dst + 4u) = half4(half(v[4]), half(v[5]), half(v[6]), half(v[7]));
+            }
+        }
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+// X += y (the block before), then its layer norm as halves.
+inline void v_norm(device const half* y, device const float* ln, device float* x, device half* xn, uint rows, uint tg, uint lid) {
+    const uint lane = lid & 31u, p = tg * 8u + (lid >> 5);
+    if (p >= rows) return;
+    float v[36], sum = 0.0f, sq = 0.0f;
+    for (uint i = 0u; i < 9u; i++) {
+        const uint e = (i * 32u + lane) * 4u;
+        float4 a = float4(*reinterpret_cast<device const half4*>(y + ulong(p) * VE + e));
+        device float4* xp = reinterpret_cast<device float4*>(x + ulong(p) * VE + e);
+        const float4 q = *xp;
+        a.x += q.x; a.y += q.y; a.z += q.z; a.w += q.w;
+        *xp = a;
+        v[4u * i] = a.x; v[4u * i + 1u] = a.y; v[4u * i + 2u] = a.z; v[4u * i + 3u] = a.w;
+        sum += a.x + a.y + a.z + a.w;
+    }
+    for (uint k = 16u; k; k >>= 1) sum += simd_shuffle_xor(sum, ushort(k));
+    const float mean = sum * (1.0f / VE);
+    for (uint i = 0u; i < 36u; i++) { v[i] -= mean; sq += v[i] * v[i]; }
+    for (uint k = 16u; k; k >>= 1) sq += simd_shuffle_xor(sq, ushort(k));
+    const float inv = rsqrt(sq * (1.0f / VE) + 1e-6f);
+    for (uint i = 0u; i < 9u; i++) {
+        const uint e = (i * 32u + lane) * 4u;
+        const float4 w = *reinterpret_cast<device const float4*>(ln + e), b = *reinterpret_cast<device const float4*>(ln + VE + e);
+        *reinterpret_cast<device half4*>(xn + ulong(p) * VE + e) =
+            half4(half(v[4u * i] * inv * w.x + b.x), half(v[4u * i + 1u] * inv * w.y + b.y), half(v[4u * i + 2u] * inv * w.z + b.z), half(v[4u * i + 3u] * inv * w.w + b.w));
+    }
+}
+
+// v_attn's threadgroup memory
+#define V_KEYS 32u
+struct VAttnStage { half k[V_KEYS * V_DIM]; half v[V_KEYS * V_DIM]; float s[8][16 * V_KEYS]; float d[8][2 * 64]; };

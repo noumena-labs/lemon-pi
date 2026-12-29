@@ -1,0 +1,331 @@
+// The hierarchical sparse-attention indexer.
+
+constant uint ZHA_C = 64u;  // keys a leaf, children a level-2 node
+constant uint ZHA_R = 16u;
+constant uint ZHA_RP = 4u;
+constant uint ZHA_Q = MTP_ROWS * GROUP_SIZE;  // routed queries a KV head a cycle: 16 verifier rows x 6 heads
+constant uint ZHA_SEL_HEAD = 32u;
+constant uint ZHA_MAX_LEAVES = 4096u;  // 262,144 keys
+constant uint ZHA_TG = 6144u;
+// zha_sel's header words.
+constant uint ZHA_H_COUNT = 0u;  // the list's length
+constant uint ZHA_H_ALL = 1u;
+constant uint ZHA_H_NC = 2u;
+constant uint ZHA_H_NCAND = 3u;  // level-1 candidates
+constant uint ZHA_H_N2C = 4u;  // complete level-2 nodes routed (0: one level)
+constant uint ZHA_H_PARENTS = 5u;  // level-2 nodes any query selected
+constant uint ZHA_H_ROUTED = 6u;  // routed chunks any query selected
+constant uint ZHA_H_QUERIES = 7u;  // routed queries (verifier rows x 6)
+constant uint ZHA_H_OWN2 = 8u;  // level-2 selections summed over the queries
+constant uint ZHA_H_OWN1 = 9u;  // level-1 selections summed over the queries
+constant uint ZHA_H_TICKET = 10u;  // zha_select's last-arriver counter (it resets it)
+
+inline uint zha_n1(uint max_seq) { return (max_seq + ZHA_C - 1u) / ZHA_C; }
+inline uint zha_n2(uint max_seq) { return (max_seq + ZHA_C * ZHA_C - 1u) / (ZHA_C * ZHA_C); }
+inline uint zha_sel_stride(uint max_seq) { return ZHA_SEL_HEAD + 2u * zha_n1(max_seq) + 2u + 2u * ZHA_Q + ZHA_MAX_LEAVES / 32u; }
+inline uint zha_list_at(uint max_seq) { return ZHA_SEL_HEAD; }
+inline uint zha_cand_at(uint max_seq) { return ZHA_SEL_HEAD + zha_n1(max_seq) + 2u; }
+inline uint zha_mask_at(uint max_seq) { return ZHA_SEL_HEAD + 2u * zha_n1(max_seq) + 2u; }
+inline uint zha_bits_at(uint max_seq) { return zha_mask_at(max_seq) + 2u * ZHA_Q; }
+
+constant uint ZHA_KB = ZHA_R * HEAD_DIM;  // a node's compressed-key bytes
+constant uint ZHA_KPB = ZHA_RP * HEAD_DIM;  // a node's plain keys' bytes
+
+struct ZhaTree {
+    device uint* flags;
+    device char* k8;
+    device float2* bf;
+    device float* ks;
+    device char* kp;
+    uint nodes;
+    uint n1;
+};
+inline ZhaTree zha_tree_of(device uchar* tree, uint max_seq) {
+    ZhaTree t;
+    t.n1 = zha_n1(max_seq);
+    t.nodes = t.n1 + zha_n2(max_seq);
+    ulong n = ulong(KV_HEADS) * t.nodes;
+    t.flags = reinterpret_cast<device uint*>(tree);
+    t.k8 = reinterpret_cast<device char*>(tree + 4ul * n);
+    t.bf = reinterpret_cast<device float2*>(tree + 4ul * n + ulong(ZHA_KB) * n);
+    t.ks = reinterpret_cast<device float*>(tree + 4ul * n + ulong(ZHA_KB) * n + 8ul * ZHA_R * n);
+    t.kp = reinterpret_cast<device char*>(tree + 4ul * n + ulong(ZHA_KB) * n + 12ul * ZHA_R * n);
+    return t;
+}
+// A node's index among the KV head's flags; its keys at slot * ZHA_KB, its (bhat, F) and scales at slot * ZHA_R.
+inline ulong zha_slot(thread const ZhaTree& t, uint kvh, uint node) { return ulong(kvh) * t.nodes + node; }
+
+inline uint zha_k8_at(uint r, uint d) {
+    uint n = r & 7u, k = d & 7u, t = d >> 3u;
+    uint lane = ((k >> 2u) << 4u) | ((n >> 2u) << 3u) | (((k >> 1u) & 1u) << 2u) | ((k & 1u) << 1u) | ((n >> 1u) & 1u);
+    return ((((r >> 3u) * 4u + (t >> 3u)) * 32u + lane) * 8u + (t & 7u)) * 2u + (n & 1u);
+}
+// Reference r's compressed key at dimension d of the node at `slot`.
+inline float zha_khat(thread const ZhaTree& t, ulong slot, uint r, uint d) {
+    return float(t.k8[slot * ZHA_KB + zha_k8_at(r, d)]) * t.ks[slot * ZHA_R + r];
+}
+
+// Store a node built in f32.
+template <typename Ref>
+inline void zha_store_node(thread const ZhaTree& t, ulong slot, thread const float* acc, thread const Ref& qref,
+                           threadgroup const float* lmass, threadgroup float* red, uint d, uint lane, uint sg) {
+    if (d < HEAD_DIM) {
+        for (uint r = 0u; r < ZHA_R; ++r) {
+            float am = simd_max(abs(acc[r]));
+            if (lane == 0u) red[sg * ZHA_R + r] = am;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d < HEAD_DIM) {
+        device char* k8 = t.k8 + slot * ZHA_KB;
+        for (uint r = 0u; r < ZHA_R; ++r) {
+            float am = 0.0f;
+            for (uint s = 0u; s < 8u; ++s) am = max(am, red[s * ZHA_R + r]);
+            float scale = am * (1.0f / 127.0f), inv = scale > 0.0f ? precise::divide(1.0f, scale) : 0.0f;
+            float q = clamp(rint(acc[r] * inv), -127.0f, 127.0f);
+            k8[zha_k8_at(r, d)] = char(q);
+            if (r < ZHA_RP) t.kp[slot * ZHA_KPB + r * HEAD_DIM + d] = char(q);
+            float part = simd_sum(qref(r) * (q * scale));
+            if (lane == 0u) red[(8u + sg) * ZHA_R + r] = part;
+            if (d == 0u) t.ks[slot * ZHA_R + r] = scale;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (d < ZHA_R) {
+        float dot = 0.0f;
+        for (uint s = 0u; s < 8u; ++s) dot += red[(8u + s) * ZHA_R + d];
+        t.bf[slot * ZHA_R + d] = float2(lmass[d] - dot, lmass[d]);
+    }
+}
+
+// Reference query `ref`'s dimension d rotated to position `pos`.
+inline float zha_rot(device const half* ref, uint d, uint pos, device const float* rope_cos, device const float* rope_sin) {
+    if (d >= ROT_DIMS) return float(ref[d]);
+    uint h = ROT_DIMS / 2u, j = d % h, i = pos * h + j;
+    float c = rope_cos[i], s = rope_sin[i];
+    return d < h ? float(ref[j]) * c - float(ref[j + h]) * s : float(ref[j]) * s + float(ref[j + h]) * c;
+}
+
+// Summarize leaf `chunk` of KV head `kvh`.
+inline void zha_build_leaf(thread const ZhaTree& t, device const uchar* kvq8, uint max_seq, device const half* refq,
+                           device const float* rope_cos, device const float* rope_sin, uint kvh, uint chunk, uint lidx,
+                           uint lane, uint sg, threadgroup float* tg) {
+    threadgroup char* keys = reinterpret_cast<threadgroup char*>(tg);  // [64][256] int8 (4,096 floats' room)
+    threadgroup float* kscale = tg + 4096;
+    threadgroup float* w = tg + 4160;  // [ZHA_R][64]
+    threadgroup float* lmass = tg + 5184;  // [ZHA_R]
+    threadgroup float* red = tg + 5200;  // [2][8][ZHA_R]
+    ulong slot = zha_slot(t, kvh, chunk);
+    uint d = lidx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);  // the region's last user is done
+    if (chunk == 0u) {
+        if (d < HEAD_DIM) for (uint i = d; i < ZHA_KB; i += HEAD_DIM) t.k8[slot * ZHA_KB + i] = 0;
+        if (d < HEAD_DIM) for (uint i = d; i < ZHA_KPB; i += HEAD_DIM) t.kp[slot * ZHA_KPB + i] = 0;
+        if (d < ZHA_R) {
+            t.bf[slot * ZHA_R + d] = float2(NEG_INF, NEG_INF);
+            t.ks[slot * ZHA_R + d] = 0.0f;
+        }
+        return;
+    }
+    uint p0 = chunk * ZHA_C, last = p0 + ZHA_C - 1u;
+    device const char* kv = reinterpret_cast<device const char*>(kvq8);
+    device const half* ks = reinterpret_cast<device const half*>(kvq8 + ulong(max_seq) * KV_WIDTH);
+    if (d < HEAD_DIM) for (uint j = 0u; j < ZHA_C; ++j) keys[j * HEAD_DIM + d] = kv[ulong(p0 + j) * KV_WIDTH + kvh * HEAD_DIM + d];
+    if (d < ZHA_C) kscale[d] = float(ks[ulong(p0 + d) * (KV_WIDTH / 32u) + kvh * (HEAD_DIM / 32u)]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg < 8u) {
+        for (uint h = 0u; h < 2u; ++h) {
+            uint r = sg + 8u * h;
+            device const half* ref = refq + (kvh * ZHA_R + r) * HEAD_DIM;
+            float qv[8];
+            for (uint e = 0u; e < 8u; ++e) qv[e] = zha_rot(ref, 8u * lane + e, last, rope_cos, rope_sin);
+            float l0 = 0.0f, l1 = 0.0f;  // this lane keeps keys lane and lane + 32
+            for (uint j = 0u; j < ZHA_C; ++j) {
+                float acc = 0.0f;
+                for (uint e = 0u; e < 8u; ++e) acc += qv[e] * float(keys[j * HEAD_DIM + 8u * lane + e]);
+                acc = simd_sum(acc) * kscale[j];
+                if (j == lane) l0 = acc;
+                if (j == lane + 32u) l1 = acc;
+            }
+            float m = simd_max(max(l0, l1));
+            float e0 = exp(l0 - m), e1 = exp(l1 - m);
+            float z = simd_sum(e0 + e1);
+            w[r * ZHA_C + lane] = e0 / z;
+            w[r * ZHA_C + lane + 32u] = e1 / z;
+            if (lane == 0u) lmass[r] = m + log(z);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc[ZHA_R];
+    for (uint r = 0u; r < ZHA_R; ++r) {
+        acc[r] = 0.0f;
+        if (d < HEAD_DIM) for (uint j = 0u; j < ZHA_C; ++j) acc[r] += w[r * ZHA_C + j] * float(keys[j * HEAD_DIM + d]) * kscale[j];
+    }
+    auto qref = [&](uint r) { return zha_rot(refq + (kvh * ZHA_R + r) * HEAD_DIM, d, last, rope_cos, rope_sin); };
+    zha_store_node(t, slot, acc, qref, lmass, red, d, lane, sg);
+}
+
+// Merge level-2 node `node` of KV head `kvh` from its 64 built leaves.
+inline void zha_build_parent(thread const ZhaTree& t, device const half* refq, device const float* rope_cos,
+                             device const float* rope_sin, uint kvh, uint node, uint lidx, uint lane, uint sg, uint tpg,
+                             threadgroup float* tg) {
+    threadgroup float* rotp = tg;  // [ZHA_R][ROT_DIMS]
+    threadgroup float* w = tg + 1024;  // [ZHA_R][64]
+    threadgroup float* lmass = tg + 2048;  // [ZHA_R]
+    threadgroup float* red = tg + 2064;  // [2][8][ZHA_R]
+    uint last = (node + 1u) * ZHA_C * ZHA_C - 1u;
+    ulong slot = zha_slot(t, kvh, t.n1 + node);
+    uint d = lidx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = lidx; i < ZHA_R * ROT_DIMS; i += tpg) {
+        rotp[i] = zha_rot(refq + (kvh * ZHA_R + i / ROT_DIMS) * HEAD_DIM, i % ROT_DIMS, last, rope_cos, rope_sin);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+    if (sg < 8u) {
+        for (uint h = 0u; h < 2u; ++h) {
+            uint r = sg + 8u * h;
+            device const half* ref = refq + (kvh * ZHA_R + r) * HEAD_DIM;
+            float s2[2];
+            for (uint k2 = 0u; k2 < 2u; ++k2) {
+                uint c = node * ZHA_C + lane + 32u * k2;
+                ulong cs = zha_slot(t, kvh, c);
+                float corr = 0.0f;
+                for (uint e = 0u; e < ROT_DIMS; ++e) {
+                    corr += (rotp[r * ROT_DIMS + e] - zha_rot(ref, e, c * ZHA_C + ZHA_C - 1u, rope_cos, rope_sin)) * zha_khat(t, cs, r, e);
+                }
+                s2[k2] = t.bf[cs * ZHA_R + r].y + corr;
+            }
+            float m = simd_max(max(s2[0], s2[1]));
+            float e0 = exp(s2[0] - m), e1 = exp(s2[1] - m);
+            float z = simd_sum(e0 + e1);
+            w[r * ZHA_C + lane] = e0 / z;
+            w[r * ZHA_C + lane + 32u] = e1 / z;
+            if (lane == 0u) lmass[r] = m + log(z);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc[ZHA_R];
+    for (uint r = 0u; r < ZHA_R; ++r) {
+        acc[r] = 0.0f;
+        if (d < HEAD_DIM) {
+            for (uint k = 0u; k < ZHA_C; ++k) acc[r] += w[r * ZHA_C + k] * zha_khat(t, zha_slot(t, kvh, node * ZHA_C + k), r, d);
+        }
+    }
+    auto qref = [&](uint r) { return d < ROT_DIMS ? rotp[r * ROT_DIMS + d] : float(refq[(kvh * ZHA_R + r) * HEAD_DIM + d]); };
+    zha_store_node(t, slot, acc, qref, lmass, red, d, lane, sg);
+}
+
+// Scoring a node on the simdgroup matrices.
+inline uint zha_frag_row(uint lane) { return 4u * ((lane >> 4u) & 1u) + 2u * ((lane >> 2u) & 1u) + ((lane >> 1u) & 1u); }
+inline uint zha_frag_col(uint lane) { return 4u * ((lane >> 3u) & 1u) + 2u * (lane & 1u); }
+
+struct ZhaNodeFrag {
+    uint4 w[8];  // [h * 4 + g]
+    float4 s;  // the lane's references fn, fn + 1, fn + 8, fn + 9
+    float4 b;  // and bias (NEG_INF past `active`)
+};
+inline ZhaNodeFrag zha_node_frag(thread const ZhaTree& t, uint kvh, uint node, uint active, uint lane) {
+    ZhaNodeFrag f;
+    ulong slot = zha_slot(t, kvh, node);
+    uint fn = zha_frag_col(lane);
+    uint refs[4] = {fn, fn + 1u, fn + 8u, fn + 9u};
+    for (uint e = 0u; e < 4u; ++e) {
+        bool on = refs[e] < active;
+        f.s[e] = on ? t.ks[slot * ZHA_R + refs[e]] : 0.0f;
+        f.b[e] = on ? t.bf[slot * ZHA_R + refs[e]].x : NEG_INF;
+    }
+    device const uint4* k = reinterpret_cast<device const uint4*>(t.k8 + slot * ZHA_KB) + lane;
+    bool two = active > 8u;
+    for (uint g = 0u; g < 4u; ++g) {
+        f.w[g] = k[g * 32u];
+        f.w[4u + g] = two ? k[(4u + g) * 32u] : uint4(0u);
+    }
+    return f;
+}
+// The lanes with (lane & 9) == 0 return query zha_frag_row(lane)'s score; every lane must call it.
+inline float zha_score_tile(thread const ZhaNodeFrag& f, device const half* q, uint active, uint lane) {
+    bool two = active > 8u;
+    simdgroup_float8x8 acc0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    for (uint g = 0u; g < 4u; ++g) {
+        for (uint i = 0u; i < 8u; ++i) {
+            char4 c0 = as_type<char4>(f.w[g][i / 2u]), c1 = as_type<char4>(f.w[4u + g][i / 2u]);
+            simdgroup_half8x8 a, b0, b1;
+            b0.thread_elements()[0] = half(i % 2u == 0u ? c0.x : c0.z);
+            b0.thread_elements()[1] = half(i % 2u == 0u ? c0.y : c0.w);
+            b1.thread_elements()[0] = half(i % 2u == 0u ? c1.x : c1.z);
+            b1.thread_elements()[1] = half(i % 2u == 0u ? c1.y : c1.w);
+            simdgroup_load(a, q + (8u * g + i) * 8u, HEAD_DIM);
+            simdgroup_multiply_accumulate(acc0, a, b0, acc0);
+            if (two) simdgroup_multiply_accumulate(acc1, a, b1, acc1);
+        }
+    }
+    float v = max(max(acc0.thread_elements()[0] * f.s[0] + f.b[0], acc0.thread_elements()[1] * f.s[1] + f.b[1]),
+                  max(acc1.thread_elements()[0] * f.s[2] + f.b[2], acc1.thread_elements()[1] * f.s[3] + f.b[3]));
+    v = max(v, simd_shuffle_xor(v, 1u));
+    return max(v, simd_shuffle_xor(v, 8u));
+}
+
+// One simdgroup's top-p threshold over a query's scores (`score(i)` for i < n, NEG_INF for a non-member).
+inline float zha_threshold_tg(threadgroup const float* sc, uint n, float p, uint lidx, uint lane, uint sg, uint tpg,
+                              uint sgs, threadgroup float* red) {
+    auto reduce = [&](float v, bool is_max, bool is_min) {
+        v = is_max ? simd_max(v) : is_min ? simd_min(v) : simd_sum(v);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) red[sg] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float r = red[0];
+        for (uint s = 1u; s < sgs; ++s) r = is_max ? max(r, red[s]) : is_min ? min(r, red[s]) : r + red[s];
+        return r;
+    };
+    float m = NEG_INF, lo = -NEG_INF;
+    for (uint i = lidx; i < n; i += tpg) {
+        float s = sc[i];
+        if (s > NEG_INF) { m = max(m, s); lo = min(lo, s); }
+    }
+    m = reduce(m, true, false);
+    lo = reduce(lo, false, true);
+    if (m <= NEG_INF) return -NEG_INF;
+    auto mass = [&](float tau) {
+        float a = 0.0f;
+        for (uint i = lidx; i < n; i += tpg) {
+            float s = sc[i];
+            if (s > NEG_INF && s >= tau) a += exp(s - m);
+        }
+        return reduce(a, false, false);
+    };
+    float target = p * mass(lo), hi = m;
+    if (mass(hi) >= target) return hi;
+    for (uint it = 0u; it < 24u; ++it) {
+        float mid = 0.5f * (lo + hi);
+        if (mass(mid) >= target) lo = mid; else hi = mid;
+    }
+    return lo;
+}
+
+template <typename Score>
+inline float zha_threshold(thread const Score& score, uint n, float p, uint lane) {
+    float m = NEG_INF, lo = -NEG_INF;
+    for (uint i = lane; i < n; i += 32u) {
+        float s = score(i);
+        if (s > NEG_INF) { m = max(m, s); lo = min(lo, s); }
+    }
+    m = simd_max(m);
+    lo = simd_min(lo);
+    if (m <= NEG_INF) return -NEG_INF;
+    auto mass = [&](float tau) {
+        float a = 0.0f;
+        for (uint i = lane; i < n; i += 32u) {
+            float s = score(i);
+            if (s > NEG_INF && s >= tau) a += exp(s - m);
+        }
+        return simd_sum(a);
+    };
+    float target = p * mass(lo), hi = m;
+    if (mass(hi) >= target) return hi;
+    for (uint it = 0u; it < 24u; ++it) {
+        float mid = 0.5f * (lo + hi);
+        if (mass(mid) >= target) lo = mid; else hi = mid;
+    }
+    return lo;
+}

@@ -1,0 +1,1014 @@
+// Apple10 (M5) neural-accelerator (`matmul2d`) weight layouts and tile primitives for Qwen4-35B-A3B.
+#pragma once
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include "codes.metalh"
+using namespace mpp::tensor_ops;
+
+#define FMT_Q40 11u
+#define FMT_IQ4XS_FOLD 12u
+#define FMT_Q6K_HI 13u
+
+// Apple10 cooperative tensor lane maps for (R, 32, 32) matmul2d.
+inline uint l32_n0(uint l) { return ((l >> 1u) & 3u) + 4u * ((l >> 4u) & 1u); }
+inline uint l32_g1(uint l) { return (l >> 3u) & 1u; }
+inline uint l32_r0(uint l) { return ((l >> 1u) & 3u) + 4u * ((l >> 4u) & 1u); }
+inline uint l32_c0(uint l) { return 4u * (l & 1u) + 8u * ((l >> 3u) & 1u); }
+inline uint l32_lane(uint c, uint g, uint h) { return ((c & 3u) << 1u) | ((g & 1u) << 3u) | (((c >> 2u) & 1u) << 4u) | h; }
+inline uint l32_slot(uint c, uint g) { return (c >> 3u) + 4u * (g >> 1u); }
+inline ushort l32_elem(uint g) { return ushort(16u * (g / 2u) + 4u * (g % 2u)); }
+
+template <typename C>
+inline bool l32_dest_ok(thread const C& c, uint lane, uint RG = 1u) {
+    bool ok = true;
+    for (uint g = 0u; g < RG; ++g) {
+        auto d0 = c.get_multidimensional_index(l32_elem(g));
+        auto d8 = c.get_multidimensional_index(ushort(l32_elem(g) + 8u));
+        ok = ok && uint(d0[1]) == l32_r0(lane) + 8u * g && uint(d0[0]) == l32_c0(lane)
+                && uint(d8[0]) == l32_c0(lane) + 16u && uint(d8[1]) == l32_r0(lane) + 8u * g;
+    }
+    return ok;
+}
+template <typename B, typename C>
+inline bool l32_map_ok(thread const B& b, thread const C& c, uint lane, uint RG = 1u) {
+    bool ok = l32_dest_ok(c, lane, RG);
+    for (ushort s = 0; s < 8; ++s) {
+        auto i = b.get_multidimensional_index(ushort(4 * s));
+        ok = ok && uint(i[1]) == l32_n0(lane) + 8u * (s & 3u)
+                && uint(i[0]) == 4u * (2u * (l32_g1(lane) + 2u * (s >> 2u)) + (lane & 1u));
+    }
+    return ok;
+}
+
+// X order: the routed experts' operands, decode and prompt pass alike, are in X order.
+inline uint l32_x(uint p) { return (p & ~20u) | ((p >> 2u) & 4u) | ((p << 2u) & 16u); }
+
+inline uint4 l32_nibbles(uint w) { return uint4(w, w >> 4u, w >> 8u, w >> 12u) & 15u; }
+inline uint2 l32_halves(uchar4 v) { return as_type<uint2>(half4(v)); }
+inline uint l32_byte4(uint4 W, uint s, uint first) { return (W[first + (s >> 2u)] >> (8u * (s & 3u))) & 255u; }
+inline uint4 l32_iq1_codes(ushort e, uint h) { uint b = (uint(e) >> (8u * h)) & 255u; return uint4(b, b >> 2u, b >> 4u, b >> 6u) & 3u; }
+
+// Register ALU 4-bit sign mask for half4 (zero constant-buffer indexing): bit i -> sign bit of half i.
+inline uint2 l32_sign(uint s4) { return uint2(((s4 & 3u) * 0x40008000u) & 0x80008000u, ((s4 & 12u) * 0x10002000u) & 0x80008000u); }
+inline half4 l32_grid_u(uint g4, half f, uint s4) { return as_type<half4>(as_type<uint2>(half4(as_type<uchar4>(g4)) * f) ^ l32_sign(s4)); }
+// The IQ2 and IQ3_XXS grids as exact halves in constant memory (iq_tables.metalh `*_grid_h`).
+inline half4 l32_grid_h(ushort4 g, half f, uint s4) { return as_type<half4>(as_type<uint2>(as_type<half4>(g) * f) ^ l32_sign(s4)); }
+template <typename B> inline void l32_put(thread B& b, ushort s, half4 v) { for (ushort e = 0; e < 4; ++e) b[4 * s + e] = v[e]; }
+template <typename CT> inline float4 l32_quad(thread const CT& c, ushort e) { return float4(c[e], c[e + 1], c[e + 2], c[e + 3]); }
+
+// Close policies
+constant uint A10_FOLD    = 0u;  // superblock accumulate, 1 d close per 256 values
+constant uint A10_FOLDMIN = 1u;
+constant uint A10_U4      = 2u;
+constant uint A10_BLOCK   = 3u;  // register half operand, block-32 close (IQ4_XS exact)
+constant uint A10_G128    = 4u;
+constant uint A10_I8      = 5u;  // native int8_t, block-32 d close (Q8_0)
+
+// Matrix views & operand policies.
+template <uint F> struct A10Mat;
+template <uint F> struct A10;
+template <uint F> struct A10MatOf { typedef A10Mat<F> T; };
+
+// Q6_K (`q6k.lw32`): exact 210 B/sb.
+template <> struct A10Mat<FMT_Q6K> {
+    device const uchar* w; uint rows, K;
+    A10Mat(device const uchar* w_, uint rows_, uint K_) : w(w_), rows(rows_), K(K_) {}
+    uint nblk() const { return K / 32u; }
+    uint nsb() const { return K / 256u; }
+    uint blocks() const { return (rows / 32u) * nblk(); }
+    ulong bytes() const { return ulong(blocks()) * 832u + ulong(rows / 32u) * nsb() * 64u; }
+    uint4 ql(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint4*>(w)[(t * nblk() + kk) * 32u + l]; }
+    uint2 qh(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint2*>(w + blocks() * 512u)[(t * nblk() + kk) * 32u + l]; }
+    uint2 sc_lane(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint2*>(w + blocks() * 768u)[(t * nblk() + kk) * 8u + l32_n0(l)]; }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 832u); }
+    static uint4 codes(uint4 W, uint2 H, uint s) {
+        uint q = (W[s >> 1u] >> (16u * (s & 1u))) & 0xffffu;
+        uint hb = (H[s >> 2u] >> (8u * (s & 3u))) & 255u;
+        return l32_nibbles(q) | ((uint4(hb, hb >> 2u, hb >> 4u, hb >> 6u) & 3u) << 4u);
+    }
+    float value(uint n, uint k) const {
+        uint t = n >> 5u, c = n & 31u, kk = k >> 5u, g = (k >> 3u) & 3u, h = (k >> 2u) & 1u, e = k & 3u;
+        uint l = l32_lane(c, g, h), s = l32_slot(c, g);
+        int q = int(codes(ql(t, kk, l), qh(t, kk, l), s)[e]) - 32;
+        uint2 S = sc_lane(t, kk, l);
+        uint idx = 2u * (c >> 3u) + (g >> 1u);
+        int sc = int(as_type<char4>(idx < 4u ? S.x : S.y)[idx & 3u]);
+        return float(d()[(t * nsb() + (kk >> 3u)) * 32u + c]) * float(sc) * float(q);
+    }
+};
+template <> struct A10<FMT_Q6K> {
+    enum : uint { KIND = A10_FOLD, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint4 W; uint2 H; uint2 S; };
+    static Raw fetch(A10Mat<FMT_Q6K> M, uint t, uint kk, uint l) { return {M.ql(t, kk, l), M.qh(t, kk, l), M.sc_lane(t, kk, l)}; }
+    template <typename B>
+    static void operand(thread B& b, A10Mat<FMT_Q6K>, uint, uint, uint, Raw r, threadgroup const uchar*) {
+        char4 s0 = as_type<char4>(r.S.x), s1 = as_type<char4>(r.S.y);
+        half4 flo = half4(s0.x, s0.z, s1.x, s1.z), fhi = half4(s0.y, s0.w, s1.y, s1.w);
+        for (ushort s = 0; s < 4; ++s) l32_put(b, s, half4(int4(A10Mat<FMT_Q6K>::codes(r.W, r.H, s)) - 32) * flo[s]);
+        for (ushort s = 4; s < 8; ++s) l32_put(b, s, half4(int4(A10Mat<FMT_Q6K>::codes(r.W, r.H, s)) - 32) * fhi[s - 4]);
+    }
+    static float4 sb_coef(A10Mat<FMT_Q6K> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * M.nsb() + sb) * 32u + c));
+    }
+};
+
+// The same bytes read roughly.
+template <> struct A10MatOf<FMT_Q6K_HI> { typedef A10Mat<FMT_Q6K> T; };
+template <> struct A10<FMT_Q6K_HI> {
+    enum : uint { KIND = A10_FOLD, TAB = 0u };
+    struct Raw { uint2 H; uint2 S; };
+    static Raw fetch(A10Mat<FMT_Q6K> M, uint t, uint kk, uint l) { return {M.qh(t, kk, l), M.sc_lane(t, kk, l)}; }
+    template <typename B>
+    static void operand(thread B& b, A10Mat<FMT_Q6K>, uint, uint, uint, Raw r, threadgroup const uchar*) {
+        const char4 s0 = as_type<char4>(r.S.x), s1 = as_type<char4>(r.S.y);
+        const half4 flo = half4(s0.x, s0.z, s1.x, s1.z), fhi = half4(s0.y, s0.w, s1.y, s1.w);
+        for (ushort s = 0; s < 8; ++s) {
+            const uint hb = r.H[s >> 2u] >> (8u * (s & 3u));
+            l32_put(b, s, (half4(uint4(hb, hb >> 2u, hb >> 4u, hb >> 6u) & 3u) * 15.75h - 24.75h) * (s < 4 ? flo[s] : fhi[s - 4]));
+        }
+    }
+    static float4 sb_coef(A10Mat<FMT_Q6K> M, uint t, uint sb, uint c) { return A10<FMT_Q6K>::sb_coef(M, t, sb, c); }
+};
+
+// Q5_K (`q5k.lw32`): ql 512B/blk, qh 128B/blk, lane-grouped sc 32B/blk, col m 32B/blk, dd 128B/sb.
+template <> struct A10Mat<FMT_Q5K> {
+    device const uchar* w; uint rows, K;
+    A10Mat(device const uchar* w_, uint rows_, uint K_) : w(w_), rows(rows_), K(K_) {}
+    uint nblk() const { return K / 32u; }
+    uint nsb() const { return K / 256u; }
+    uint blocks() const { return (rows / 32u) * nblk(); }
+    ulong bytes() const { return ulong(blocks()) * 704u + ulong(rows / 32u) * nsb() * 128u; }
+    uint4 ql(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint4*>(w)[(t * nblk() + kk) * 32u + l]; }
+    uint qh(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint*>(w + blocks() * 512u)[(t * nblk() + kk) * 32u + l]; }
+    uint sc_lane(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint*>(w + blocks() * 640u)[(t * nblk() + kk) * 8u + l32_n0(l)]; }
+    device const uchar* m_ptr(uint t, uint kk) const { return w + blocks() * 672u + (t * nblk() + kk) * 32u; }
+    device const uint* dd() const { return reinterpret_cast<device const uint*>(w + blocks() * 704u); }
+    static uint4 codes(uint4 W, uint fb, uint s) {
+        uint q = (W[s >> 1u] >> (16u * (s & 1u))) & 0xffffu;
+        uint f = (fb >> (4u * s)) & 15u;
+        return l32_nibbles(q) | ((uint4(f, f >> 1u, f >> 2u, f >> 3u) & 1u) << 4u);
+    }
+    float value(uint n, uint k) const {
+        uint t = n >> 5u, c = n & 31u, kk = k >> 5u, g = (k >> 3u) & 3u, h = (k >> 2u) & 1u, e = k & 3u;
+        uint l = l32_lane(c, g, h), s = l32_slot(c, g);
+        uint q = codes(ql(t, kk, l), qh(t, kk, l), s)[e];
+        uint sc = (sc_lane(t, kk, l) >> (8u * (c >> 3u))) & 255u;
+        uint m = m_ptr(t, kk)[c];
+        half2 dm = as_type<half2>(dd()[(t * nsb() + (kk >> 3u)) * 32u + c]);
+        return float(dm.x) * float(sc) * float(q) - float(dm.y) * float(m);
+    }
+};
+template <> struct A10<FMT_Q5K> {
+    enum : uint { KIND = A10_FOLDMIN, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint4 W; uint F; uint S; };
+    static Raw fetch(A10Mat<FMT_Q5K> M, uint t, uint kk, uint l) { return {M.ql(t, kk, l), M.qh(t, kk, l), M.sc_lane(t, kk, l)}; }
+    template <typename B>
+    static void operand(thread B& b, A10Mat<FMT_Q5K>, uint, uint, uint, Raw r, threadgroup const uchar*) {
+        half4 sc = half4(uint4(r.S, r.S >> 8u, r.S >> 16u, r.S >> 24u) & 255u);
+        for (ushort s = 0; s < 8; ++s) l32_put(b, s, half4(A10Mat<FMT_Q5K>::codes(r.W, r.F, s)) * sc[s & 3]);
+    }
+    static float4 blk_m(A10Mat<FMT_Q5K> M, uint t, uint kk, uint c) {
+        return float4(*reinterpret_cast<device const uchar4*>(M.m_ptr(t, kk) + c));
+    }
+    static void sb_dd(A10Mat<FMT_Q5K> M, uint t, uint sb, uint c, thread float4& d, thread float4& dm) {
+        uint4 e = *reinterpret_cast<device const uint4*>(M.dd() + (t * M.nsb() + sb) * 32u + c);
+        d  = float4(as_type<half2>(e.x).x, as_type<half2>(e.y).x, as_type<half2>(e.z).x, as_type<half2>(e.w).x);
+        dm = float4(as_type<half2>(e.x).y, as_type<half2>(e.y).y, as_type<half2>(e.z).y, as_type<half2>(e.w).y);
+    }
+};
+
+// Q4_K (`q4k.u4`): native uint4b qs 512B/blk, sm 64B/blk (sc|m<<8), dd 128B/sb.
+template <> struct A10Mat<FMT_Q4K> {
+    device const uchar* w; uint rows, K;
+    A10Mat(device const uchar* w_, uint rows_, uint K_) : w(w_), rows(rows_), K(K_) {}
+    uint nblk() const { return K / 32u; }
+    uint nsb() const { return K / 256u; }
+    uint blocks() const { return (rows / 32u) * nblk(); }
+    ulong bytes() const { return ulong(blocks()) * 576u + ulong(rows / 32u) * nsb() * 128u; }
+    device const uchar* qs_blk(uint t, uint kk) const { return w + (t * nblk() + kk) * 512u; }
+    device const ushort* sm_blk(uint t, uint kk) const { return reinterpret_cast<device const ushort*>(w + blocks() * 512u) + (t * nblk() + kk) * 32u; }
+    device const uint* dd() const { return reinterpret_cast<device const uint*>(w + blocks() * 576u); }
+    float value(uint n, uint k) const {
+        uint t = n >> 5u, c = n & 31u, kk = k >> 5u, j = k & 31u;
+        uchar b = qs_blk(t, kk)[c * 16u + (j >> 1u)];
+        uint q = (j & 1u) ? (b >> 4u) : (b & 15u);
+        uint s = sm_blk(t, kk)[c];
+        half2 dm = as_type<half2>(dd()[(t * nsb() + (kk >> 3u)) * 32u + c]);
+        return float(dm.x) * float(s & 63u) * float(q) - float(dm.y) * float((s >> 8u) & 63u);
+    }
+};
+template <> struct A10<FMT_Q4K> {
+    enum : uint { KIND = A10_U4, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw {};
+    static Raw fetch(A10Mat<FMT_Q4K>, uint, uint, uint) { return {}; }
+    static void u4_close(A10Mat<FMT_Q4K> M, uint t, uint kk, uint c, thread float4& a, thread float4& b) {
+        uint4 e = *reinterpret_cast<device const uint4*>(M.dd() + (t * M.nsb() + (kk >> 3u)) * 32u + c);
+        uint2 q = *reinterpret_cast<device const uint2*>(M.sm_blk(t, kk) + c);
+        uint4 s = uint4(q.x & 0xffffu, q.x >> 16u, q.y & 0xffffu, q.y >> 16u);
+        float4 d = float4(as_type<half2>(e.x).x, as_type<half2>(e.y).x, as_type<half2>(e.z).x, as_type<half2>(e.w).x);
+        float4 m = float4(as_type<half2>(e.x).y, as_type<half2>(e.y).y, as_type<half2>(e.z).y, as_type<half2>(e.w).y);
+        a = d * float4(s & 63u); b = m * float4((s >> 8u) & 63u);
+    }
+};
+
+// IQ4_XS (`iq4xs.lw32`): qs 512B/blk, ls 32B/blk, d 64B/sb.
+template <> struct A10Mat<FMT_IQ4XS> {
+    device const uchar* w; uint rows, K;
+    A10Mat(device const uchar* w_, uint rows_, uint K_) : w(w_), rows(rows_), K(K_) {}
+    uint nblk() const { return K / 32u; }
+    uint nsb() const { return K / 256u; }
+    uint blocks() const { return (rows / 32u) * nblk(); }
+    ulong bytes() const { return ulong(blocks()) * 544u + ulong(rows / 32u) * nsb() * 64u; }
+    uint4 lane(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint4*>(w)[(t * nblk() + kk) * 32u + l]; }
+    device const uchar* ls() const { return w + blocks() * 512u; }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 544u); }
+    static uint quad(uint4 W, uint s) { return (W[s >> 1u] >> (16u * (s & 1u))) & 0xffffu; }
+    float value(uint n, uint k) const {
+        uint t = n >> 5u, c = n & 31u, kk = k >> 5u, g = (k >> 3u) & 3u, h = (k >> 2u) & 1u, e = k & 3u;
+        uint q = l32_nibbles(quad(lane(t, kk, l32_lane(c, g, h)), l32_slot(c, g)))[e];
+        float f = float(d()[(t * nsb() + (kk >> 3u)) * 32u + c]) * float(int(ls()[(t * nblk() + kk) * 32u + c]) - 32);
+        return float(kvalues_iq4nl[q]) * f;
+    }
+};
+template <> struct A10<FMT_IQ4XS> {
+    enum : uint { KIND = A10_BLOCK, TAB = 1024u };
+    static void table(threadgroup uchar* tg, uint tid, uint n) {
+        threadgroup uint* p = reinterpret_cast<threadgroup uint*>(tg);
+        for (uint i = tid; i < 256u; i += n) p[i] = as_type<uint>(half2(half(kvalues_iq4nl[i & 15u]), half(kvalues_iq4nl[i >> 4u])));
+    }
+    struct Raw { uint4 W; };
+    static Raw fetch(A10Mat<FMT_IQ4XS> M, uint t, uint kk, uint l) { return {M.lane(t, kk, l)}; }
+    template <typename B>
+    static void operand(thread B& b, A10Mat<FMT_IQ4XS>, uint, uint, uint, Raw r, threadgroup const uchar* tab) {
+        threadgroup const uint* p = reinterpret_cast<threadgroup const uint*>(tab);
+        for (ushort s = 0; s < 8; ++s) {
+            uint q = A10Mat<FMT_IQ4XS>::quad(r.W, s);
+            l32_put(b, s, as_type<half4>(uint2(p[q & 255u], p[q >> 8u])));
+        }
+    }
+    static float4 block_coef(A10Mat<FMT_IQ4XS> M, uint t, uint kk, uint c) {
+        uchar4 l = *reinterpret_cast<device const uchar4*>(M.ls() + (t * M.nblk() + kk) * 32u + c);
+        float4 d = float4(*reinterpret_cast<device const half4*>(M.d() + (t * M.nsb() + (kk >> 3u)) * 32u + c));
+        return d * (float4(int4(l)) - 32.0f);
+    }
+};
+// IQ4_XS folded policy.
+template <> struct A10MatOf<FMT_IQ4XS_FOLD> { typedef A10Mat<FMT_IQ4XS> T; };
+template <> struct A10<FMT_IQ4XS_FOLD> {
+    enum : uint { KIND = A10_FOLD, TAB = 1024u };
+    static void table(threadgroup uchar* tg, uint tid, uint n) { A10<FMT_IQ4XS>::table(tg, tid, n); }
+    struct Raw { uint4 W; uint ls; };
+    static Raw fetch(A10Mat<FMT_IQ4XS> M, uint t, uint kk, uint l) {
+        device const uchar* lp = M.ls() + (t * M.nblk() + kk) * 32u + l32_n0(l);
+        return {M.lane(t, kk, l), uint(lp[0]) | (uint(lp[8]) << 8u) | (uint(lp[16]) << 16u) | (uint(lp[24]) << 24u)};
+    }
+    template <typename B>
+    static void operand(thread B& b, A10Mat<FMT_IQ4XS>, uint, uint, uint, Raw r, threadgroup const uchar* tab) {
+        threadgroup const uint* p = reinterpret_cast<threadgroup const uint*>(tab);
+        half4 f = half4(int4(uint4(r.ls, r.ls >> 8u, r.ls >> 16u, r.ls >> 24u) & 255u) - 32);
+        for (ushort s = 0; s < 8; ++s) {
+            uint q = A10Mat<FMT_IQ4XS>::quad(r.W, s);
+            l32_put(b, s, as_type<half4>(uint2(p[q & 255u], p[q >> 8u])) * f[s & 3]);
+        }
+    }
+    static float4 sb_coef(A10Mat<FMT_IQ4XS> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * M.nsb() + sb) * 32u + c));
+    }
+};
+
+// Q4_0 GPTQ group-128: int4 qs 512B/blk (XOR 0x88: two's complement), d 64B/g128.
+template <> struct A10Mat<FMT_Q40> {
+    device const uchar* w; uint rows, K;
+    A10Mat(device const uchar* w_, uint rows_, uint K_) : w(w_), rows(rows_), K(K_) {}
+    uint nblk() const { return K / 32u; }
+    uint ng() const { return K / 128u; }
+    uint blocks() const { return (rows / 32u) * nblk(); }
+    ulong bytes() const { return ulong(blocks()) * 512u + ulong(rows / 32u) * ng() * 64u; }
+    device const uchar* qs_blk(uint t, uint kk) const { return w + (t * nblk() + kk) * 512u; }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 512u); }
+    float value(uint n, uint k) const {
+        uint t = n >> 5u, c = n & 31u, kk = k >> 5u, j = k & 31u;
+        uchar b = qs_blk(t, kk)[c * 16u + (j >> 1u)];
+        int q = int(((j & 1u) ? (b >> 4u) : (b & 15u)) ^ 8u) - 8;
+        return float(d()[(t * ng() + (kk >> 2u)) * 32u + c]) * float(q);
+    }
+};
+template <> struct A10<FMT_Q40> {
+    enum : uint { KIND = A10_G128, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint4 W; };
+    static Raw fetch(A10Mat<FMT_Q40> M, uint t, uint kk, uint l) {
+        device const ushort* q = reinterpret_cast<device const ushort*>(M.qs_blk(t, kk)) + l32_n0(l) * 8u + 2u * l32_g1(l) + (l & 1u);
+        uint4 W;
+        for (uint i = 0u; i < 4u; ++i) W[i] = uint(q[(2u * i & 3u) * 64u + 4u * (2u * i >> 2u)]) | (uint(q[((2u * i + 1u) & 3u) * 64u + 4u * ((2u * i + 1u) >> 2u)]) << 16u);
+        return {W};
+    }
+    template <typename B>
+    static void operand(thread B& b, uint4 W) {
+        for (ushort i = 0; i < 4; ++i) {
+            const uint q = W[i] ^ 0x88888888u;
+            half2 e[4];
+            for (ushort j = 0; j < 4; ++j) e[j] = as_type<half2>(((q >> (4u * j)) & 0x000f000fu) | 0x64006400u) - half2(1032.0h);
+            l32_put(b, ushort(2 * i), half4(e[0].x, e[1].x, e[2].x, e[3].x));
+            l32_put(b, ushort(2 * i + 1), half4(e[0].y, e[1].y, e[2].y, e[3].y));
+        }
+    }
+    static float4 g128_coef(A10Mat<FMT_Q40> M, uint t, uint grp, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * M.ng() + grp) * 32u + c));
+    }
+};
+
+// Q8_0 (`q80.m4`): native int8 qs 1024B/blk, d 64B/blk (rows padded to multiple of 32).
+template <> struct A10Mat<FMT_Q80> {
+    device const uchar* w; uint rows, K;
+    A10Mat(device const uchar* w_, uint rows_, uint K_) : w(w_), rows(rows_), K(K_) {}
+    uint nblk() const { return K / 32u; }
+    uint blocks() const { return (rows / 32u) * nblk(); }
+    ulong bytes() const { return ulong(blocks()) * 1088u; }
+    device const int8_t* qs_blk(uint t, uint kk) const { return reinterpret_cast<device const int8_t*>(w) + (t * nblk() + kk) * 1024u; }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 1024u); }
+    float value(uint n, uint k) const {
+        uint t = n >> 5u, c = n & 31u, kk = k >> 5u, j = k & 31u;
+        return float(qs_blk(t, kk)[c * 32u + j]) * float(d()[(t * nblk() + kk) * 32u + c]);
+    }
+};
+template <> struct A10<FMT_Q80> {
+    enum : uint { KIND = A10_I8, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw {};
+    static Raw fetch(A10Mat<FMT_Q80>, uint, uint, uint) { return {}; }
+    static float4 block_coef(A10Mat<FMT_Q80> M, uint t, uint kk, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * M.nblk() + kk) * 32u + c));
+    }
+};
+
+// IQ3_S (`iq3s.pl32`): per (tile, kk) 432 B [idx:256, sgn:128, qh:32, sc:16]; then d 64B/sb.
+template <> struct A10Mat<FMT_IQ3S> {
+    device const uchar* w; uint rows, K;
+    A10Mat(device const uchar* w_, uint rows_, uint K_) : w(w_), rows(rows_), K(K_) {}
+    uint nblk() const { return K / 32u; }
+    uint nsb() const { return K / 256u; }
+    uint blocks() const { return (rows / 32u) * nblk(); }
+    ulong bytes() const { return ulong(blocks()) * 432u + ulong(rows / 32u) * nsb() * 64u; }
+    uint4 lane(uint t, uint kk, uint l) const {
+        device const uchar* b = w + (t * nblk() + kk) * 432u;
+        return uint4(reinterpret_cast<device const uint2*>(b)[l], reinterpret_cast<device const uint*>(b + 256u)[l],
+                     uint(b[384u + l]) | (uint(reinterpret_cast<device const ushort*>(b + 416u)[l32_n0(l)]) << 8u));
+    }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 432u); }
+    static uint index(uint4 W, uint s) { return (((s < 4u ? W.x : W.y) >> (8u * (s & 3u))) & 255u) | (((W.w >> s) & 1u) << 8u); }
+    static uint scale(uint4 W, uint s) { return (W.w >> (8u + 4u * (s & 3u))) & 15u; }
+    float value(uint n, uint k) const {
+        k = l32_x(k);  // X order (pl32 is laid out so)
+        uint t = n >> 5u, c = n & 31u, kk = k >> 5u, g = (k >> 3u) & 3u, h = (k >> 2u) & 1u, e = k & 3u;
+        uint s = l32_slot(c, g);
+        uint4 W = lane(t, kk, l32_lane(c, g, h));
+        char4 v = signed4(grid4(iq3s_grid[index(W, s)]), (W.z >> (4u * s)) & 15u, 0u);
+        float f = float(d()[(t * nsb() + (kk >> 3u)) * 32u + c]) * float(1u + 2u * scale(W, s));
+        return float(v[e]) * f;
+    }
+};
+template <> struct A10<FMT_IQ3S> {
+    enum : uint { KIND = A10_FOLD, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint4 W; };
+    static Raw fetch(A10Mat<FMT_IQ3S> M, uint t, uint kk, uint l) { return {M.lane(t, kk, l)}; }
+    template <typename B>
+    static void operand(thread B& b, A10Mat<FMT_IQ3S>, uint, uint, uint, Raw r, threadgroup const uchar*) {
+        uint sc = r.W.w >> 8u;
+        half4 f = half4((uint4(sc, sc >> 4u, sc >> 8u, sc >> 12u) & 15u) * 2u + 1u);
+        for (ushort s = 0; s < 8; ++s)
+            l32_put(b, s, l32_grid_h(iq3s_grid_h[A10Mat<FMT_IQ3S>::index(r.W, s)], f[s & 3], (r.W.z >> (4u * s)) & 15u));
+    }
+    static float4 sb_coef(A10Mat<FMT_IQ3S> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * M.nsb() + sb) * 32u + c));
+    }
+};
+
+// IQ3_XXS (`iq3xxs.pl32`): per (tile, kk) 400 B [idx:256, sgn:128, sc:16]; then d 64B/sb.
+template <> struct A10Mat<FMT_IQ3XXS> {
+    device const uchar* w; uint rows, K;
+    A10Mat(device const uchar* w_, uint rows_, uint K_) : w(w_), rows(rows_), K(K_) {}
+    uint nblk() const { return K / 32u; }
+    uint nsb() const { return K / 256u; }
+    uint blocks() const { return (rows / 32u) * nblk(); }
+    ulong bytes() const { return ulong(blocks()) * 400u + ulong(rows / 32u) * nsb() * 64u; }
+    uint4 lane(uint t, uint kk, uint l) const {
+        device const uchar* b = w + (t * nblk() + kk) * 400u;
+        return uint4(reinterpret_cast<device const uint2*>(b)[l], reinterpret_cast<device const uint*>(b + 256u)[l],
+                     reinterpret_cast<device const ushort*>(b + 384u)[l32_n0(l)]);
+    }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 400u); }
+    static uint index(uint4 W, uint s) { return ((s < 4u ? W.x : W.y) >> (8u * (s & 3u))) & 255u; }
+    static uint scale(uint4 W, uint s) { return (W.w >> (4u * (s & 3u))) & 15u; }
+    float value(uint n, uint k) const {
+        k = l32_x(k);  // X order (pl32 is laid out so)
+        uint t = n >> 5u, c = n & 31u, kk = k >> 5u, g = (k >> 3u) & 3u, h = (k >> 2u) & 1u, e = k & 3u;
+        uint s = l32_slot(c, g);
+        uint4 W = lane(t, kk, l32_lane(c, g, h));
+        char4 v = signed4(grid4(iq3xxs_grid[index(W, s)]), (W.z >> (4u * s)) & 15u, 0u);
+        float f = float(d()[(t * nsb() + (kk >> 3u)) * 32u + c]) * (0.5f + float(scale(W, s))) * 0.5f;
+        return float(v[e]) * f;
+    }
+};
+template <> struct A10<FMT_IQ3XXS> {
+    enum : uint { KIND = A10_FOLD, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint4 W; };
+    static Raw fetch(A10Mat<FMT_IQ3XXS> M, uint t, uint kk, uint l) { return {M.lane(t, kk, l)}; }
+    template <typename B>
+    static void operand(thread B& b, A10Mat<FMT_IQ3XXS>, uint, uint, uint, Raw r, threadgroup const uchar*) {
+        half4 f = half4((uint4(r.W.w, r.W.w >> 4u, r.W.w >> 8u, r.W.w >> 12u) & 15u) * 2u + 1u);
+        for (ushort s = 0; s < 8; ++s)
+            l32_put(b, s, l32_grid_h(iq3xxs_grid_h[A10Mat<FMT_IQ3XXS>::index(r.W, s)], f[s & 3], (r.W.z >> (4u * s)) & 15u));
+    }
+    static float4 sb_coef(A10Mat<FMT_IQ3XXS> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * M.nsb() + sb) * 32u + c)) * 0.25f;
+    }
+};
+
+// IQ2_S (`iq2s.lw32`): pair 256B/blk, qh 32B/blk, sc 32B/blk, d 64B/sb.
+template <> struct A10Mat<FMT_IQ2S> {
+    device const uchar* w; uint rows, K;
+    A10Mat(device const uchar* w_, uint rows_, uint K_) : w(w_), rows(rows_), K(K_) {}
+    uint nblk() const { return K / 32u; }
+    uint nsb() const { return K / 256u; }
+    uint blocks() const { return (rows / 32u) * nblk(); }
+    ulong bytes() const { return ulong(blocks()) * 320u + ulong(rows / 32u) * nsb() * 64u; }
+    uint4 pair(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint4*>(w)[(t * nblk() + kk) * 16u + (l >> 1u)]; }
+    ushort high(uint t, uint kk, uint l) const { return reinterpret_cast<device const ushort*>(w + blocks() * 256u)[(t * nblk() + kk) * 16u + (l >> 1u)]; }
+    uint sc_lane(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint*>(w + blocks() * 288u)[(t * nblk() + kk) * 8u + l32_n0(l)]; }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 320u); }
+    float value(uint n, uint k) const {
+        uint t = n >> 5u, c = n & 31u, kk = k >> 5u, g = (k >> 3u) & 3u, h = (k >> 2u) & 1u, e = k & 3u;
+        uint l = l32_lane(c, g, h), s = l32_slot(c, g);
+        uint4 W = pair(t, kk, l);
+        uint idx = l32_byte4(W, s, 0u) | (((uint(high(t, kk, l)) >> (2u * s)) & 3u) << 8u);
+        uint sgn = l32_byte4(W, s, 2u);
+        uint scb = (sc_lane(t, kk, l) >> (8u * (c >> 3u))) & 255u;
+        uint ls = g < 2u ? (scb & 15u) : (scb >> 4u);
+        ulong gr = iq2s_grid[idx];
+        char4 v = signed4(as_type<char4>(uint(h ? (gr >> 32) : gr)), sgn, 4u * h);
+        return float(v[e]) * float(d()[(t * nsb() + (kk >> 3u)) * 32u + c]) * float(2u * ls + 1u) * 0.125f;
+    }
+};
+template <> struct A10<FMT_IQ2S> {
+    enum : uint { KIND = A10_FOLD, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint4 W; uint hi, sc; };
+    static Raw fetch(A10Mat<FMT_IQ2S> M, uint t, uint kk, uint l) { return {M.pair(t, kk, l), M.high(t, kk, l), M.sc_lane(t, kk, l)}; }
+    template <typename B>
+    static void operand(thread B& b, A10Mat<FMT_IQ2S>, uint, uint, uint lane, Raw r, threadgroup const uchar*) {
+        // X order: lane h decodes the pair's slots 4 h .. 4 h + 3 whole.
+        const uint h = lane & 1u, scw = h ? (r.sc >> 4u) : r.sc;
+        for (ushort c = 0; c < 4; ++c) {
+            const uint s = 4u * h + c;
+            const uint idx = l32_byte4(r.W, s, 0u) | (((r.hi >> (2u * s)) & 3u) << 8u), sgn = l32_byte4(r.W, s, 2u);
+            const half f = half(((scw >> (8u * c)) & 15u) * 2u + 1u);
+            l32_put(b, c, l32_grid_h(iq2s_grid_h[2u * idx], f, sgn & 15u));
+            l32_put(b, ushort(c + 4), l32_grid_h(iq2s_grid_h[2u * idx + 1u], f, sgn >> 4u));
+        }
+    }
+    static float4 sb_coef(A10Mat<FMT_IQ2S> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * M.nsb() + sb) * 32u + c)) * 0.125f;
+    }
+};
+
+// IQ2_XS (`iq2xs.lw32`): pair 256B/blk, sc 32B/blk, d 64B/sb.
+template <> struct A10Mat<FMT_IQ2XS> {
+    device const uchar* w; uint rows, K;
+    A10Mat(device const uchar* w_, uint rows_, uint K_) : w(w_), rows(rows_), K(K_) {}
+    uint nblk() const { return K / 32u; }
+    uint nsb() const { return K / 256u; }
+    uint blocks() const { return (rows / 32u) * nblk(); }
+    ulong bytes() const { return ulong(blocks()) * 288u + ulong(rows / 32u) * nsb() * 64u; }
+    uint4 pair(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint4*>(w)[(t * nblk() + kk) * 16u + (l >> 1u)]; }
+    uint sc_lane(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint*>(w + blocks() * 256u)[(t * nblk() + kk) * 8u + l32_n0(l)]; }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 288u); }
+    static uint pay(uint4 W, uint s) { return (W[s >> 1u] >> (16u * (s & 1u))) & 0xffffu; }
+    float value(uint n, uint k) const {
+        uint t = n >> 5u, c = n & 31u, kk = k >> 5u, g = (k >> 3u) & 3u, h = (k >> 2u) & 1u, e = k & 3u;
+        uint l = l32_lane(c, g, h), s = l32_slot(c, g);
+        uint pw = pay(pair(t, kk, l), s);
+        uint scb = (sc_lane(t, kk, l) >> (8u * (c >> 3u))) & 255u;
+        uint ls = g < 2u ? (scb & 15u) : (scb >> 4u);
+        ulong gr = iq2xs_grid[pw & 511u];
+        char4 v = signed4(as_type<char4>(uint(h ? (gr >> 32) : gr)), ksigns(pw >> 9u), 4u * h);
+        return float(v[e]) * float(d()[(t * nsb() + (kk >> 3u)) * 32u + c]) * float(2u * ls + 1u) * 0.125f;
+    }
+};
+template <> struct A10<FMT_IQ2XS> {
+    enum : uint { KIND = A10_FOLD, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint4 W; uint sc; };
+    static Raw fetch(A10Mat<FMT_IQ2XS> M, uint t, uint kk, uint l) { return {M.pair(t, kk, l), M.sc_lane(t, kk, l)}; }
+    template <typename B>
+    static void operand(thread B& b, A10Mat<FMT_IQ2XS>, uint, uint, uint lane, Raw r, threadgroup const uchar*) {
+        // X order: lane h decodes the pair's slots 4 h .. 4 h + 3 whole.
+        const uint h = lane & 1u, scw = h ? (r.sc >> 4u) : r.sc;
+        for (ushort c = 0; c < 4; ++c) {
+            const uint pw = A10Mat<FMT_IQ2XS>::pay(r.W, 4u * h + c), sg = ksigns(pw >> 9u);
+            const half f = half(((scw >> (8u * c)) & 15u) * 2u + 1u);
+            l32_put(b, c, l32_grid_h(iq2xs_grid_h[2u * (pw & 511u)], f, sg & 15u));
+            l32_put(b, ushort(c + 4), l32_grid_h(iq2xs_grid_h[2u * (pw & 511u) + 1u], f, sg >> 4u));
+        }
+    }
+    static float4 sb_coef(A10Mat<FMT_IQ2XS> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * M.nsb() + sb) * 32u + c)) * 0.125f;
+    }
+};
+
+// IQ2_XXS (`iq2xxs.lw32`): pair 256B/blk, sc 16B/blk, d 64B/sb.
+template <> struct A10Mat<FMT_IQ2XXS> {
+    device const uchar* w; uint rows, K;
+    A10Mat(device const uchar* w_, uint rows_, uint K_) : w(w_), rows(rows_), K(K_) {}
+    uint nblk() const { return K / 32u; }
+    uint nsb() const { return K / 256u; }
+    uint blocks() const { return (rows / 32u) * nblk(); }
+    ulong bytes() const { return ulong(blocks()) * 272u + ulong(rows / 32u) * nsb() * 64u; }
+    uint4 pair(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint4*>(w)[(t * nblk() + kk) * 16u + (l >> 1u)]; }
+    ushort sc_lane(uint t, uint kk, uint l) const { return reinterpret_cast<device const ushort*>(w + blocks() * 256u)[(t * nblk() + kk) * 8u + l32_n0(l)]; }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 272u); }
+    float value(uint n, uint k) const {
+        uint t = n >> 5u, c = n & 31u, kk = k >> 5u, g = (k >> 3u) & 3u, h = (k >> 2u) & 1u, e = k & 3u;
+        uint l = l32_lane(c, g, h), s = l32_slot(c, g);
+        uint4 W = pair(t, kk, l);
+        uint idx = l32_byte4(W, s, 0u), sgn = l32_byte4(W, s, 2u);
+        uint ls = (uint(sc_lane(t, kk, l)) >> (4u * (c >> 3u))) & 15u;
+        ulong gr = iq2xxs_grid[idx];
+        char4 v = signed4(as_type<char4>(uint(h ? (gr >> 32) : gr)), sgn, 4u * h);
+        return float(v[e]) * float(d()[(t * nsb() + (kk >> 3u)) * 32u + c]) * float(2u * ls + 1u) * 0.125f;
+    }
+};
+template <> struct A10<FMT_IQ2XXS> {
+    enum : uint { KIND = A10_FOLD, TAB = 0u };
+    static void table(threadgroup uchar*, uint, uint) {}
+    struct Raw { uint4 W; uint sc; };
+    static Raw fetch(A10Mat<FMT_IQ2XXS> M, uint t, uint kk, uint l) { return {M.pair(t, kk, l), M.sc_lane(t, kk, l)}; }
+    template <typename B>
+    static void operand(thread B& b, A10Mat<FMT_IQ2XXS>, uint, uint, uint lane, Raw r, threadgroup const uchar*) {
+        // X order: lane h decodes the pair's slots 4 h .. 4 h + 3 whole (run g1 + 2 h).
+        const uint h = lane & 1u;
+        half4 f = half4((uint4(r.sc, r.sc >> 4u, r.sc >> 8u, r.sc >> 12u) & 15u) * 2u + 1u);
+        for (ushort c = 0; c < 4; ++c) {
+            const uint s = 4u * h + c, idx = l32_byte4(r.W, s, 0u), sgn = l32_byte4(r.W, s, 2u);
+            l32_put(b, c, l32_grid_h(iq2xxs_grid_h[2u * idx], f[c], sgn & 15u));
+            l32_put(b, ushort(c + 4), l32_grid_h(iq2xxs_grid_h[2u * idx + 1u], f[c], sgn >> 4u));
+        }
+    }
+    static float4 sb_coef(A10Mat<FMT_IQ2XXS> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * M.nsb() + sb) * 32u + c)) * 0.125f;
+    }
+};
+
+// IQ1_M (`iq1m.lw32`): pair 256B/blk (x,y idx; z qhl; w sc6), d 64B/sb.
+template <> struct A10Mat<FMT_IQ1M> {
+    device const uchar* w; uint rows, K;
+    A10Mat(device const uchar* w_, uint rows_, uint K_) : w(w_), rows(rows_), K(K_) {}
+    uint nblk() const { return K / 32u; }
+    uint nsb() const { return K / 256u; }
+    uint blocks() const { return (rows / 32u) * nblk(); }
+    ulong bytes() const { return ulong(blocks()) * 256u + ulong(rows / 32u) * nsb() * 64u; }
+    uint4 pair(uint t, uint kk, uint l) const { return reinterpret_cast<device const uint4*>(w)[(t * nblk() + kk) * 16u + (l >> 1u)]; }
+    device const half* d() const { return reinterpret_cast<device const half*>(w + blocks() * 256u); }
+    float value(uint n, uint k) const {
+        uint t = n >> 5u, c = n & 31u, kk = k >> 5u, g = (k >> 3u) & 3u, h = (k >> 2u) & 1u, e = k & 3u;
+        uint l = l32_lane(c, g, h), s = l32_slot(c, g);
+        uint4 W = pair(t, kk, l);
+        uint qhl = (W.z >> (4u * s)) & 15u;
+        uint q = iq1s_grid_gpu[l32_byte4(W, s, 0u) | ((qhl & 7u) << 8u)];
+        uint sc6 = (W.w >> (6u * (c >> 3u))) & 63u, sc = g < 2u ? (sc6 & 7u) : (sc6 >> 3u);
+        float delta = (qhl & 8u) ? -1.125f : -0.875f;
+        uint qq = ((h ? (q >> 4u) : q) >> (8u * e)) & 15u;
+        return (float(qq) + delta) * float(d()[(t * nsb() + (kk >> 3u)) * 32u + c]) * float(2u * sc + 1u);
+    }
+};
+template <> struct A10<FMT_IQ1M> {
+    enum : uint { KIND = A10_FOLD, TAB = 4096u };
+    static void table(threadgroup uchar* tg, uint tid, uint n) {
+        threadgroup ushort* g = reinterpret_cast<threadgroup ushort*>(tg);
+        for (uint i = tid; i < 2048u; i += n) {
+            uint q = iq1s_grid_gpu[i];
+            ushort e = 0;
+            for (uint v = 0u; v < 4u; ++v) e |= ushort(((q >> (8u * v)) & 3u) << (2u * v) | ((q >> (8u * v + 4u)) & 3u) << (2u * (4u + v)));
+            g[i] = e;
+        }
+    }
+    struct Raw { uint4 W; };
+    static Raw fetch(A10Mat<FMT_IQ1M> M, uint t, uint kk, uint l) { return {M.pair(t, kk, l)}; }
+    template <typename B>
+    static void operand(thread B& b, A10Mat<FMT_IQ1M>, uint, uint, uint lane, Raw r, threadgroup const uchar* tab) {
+        threadgroup const ushort* grid = reinterpret_cast<threadgroup const ushort*>(tab);
+        // X order: lane h decodes the pair's slots 4 h .. 4 h + 3 whole.
+        const uint h = lane & 1u;
+        for (ushort c = 0; c < 4; ++c) {
+            const uint s = 4u * h + c, qhl = (r.W.z >> (4u * s)) & 15u;
+            const uint sc6 = (r.W.w >> (6u * c)) & 63u, sc = h ? (sc6 >> 3u) : (sc6 & 7u);
+            const float k = float(2u * sc + 1u), dl = (qhl & 8u) ? -9.0f : -7.0f;
+            const ushort e = grid[l32_byte4(r.W, s, 0u) | ((qhl & 7u) << 8u)];
+            l32_put(b, c, half4((float4(l32_iq1_codes(e, 0u)) * 8.0f + dl) * k));
+            l32_put(b, ushort(c + 4), half4((float4(l32_iq1_codes(e, 1u)) * 8.0f + dl) * k));
+        }
+    }
+    static float4 sb_coef(A10Mat<FMT_IQ1M> M, uint t, uint sb, uint c) {
+        return float4(*reinterpret_cast<device const half4*>(M.d() + (t * M.nsb() + sb) * 32u + c)) * 0.125f;
+    }
+};
+
+// Generic Apple10 matmul2d tile driver (`a10_matrix`).
+template <uint F, typename OpT>
+inline auto a10_right(thread OpT& op) {
+    if constexpr (A10<F>::KIND == A10_U4 || A10<F>::KIND == A10_I8) return 0;
+    else return op.template get_right_input_cooperative_tensor<half, half, float>();
+}
+template <uint F, typename A0, typename OpT, typename BT>
+inline auto a10_dest(thread OpT& op, thread BT&) {
+    if constexpr (A10<F>::KIND == A10_U4) {
+        tensor<device uint4b_format, dextents<int, 2>, tensor_inline> bt(static_cast<device uchar*>(nullptr), dextents<int, 2>{32, 32}, array<int, 2>{1, 32});
+        auto b0 = bt.template slice<32, 32>(0, 0);
+        return op.template get_destination_cooperative_tensor<A0, decltype(b0), float>();
+    } else if constexpr (A10<F>::KIND == A10_I8) {
+        tensor<device int8_t, dextents<int, 2>, tensor_inline> bt(static_cast<device int8_t*>(nullptr), dextents<int, 2>{32, 32}, array<int, 2>{1, 32});
+        auto b0 = bt.template slice<32, 32>(0, 0);
+        return op.template get_destination_cooperative_tensor<A0, decltype(b0), float>();
+    } else {
+        return op.template get_destination_cooperative_tensor<A0, BT, float>();
+    }
+}
+template <uint F, typename BT, typename CT>
+inline bool a10_ok(thread const BT& b, thread const CT& c, uint lane, uint RG) {
+    if constexpr (A10<F>::KIND == A10_U4 || A10<F>::KIND == A10_I8)
+        return l32_dest_ok(c, lane, RG);
+    else return l32_map_ok(b, c, lane, RG);
+}
+
+// Zero-size-friendly TG table holder.
+template <uint N> struct A10Tab {
+    uchar data[N];
+    threadgroup uchar* ptr() threadgroup { return data; }
+};
+template <> struct A10Tab<0u> {
+    uint dummy;
+    threadgroup uchar* ptr() threadgroup { return nullptr; }
+};
+
+// `o` is the tile's 2 RG float4 sums a lane.
+template <uint F, ushort R, typename ATensor, typename SumPtr, typename Acc>
+inline void a10_matrix_t(typename A10MatOf<F>::T M, uint t, thread const ATensor& a, SumPtr xsum,
+                         uint blk0, uint blk1, uint lane, threadgroup const uchar* tab, Acc o, uint SR = R, uint a_blk0 = 0u) {
+    constexpr uint RG = R / 8u;
+    constexpr auto desc = matmul2d_descriptor(R, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a0 = a.template slice<32, R>(0, 0);
+    auto b = a10_right<F>(op);
+    auto c = a10_dest<F, decltype(a0)>(op, b);
+    bool ok = a10_ok<F>(b, c, lane, RG);
+    for (uint i = 0u; i < 2u * RG; ++i) o[i] = 0.0f;
+    uint c0 = l32_c0(lane), c1 = c0 + 16u, r0 = l32_r0(lane);
+
+    if constexpr (A10<F>::KIND == A10_G128) {
+        typename A10<F>::Raw r = A10<F>::fetch(M, t, blk0, lane);
+        for (uint grp = blk0 >> 2u; grp < (blk1 >> 2u); ++grp) {
+            for (ushort i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+            for (uint sub = 0u; sub < 4u; ++sub) {
+                uint kk = grp * 4u + sub;
+                typename A10<F>::Raw next = (kk + 1u < blk1) ? A10<F>::fetch(M, t, kk + 1u, lane) : r;
+                A10<F>::operand(b, r.W);
+                auto ak = a.template slice<32, R>(int((kk - a_blk0) * 32u), 0);
+                op.run(ak, b, c);
+                r = next;
+            }
+            float4 k0 = A10<F>::g128_coef(M, t, grp, c0), k1 = A10<F>::g128_coef(M, t, grp, c1);
+            for (uint g = 0u; g < RG; ++g) {
+                o[2u * g]      = fma(l32_quad(c, l32_elem(g)),            k0, o[2u * g]);
+                o[2u * g + 1u] = fma(l32_quad(c, ushort(l32_elem(g) + 8u)), k1, o[2u * g + 1u]);
+            }
+        }
+    } else if constexpr (A10<F>::KIND == A10_I8) {
+        for (uint kk = blk0; kk < blk1; ++kk) {
+            for (ushort i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+            tensor<device int8_t, dextents<int, 2>, tensor_inline> bb(
+                const_cast<device int8_t*>(M.qs_blk(t, kk)), dextents<int, 2>{32, 32}, array<int, 2>{1, 32});
+            auto bk = bb.template slice<32, 32>(0, 0);
+            auto ak = a.template slice<32, R>(int((kk - a_blk0) * 32u), 0);
+            op.run(ak, bk, c);
+            float4 k0 = A10<F>::block_coef(M, t, kk, c0), k1 = A10<F>::block_coef(M, t, kk, c1);
+            for (uint g = 0u; g < RG; ++g) {
+                o[2u * g]      = fma(l32_quad(c, l32_elem(g)),            k0, o[2u * g]);
+                o[2u * g + 1u] = fma(l32_quad(c, ushort(l32_elem(g) + 8u)), k1, o[2u * g + 1u]);
+            }
+        }
+    } else if constexpr (A10<F>::KIND == A10_U4) {
+        for (uint kk = blk0; kk < blk1; ++kk) {
+            for (ushort i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+            tensor<device uint4b_format, dextents<int, 2>, tensor_inline> bb(
+                const_cast<device uchar*>(M.qs_blk(t, kk)), dextents<int, 2>{32, 32}, array<int, 2>{1, 32});
+            auto bk = bb.template slice<32, 32>(0, 0);
+            auto ak = a.template slice<32, R>(int((kk - a_blk0) * 32u), 0);
+            op.run(ak, bk, c);
+            float4 a0c, k0c, a1c, k1c;
+            A10<F>::u4_close(M, t, kk, c0, a0c, k0c);
+            A10<F>::u4_close(M, t, kk, c1, a1c, k1c);
+            for (uint g = 0u; g < RG; ++g) {
+                float xs = xsum[(kk - a_blk0) * SR + r0 + 8u * g];
+                o[2u * g]      = fma(l32_quad(c, l32_elem(g)),            a0c, o[2u * g])      - k0c * xs;
+                o[2u * g + 1u] = fma(l32_quad(c, ushort(l32_elem(g) + 8u)), a1c, o[2u * g + 1u]) - k1c * xs;
+            }
+        }
+    } else if constexpr (A10<F>::KIND == A10_BLOCK) {
+        typename A10<F>::Raw r = A10<F>::fetch(M, t, blk0, lane);
+        for (uint kk = blk0; kk < blk1; ++kk) {
+            typename A10<F>::Raw next = (kk + 1u < blk1) ? A10<F>::fetch(M, t, kk + 1u, lane) : r;
+            for (ushort i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+            A10<F>::operand(b, M, t, kk, lane, r, tab);
+            auto ak = a.template slice<32, R>(int((kk - a_blk0) * 32u), 0);
+            op.run(ak, b, c);
+            float4 k0 = A10<F>::block_coef(M, t, kk, c0), k1 = A10<F>::block_coef(M, t, kk, c1);
+            for (uint g = 0u; g < RG; ++g) {
+                o[2u * g]      = fma(l32_quad(c, l32_elem(g)),            k0, o[2u * g]);
+                o[2u * g + 1u] = fma(l32_quad(c, ushort(l32_elem(g) + 8u)), k1, o[2u * g + 1u]);
+            }
+            r = next;
+        }
+    } else if constexpr (A10<F>::KIND == A10_FOLDMIN) {
+        typename A10<F>::Raw r = A10<F>::fetch(M, t, blk0, lane);
+        for (uint sb = blk0 >> 3u; sb < ((blk1 + 7u) >> 3u); ++sb) {
+            for (ushort i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+            float4 ms[2u * RG];
+            for (uint i = 0u; i < 2u * RG; ++i) ms[i] = 0.0f;
+            const uint jb0 = max(blk0, 8u * sb), jb1 = min(blk1, 8u * sb + 8u);
+            for (uint kk = jb0; kk < jb1; ++kk) {
+                typename A10<F>::Raw next = (kk + 1u < blk1) ? A10<F>::fetch(M, t, kk + 1u, lane) : r;
+                A10<F>::operand(b, M, t, kk, lane, r, tab);
+                auto ak = a.template slice<32, R>(int((kk - a_blk0) * 32u), 0);
+                op.run(ak, b, c);
+                float4 m0 = A10<F>::blk_m(M, t, kk, c0), m1 = A10<F>::blk_m(M, t, kk, c1);
+                for (uint g = 0u; g < RG; ++g) {
+                    float xs = xsum[(kk - a_blk0) * SR + r0 + 8u * g];
+                    ms[2u * g]      = fma(m0, float4(xs), ms[2u * g]);
+                    ms[2u * g + 1u] = fma(m1, float4(xs), ms[2u * g + 1u]);
+                }
+                r = next;
+            }
+            float4 d0, dm0, d1, dm1;
+            A10<F>::sb_dd(M, t, sb, c0, d0, dm0);
+            A10<F>::sb_dd(M, t, sb, c1, d1, dm1);
+            for (uint g = 0u; g < RG; ++g) {
+                o[2u * g]      = fma(l32_quad(c, l32_elem(g)),            d0, o[2u * g])      - dm0 * ms[2u * g];
+                o[2u * g + 1u] = fma(l32_quad(c, ushort(l32_elem(g) + 8u)), d1, o[2u * g + 1u]) - dm1 * ms[2u * g + 1u];
+            }
+        }
+    } else {  // A10_FOLD
+        typename A10<F>::Raw r = A10<F>::fetch(M, t, blk0, lane);
+        for (uint sb = blk0 >> 3u; sb < ((blk1 + 7u) >> 3u); ++sb) {
+            for (ushort i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+            const uint jb0 = max(blk0, 8u * sb), jb1 = min(blk1, 8u * sb + 8u);
+            for (uint kk = jb0; kk < jb1; ++kk) {
+                const typename A10<F>::Raw next = A10<F>::fetch(M, t, min(kk + 1u, blk1 - 1u), lane);
+                A10<F>::operand(b, M, t, kk, lane, r, tab);
+                auto ak = a.template slice<32, R>(int((kk - a_blk0) * 32u), 0);
+                op.run(ak, b, c);
+                r = next;
+            }
+            float4 k0 = A10<F>::sb_coef(M, t, sb, c0), k1 = A10<F>::sb_coef(M, t, sb, c1);
+            for (uint g = 0u; g < RG; ++g) {
+                o[2u * g]      = fma(l32_quad(c, l32_elem(g)),            k0, o[2u * g]);
+                o[2u * g + 1u] = fma(l32_quad(c, ushort(l32_elem(g) + 8u)), k1, o[2u * g + 1u]);
+            }
+        }
+    }
+    if (!ok) for (uint i = 0u; i < 2u * RG; ++i) o[i] = float4(as_type<float>(0x7fc00000u));
+}
+
+// Convenience wrappers for device and threadgroup half activation tables [R][K].
+template <uint F, ushort R, typename SumPtr, typename Acc>
+inline void a10_matrix_dev(typename A10MatOf<F>::T M, uint t, device half* x, uint K, SumPtr xsum,
+                           uint blk0, uint blk1, uint lane, threadgroup const uchar* tab, Acc o, uint SR = R, uint a_blk0 = 0u) {
+    auto a = tensor(x, dextents<int, 2>{int(K), int(R)}, array<int, 2>{1, int(K)});
+    a10_matrix_t<F, R>(M, t, a, xsum, blk0, blk1, lane, tab, o, SR, a_blk0);
+}
+template <uint F, ushort R, typename SumPtr, typename Acc>
+inline void a10_matrix_tg(typename A10MatOf<F>::T M, uint t, threadgroup half* x, uint K, SumPtr xsum,
+                          uint blk0, uint blk1, uint lane, threadgroup const uchar* tab, Acc o, uint SR = R, uint a_blk0 = 0u) {
+    auto a = tensor(x, dextents<int, 2>{int(K), int(R)}, array<int, 2>{1, int(K)});
+    a10_matrix_t<F, R>(M, t, a, xsum, blk0, blk1, lane, tab, o, SR, a_blk0);
+}
+
+// Compute 32-value sums of R rows of half activations in threadgroup memory: x[R][K] -> xsum[K/32][R].
+inline void a10_xsum32_tg(threadgroup const half* x, uint R, uint K, threadgroup float* xsum, uint tid, uint nthreads) {
+    uint lane = tid & 31u, sg = tid >> 5u, nsg = nthreads >> 5u;
+    uint nblk = K / 32u, total = nblk * R;
+    for (uint idx = sg; idx < total; idx += nsg) {
+        uint kk = idx / R, r = idx % R;
+        float s = simd_sum(float(x[r * K + kk * 32u + lane]));
+        if (lane == 0u) xsum[kk * R + r] = s;
+    }
+}
+inline void a10_xsum32_dev(device const half* x, uint R, uint K, device float* xsum, uint tid, uint nthreads) {
+    uint lane = tid & 31u, sg = tid >> 5u, nsg = nthreads >> 5u;
+    uint nblk = K / 32u, total = nblk * R;
+    for (uint idx = sg; idx < total; idx += nsg) {
+        uint kk = idx / R, r = idx % R;
+        float s = simd_sum(float(x[r * K + kk * 32u + lane]));
+        if (lane == 0u) xsum[kk * R + r] = s;
+    }
+}
+
+// An R-row tile's accumulator: two float4 a row group of 8 (`a10_matrix_t`'s `o`).
+#define A10_O(R) (2u * ((R) / 8u))
+// A split-K tile's partials.
+template <ushort R>
+inline void a10_reduce(uint sid, uint lane, threadgroup float4* part, thread float4* o, uint g0, uint KS) {
+    constexpr uint N = A10_O(R);
+    for (uint i = 0u; i < N; ++i) part[(sid * 32u + lane) * N + i] = o[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sid == g0)
+        for (uint q = 1u; q < KS; ++q)
+            for (uint i = 0u; i < N; ++i) o[i] += part[((g0 + q) * 32u + lane) * N + i];
+}
+template <ushort R> inline threadgroup float4* a10_slot(threadgroup float4* part, uint q, uint lane) { return part + (q * 32u + lane) * A10_O(R); }
+// Every value of an R-row tile's accumulator: f(row, column, value), the columns 0..31 of the tile.
+template <ushort R, class F>
+inline void a10_each(thread const float4* o, uint lane, thread F& f) {
+    const uint r0 = l32_r0(lane), c0 = l32_c0(lane), c1 = c0 + 16u;
+    for (uint g = 0u; g < R / 8u; ++g)
+        for (uint e = 0u; e < 4u; ++e) {
+            f(r0 + 8u * g, c0 + e, o[2u * g][e]);
+            f(r0 + 8u * g, c1 + e, o[2u * g + 1u][e]);
+        }
+}
+// A step's live rows pick the tile: 8 rows while they fit, else ROWS.
+#define TILE_ROWS(rows) ((rows) <= 8u ? 8u : ROWS)
+#define BY_ROWS(rows, CALL) do { if ((rows) <= 8u) { constexpr ushort R = 8u; CALL; } else { constexpr ushort R = ROWS; CALL; } } while (0)
+
+// Native BF16 matmul2d tile: R rows of bfloat x [K, R] against row-major bfloat w [N, K] (zero repacking!).
+template <ushort R, typename ATensor>
+inline void a10_bf16_t(device const ushort* w, uint N, uint K, uint t, thread const ATensor& a,
+                       uint blk0, uint blk1, thread float4* o, uint a_blk0 = 0u) {
+    constexpr uint RG = R / 8u;
+    constexpr auto desc = matmul2d_descriptor(R, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto b = tensor(const_cast<device bfloat*>(reinterpret_cast<device const bfloat*>(w)),
+                    dextents<int, 2>{int(K), int(N)}, array<int, 2>{1, int(K)});
+    auto a0 = a.template slice<32, R>(0, 0);
+    auto b0 = b.template slice<32, 32>(0, 0);
+    auto c = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    for (ushort i = 0; i < c.get_capacity(); ++i) c[i] = 0.0f;
+    for (uint kk = blk0; kk < blk1; ++kk) {
+        auto ak = a.template slice<32, R>(int((kk - a_blk0) * 32u), 0);
+        auto bk = b.template slice<32, 32>(int(kk * 32u), int(t * 32u));
+        op.run(ak, bk, c);
+    }
+    for (uint g = 0u; g < RG; ++g) {
+        o[2u * g]      = l32_quad(c, l32_elem(g));
+        o[2u * g + 1u] = l32_quad(c, ushort(l32_elem(g) + 8u));
+    }
+}
+
+// The integer tile's shared pieces.
+template <typename E, typename OpT, typename AT, typename BT>
+inline auto i8_dest(thread OpT& op, thread AT&, thread BT&) { return op.template get_destination_cooperative_tensor<AT, BT, E>(); }
+// A destination's quads times their columns' integer scales, into the superblock's sums.
+template <uint RG, typename CT>
+inline void i8_close(thread const CT& c, int4 s0, int4 s1, thread int4* is) {
+    for (uint g = 0u; g < RG; ++g) {
+        const ushort e0 = l32_elem(g), e1 = ushort(e0 + 8u);
+        is[2u * g]      += int4(c[e0], c[e0 + 1], c[e0 + 2], c[e0 + 3]) * s0;
+        is[2u * g + 1u] += int4(c[e1], c[e1 + 1], c[e1 + 2], c[e1 + 3]) * s1;
+    }
+}
+
+// The integer experts
+inline uint sign4(uint g, uint s4) { const uint b = (s4 * 0x00204081u) & 0x01010101u; return (g ^ (b * 255u)) + b; }
+template <uint F> struct I8 { enum : bool { ON = false }; };  // a format without an integer operand
+// A format's integer operand.
+template <> struct I8<FMT_IQ3S> {
+    enum : bool { ON = true };
+    static constexpr float step() { return 1.0f; }
+    static uint4 fetch(A10Mat<FMT_IQ3S> M, uint t, uint kk, uint l) { return M.lane(t, kk, l); }
+    static void values(thread char4 (&v)[8], uint4 W, uint) {
+        for (ushort s = 0; s < 8; ++s) v[s] = as_type<char4>(sign4(iq3s_grid[A10Mat<FMT_IQ3S>::index(W, s)], (W.z >> (4u * s)) & 15u));
+    }
+    static device const ushort* scales(A10Mat<FMT_IQ3S> M, uint t, uint kk) { return reinterpret_cast<device const ushort*>(M.w + (t * M.nblk() + kk) * 432u + 416u); }
+};
+template <> struct I8<FMT_IQ3XXS> {
+    enum : bool { ON = true };
+    static constexpr float step() { return 0.25f; }
+    static uint4 fetch(A10Mat<FMT_IQ3XXS> M, uint t, uint kk, uint l) { return M.lane(t, kk, l); }
+    static void values(thread char4 (&v)[8], uint4 W, uint) {
+        for (ushort s = 0; s < 8; ++s) v[s] = as_type<char4>(sign4(iq3xxs_grid[A10Mat<FMT_IQ3XXS>::index(W, s)], (W.z >> (4u * s)) & 15u));
+    }
+    static device const ushort* scales(A10Mat<FMT_IQ3XXS> M, uint t, uint kk) { return reinterpret_cast<device const ushort*>(M.w + (t * M.nblk() + kk) * 400u + 384u); }
+};
+template <> struct I8<FMT_IQ2XXS> {
+    enum : bool { ON = true };
+    static constexpr float step() { return 0.125f; }
+    static uint4 fetch(A10Mat<FMT_IQ2XXS> M, uint t, uint kk, uint l) { return M.pair(t, kk, l); }
+    static void values(thread char4 (&v)[8], uint4 W, uint lane) {
+        // X order: lane h decodes the pair's slots 4 h .. 4 h + 3 whole (run g1 + 2 h).
+        const uint h = lane & 1u;
+        for (ushort c = 0; c < 4; ++c) {
+            const uint s = 4u * h + c, sg = l32_byte4(W, s, 2u);
+            const ulong gr = iq2xxs_grid[l32_byte4(W, s, 0u)];
+            v[c] = as_type<char4>(sign4(uint(gr), sg & 15u));
+            v[c + 4] = as_type<char4>(sign4(uint(gr >> 32), sg >> 4u));
+        }
+    }
+    static device const ushort* scales(A10Mat<FMT_IQ2XXS> M, uint t, uint kk) { return reinterpret_cast<device const ushort*>(M.w + M.blocks() * 256u) + (t * M.nblk() + kk) * 8u; }
+};
+// The int8 operand of `a10_i8`.
+template <ushort R, typename P, typename DX>
+struct I8Rows {
+    P x;
+    DX xd;
+    uint K;
+    auto at(uint kk) const {
+        return tensor(x, dextents<int, 2>{int(K), int(R)}, array<int, 2>{1, int(K)}).template slice<32, R>(int(kk * 32u), 0);
+    }
+    float dx(uint r, uint sb) const { return xd[r * (K / 256u) + sb]; }
+};
+template <ushort R, typename P, typename DX>
+inline I8Rows<R, P, DX> i8_rows(P x, DX xd, uint K) { return I8Rows<R, P, DX>{x, xd, K}; }
+// The same rows in a blocked table [K / 32][rows][32].
+template <ushort R>
+struct I8Blocks {
+    device int8_t* x;
+    device const float* xd;
+    uint K;
+    ulong bstride;
+    auto at(uint kk) const { return tensor(x + kk * bstride, dextents<int, 2>{32, int(R)}, array<int, 2>{1, 32}); }
+    float dx(uint r, uint sb) const { return xd[r * (K / 256u) + sb]; }
+};
+
+template <uint F, ushort R, typename S>
+inline void a10_i8(A10Mat<F> M, uint t, thread S& src, uint K, uint sb0, uint sb1, uint lane, thread float4* o) {
+    constexpr uint RG = R / 8u;
+    constexpr auto desc = matmul2d_descriptor(R, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);  // overwrites c
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a0 = src.at(sb0 * 8u);
+    auto b = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
+    auto c = i8_dest<int>(op, a0, b);
+    const uint c0 = l32_c0(lane), r0 = l32_r0(lane), nsb = K / 256u;
+    for (uint i = 0u; i < 2u * RG; ++i) o[i] = 0.0f;
+    for (uint sb = sb0; sb < sb1; ++sb) {
+        int4 is[2u * RG];
+        for (uint i = 0u; i < 2u * RG; ++i) is[i] = 0;
+        for (uint kk = sb * 8u; kk < sb * 8u + 8u; ++kk) {
+            char4 v[8];
+            I8<F>::values(v, I8<F>::fetch(M, t, kk, lane), lane);
+            for (ushort s = 0; s < 8; ++s) for (ushort e = 0; e < 4; ++e) b[4 * s + e] = v[s][e];
+            if (kk == sb0 * 8u) op.run(a0, b, c);
+            else { auto ak = src.at(kk); op.run(ak, b, c); }
+            const uint4 u = uint4(*reinterpret_cast<device const ushort4*>(I8<F>::scales(M, t, kk) + (c0 & 7u)));
+            const uint sh = 4u * (c0 >> 3u);
+            i8_close<RG>(c, int4((u >> sh) & 15u) * 2 + 1, int4((u >> (sh + 8u)) & 15u) * 2 + 1, is);
+        }
+        device const half* d = M.d() + (t * nsb + sb) * 32u + c0;
+        const float4 d0 = float4(*reinterpret_cast<device const half4*>(d)) * I8<F>::step();
+        const float4 d1 = float4(*reinterpret_cast<device const half4*>(d + 16u)) * I8<F>::step();
+        for (uint g = 0u; g < RG; ++g) {
+            const float dx = src.dx(r0 + 8u * g, sb);
+            o[2u * g]      += float4(is[2u * g]) * (d0 * dx);
+            o[2u * g + 1u] += float4(is[2u * g + 1u]) * (d1 * dx);
+        }
+    }
+}
+
+template <uint F>
+inline void a10_i8_rows(A10Mat<F> M, uint t, device const int8_t* x, device const float* xd, uint K, uint row, uint sb0, uint sb1,
+                        uint lane, thread float4* o) {
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply);  // overwrites c
+    matmul2d<desc, execution_simdgroups<1>> op;
+    auto a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int>();
+    auto b = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int>();
+    auto c = i8_dest<int>(op, a, b);
+    const uint c0 = l32_c0(lane), nsb = K / 256u;
+    const bool on = row < ROWS;
+    device const int8_t* xr = x + ulong(on ? row : 0u) * K + c0;
+    for (ushort e = 0; e < 4; ++e) { a[4 + e] = 0; a[12 + e] = 0; }
+    o[0] = 0.0f; o[1] = 0.0f;
+    for (uint sb = sb0; sb < sb1; ++sb) {
+        int4 is[2];
+        is[0] = 0; is[1] = 0;
+        for (uint kk = sb * 8u; kk < sb * 8u + 8u; ++kk) {
+            char4 v[8];
+            I8<F>::values(v, I8<F>::fetch(M, t, kk, lane), lane);
+            for (ushort s = 0; s < 8; ++s) for (ushort e = 0; e < 4; ++e) b[4 * s + e] = v[s][e];
+            const char4 lo = on ? *reinterpret_cast<device const char4*>(xr + kk * 32u) : char4(0);
+            const char4 hi = on ? *reinterpret_cast<device const char4*>(xr + kk * 32u + 16u) : char4(0);
+            for (ushort e = 0; e < 4; ++e) { a[e] = lo[e]; a[8 + e] = hi[e]; }
+            op.run(a, b, c);
+            const uint4 u = uint4(*reinterpret_cast<device const ushort4*>(I8<F>::scales(M, t, kk) + (c0 & 7u)));
+            const uint sh = 4u * (c0 >> 3u);
+            i8_close<1>(c, int4((u >> sh) & 15u) * 2 + 1, int4((u >> (sh + 8u)) & 15u) * 2 + 1, is);
+        }
+        device const half* d = M.d() + (t * nsb + sb) * 32u + c0;
+        const float4 d0 = float4(*reinterpret_cast<device const half4*>(d)) * I8<F>::step();
+        const float4 d1 = float4(*reinterpret_cast<device const half4*>(d + 16u)) * I8<F>::step();
+        const float dx = on ? xd[row * nsb + sb] : 0.0f;
+        o[0] += float4(is[0]) * (d0 * dx);
+        o[1] += float4(is[1]) * (d1 * dx);
+    }
+}

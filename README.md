@@ -6,6 +6,8 @@ Run local `.uma` models in [Pi](https://github.com/earendil-works/pi) on your ow
 - **One command:** `/warp` finds models on Hugging Face, downloads them and runs them.
 - **Fitted to your GPU:** the first load picks the largest context window that your GPU holds.
 
+The models are built with [Forge](https://www.sipp.sh/forge), our model compiler.
+
 ## Requirements
 
 | Platform | GPU |
@@ -131,4 +133,7 @@ See [development](https://github.com/noumena-labs/lemon-pi/blob/main/docs/DEVELO
 
 ## License
 
-Apache-2.0.
+Apache-2.0, except the model sources in
+[workspace](https://github.com/noumena-labs/lemon-pi/tree/main/workspace), which have
+[their own license](https://github.com/noumena-labs/lemon-pi/blob/main/workspace/README.md#license).
+The npm packages do not include them.

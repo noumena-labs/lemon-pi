@@ -1,0 +1,35 @@
+inline uint path_row(uint2 path,uint depth) { return (path[depth>>3u]>>(4u*(depth&7u)))&15u; }
+inline uint2 path_with(uint2 path,uint depth,uint row) { path[depth>>3u]|=row<<(4u*(depth&7u)); return path; }
+
+// One recurrence row on one state row (this lane's four columns).
+inline float4 gdn_row_step(float4 state,float4 k4,float v,float2 eb) {
+    float4 s=state*eb.x;
+    float delta=eb.y*(v-simd_sum(dot(s,k4)));
+    return s+k4*delta;
+}
+
+// Lazy settle.
+constant uint GDN_PEND_ROWS = 8u;
+constant uint GDN_PEND_WORDS = 2u * GDN_VDIM + 256u;
+constant uint GDN_STATE_WORDS = GDN_VHEADS * GDN_HDIM * GDN_HDIM;
+// A thread owns the state rows sg + 8 m, m < GDN_HELD, in columns 4 lane..4 lane + 3.
+constant uint GDN_HELD = GDN_HDIM / NUM_SG;
+inline uint gdn_pending_count(device const uint* mtp_slot) { return mtp_slot[1] & 255u; }
+inline uint gdn_pending_half(device const uint* mtp_slot) { return (mtp_slot[1] >> 8u) & 1u; }
+inline uint2 gdn_pending_path(device const uint* mtp_slot) { return uint2(mtp_slot[2], mtp_slot[3]); }
+// Row `row` of pending half `part`.
+inline device float* gdn_pending(device float* gdn_state, uint part, uint row) {
+    return gdn_state + GDN_STATE_WORDS + (part * GDN_PEND_ROWS + row) * GDN_PEND_WORDS;
+}
+// The last step's committed rows onto this thread's held state rows, in depth order.
+inline void gdn_replay_pending(thread float4* held, device float* words, device const uint* mtp_slot, uint h, uint lane, uint sg_id) {
+    uint settle=gdn_pending_count(mtp_slot), part=gdn_pending_half(mtp_slot);
+    uint2 path=gdn_pending_path(mtp_slot);
+    for(uint d=0u;d<settle;++d) {
+        device const float* pending=gdn_pending(words,part,path_row(path,d));
+        float4 k4=reinterpret_cast<device const float4*>(pending+h*GDN_HDIM)[lane];
+        float2 eb=float2(pending[2u*GDN_VDIM+2u*h],pending[2u*GDN_VDIM+2u*h+1u]);
+        device const float* v=pending+GDN_VDIM+h*GDN_HDIM+sg_id;
+        for(uint m=0u;m<GDN_HELD;++m) held[m]=gdn_row_step(held[m],k4,v[NUM_SG*m],eb);
+    }
+}

@@ -1,0 +1,191 @@
+// The prompt pass's routing.
+
+constant uint ZHA_PN = ATT_N / ZHA_RP;  // nodes a scoring tile
+constant uint ZHA_PQ = 48u;  // a block's queries
+constant uint ZHA_LIST_MAX = ZHA_MAX_LEAVES + 40u;  // the sink, the routed leaves, a 2,048-row sub-request's tail
+constant uint ZHA_PROBS_AT = 2080u;  // floats: past the list, 16-byte aligned
+
+struct ZhaPromptTG {
+    threadgroup float* scores;
+    threadgroup float* region;
+    threadgroup float* colk;
+    threadgroup float* colb;
+    threadgroup uint* bits;
+    threadgroup atomic_uint* u2;
+    threadgroup float* red;
+    threadgroup uint* count;
+};
+
+// The k-th set bit (ascending) of the 64-bit mask.
+inline uint zha_nth_bit(uint u0, uint u1, uint k) {
+    uint c0 = popcount(u0);
+    uint w = k < c0 ? u0 : u1, kk = k < c0 ? k : k - c0;
+    for (uint i = 0u; i < kk; ++i) w &= w - 1u;
+    return (k < c0 ? 0u : 32u) + ctz(w);
+}
+
+// Route a block: `q` its 48 queries ([48][256] halves, logit-ready), the first `nq` valid.
+inline uint zha_prompt_route(device half* q, uint nq, device uchar* zha_tree, uint max_seq, uint kvh, uint n_c,
+                             uint tail_end, float p2, float keep, uint active, thread const ZhaPromptTG& m, uint lidx,
+                             uint lane, uint sg) {
+    constexpr ushort N = ushort(ATT_N), D = ushort(HEAD_DIM), M = ushort(ZHA_PQ);
+    ZhaTree t = zha_tree_of(zha_tree, max_seq);
+    uint n2c = n_c / ZHA_C;
+    int cols = int(t.nodes * ZHA_RP);
+    auto qt = tensor(q, dextents<int, 2>{int(D), int(M)}, array<int, 2>{1, int(D)}).template slice<D, M>(0, 0);
+    auto kt = tensor(reinterpret_cast<device int8_t*>(t.kp) + ulong(kvh) * t.nodes * ZHA_KPB,
+                     dextents<int, 2>{int(D), cols}, array<int, 2>{1, int(D)});
+    auto s0 = tensor(m.scores, dextents<int, 2>{int(N), int(M)}, array<int, 2>{1, int(N)}).template slice<N, M>(0, 0);
+    auto k0 = kt.template slice<D, N>(0, 0);
+    constexpr auto desc = matmul2d_descriptor(M, N, D, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<8>> mm;
+
+    // Nodes first .. first + count - 1 (count <= ZHA_PN) scored for the 48 queries into `scores`; two barriers.
+    auto tile = [&](uint first, uint count) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // the last tile's readers are done
+        if (lidx < N) {
+            uint j = lidx / ZHA_RP, r = lidx % ZHA_RP;
+            bool on = j < count && r < active;
+            ulong slot = zha_slot(t, kvh, first + min(j, count - 1u));
+            m.colk[lidx] = on ? t.ks[slot * ZHA_R + r] : 0.0f;
+            m.colb[lidx] = on ? t.bf[slot * ZHA_R + r].x : NEG_INF;
+        }
+        auto s = mm.template get_destination_cooperative_tensor<decltype(qt), decltype(k0), float>();
+        for (ushort i = 0; i < s.get_capacity(); ++i) if (s.is_valid_element(i)) s[i] = 0.0f;
+        int c0 = int(first * ZHA_RP);
+        if (c0 + int(N) <= cols) {
+            auto kp = kt.template slice<D, N>(0, c0);
+            mm.run(qt, kp, s);
+        } else {
+            auto kp = kt.slice(0, c0);  // past the plane's end
+            mm.run(qt, kp, s);
+        }
+        s.store(s0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    };
+    // Query f's score of the tile's node j: its best reference's tangent.
+    auto node = [&](uint f, uint j) {
+        float v = NEG_INF;
+        for (uint r = 0u; r < ZHA_RP; ++r) {
+            uint c = ZHA_RP * j + r;
+            v = max(v, m.scores[f * N + c] * m.colk[c] + m.colb[c]);
+        }
+        return v;
+    };
+    // A thread of the first 192 owns query f = lidx / 4 and a quarter of a tile's nodes.
+    bool owner = lidx < 4u * ZHA_PQ;
+    uint f = min(lidx / 4u, ZHA_PQ - 1u), j0 = (lidx % 4u) * (ZHA_PN / 4u);
+
+    threadgroup float* l2 = m.region;
+    if (lidx < 2u) atomic_store_explicit(m.u2 + lidx, 0u, memory_order_relaxed);
+    if (lidx < ZHA_MAX_LEAVES / 32u) m.bits[lidx] = 0u;
+    if (n2c > 0u) {
+        for (uint first = 0u; first < n2c; first += ZHA_PN) {
+            uint count = min(ZHA_PN, n2c - first);
+            tile(t.n1 + first, count);
+            if (owner) {
+                for (uint j = j0; j < j0 + ZHA_PN / 4u; ++j) if (j < count) l2[f * 64u + first + j] = node(f, j);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint qi = sg; qi < nq; qi += 8u) {
+            auto score = [&](uint i) { return l2[qi * 64u + i]; };
+            float tau = zha_threshold(score, n2c, p2, lane);
+            bool on0 = lane < n2c && l2[qi * 64u + lane] >= tau;
+            bool on1 = lane + 32u < n2c && l2[qi * 64u + lane + 32u] >= tau;
+            uint m0 = simd_or(on0 ? 1u << lane : 0u), m1 = simd_or(on1 ? 1u << lane : 0u);
+            if (lane == 0u) {
+                atomic_fetch_or_explicit(m.u2, m0, memory_order_relaxed);
+                atomic_fetch_or_explicit(m.u2 + 1u, m1, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint u0 = atomic_load_explicit(m.u2, memory_order_relaxed), u1 = atomic_load_explicit(m.u2 + 1u, memory_order_relaxed);
+    uint np = popcount(u0) + popcount(u1), orphan0 = n2c * ZHA_C;
+    uint ptiles = np * (ZHA_C / ZHA_PN), tiles = ptiles + (n_c - orphan0 + ZHA_PN - 1u) / ZHA_PN;
+    auto tile_first = [&](uint i, thread uint& count) {
+        if (i < ptiles) {
+            count = ZHA_PN;
+            return zha_nth_bit(u0, u1, i / (ZHA_C / ZHA_PN)) * ZHA_C + (i % (ZHA_C / ZHA_PN)) * ZHA_PN;
+        }
+        uint first = orphan0 + (i - ptiles) * ZHA_PN;
+        count = min(ZHA_PN, n_c - first);
+        return first;
+    };
+
+    float lm = NEG_INF, lz = 0.0f;
+    for (uint i = 0u; i < tiles; ++i) {
+        uint count, first = tile_first(i, count);
+        tile(first, count);
+        if (owner) {
+            for (uint j = j0; j < j0 + ZHA_PN / 4u; ++j) {
+                if (j >= count || first + j == 0u) continue;
+                float s = node(f, j), nm = max(lm, s);
+                lz = lz * exp(lm - nm) + exp(s - nm);
+                lm = nm;
+            }
+        }
+    }
+    for (ushort x = 1; x < 4; x <<= 1) {  // a query's four owners are adjacent lanes
+        float om = simd_shuffle_xor(lm, x), oz = simd_shuffle_xor(lz, x), nm = max(lm, om);
+        lz = lz * exp(lm - nm) + oz * exp(om - nm);
+        lm = nm;
+    }
+    float logsum = lm + log(lz);
+
+    threadgroup float* pooled = m.region;
+    for (uint i = lidx; i < n_c; i += 256u) pooled[i] = 0.0f;
+    for (uint i = 0u; i < tiles; ++i) {
+        uint count, first = tile_first(i, count);
+        tile(first, count);
+        if (owner) {
+            for (uint j = j0; j < j0 + ZHA_PN / 4u; ++j) {
+                bool on = f < nq && j < count && first + j != 0u;
+                float e = on ? exp(node(f, j) - logsum) : 0.0f;
+                m.scores[f * N + ZHA_RP * j] = e;  // node j's first column: only this thread reads it
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint j = lidx / 16u, part = lidx % 16u;
+        float a = 0.0f;
+        for (uint qi = part; qi < nq; qi += 16u) a += m.scores[qi * N + ZHA_RP * j];
+        for (ushort x = 1; x < 16; x <<= 1) a += simd_shuffle_xor(a, x);
+        if (part == 0u && j < count && first + j != 0u) pooled[first + j] = a;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint i = lidx; i < n_c; i += 256u) {
+        float v = pooled[i];
+        pooled[i] = v > 0.0f ? log(v) : NEG_INF;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tau = zha_threshold_tg(pooled, n_c, keep, lidx, lane, sg, 256u, 8u, m.red);
+    for (uint w = sg; w < (n_c + 31u) / 32u; w += 8u) {
+        uint leaf = 32u * w + lane;
+        bool on = leaf < n_c && pooled[leaf] > NEG_INF && pooled[leaf] >= tau;
+        uint v = simd_or(on ? 1u << lane : 0u);
+        if (lane == 0u) m.bits[w] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // The list: the sink, the selected leaves (lane l owns words 4l .. 4l + 3), the tail.
+    threadgroup ushort* list = reinterpret_cast<threadgroup ushort*>(m.region);
+    if (sg == 0u) {
+        uint words[4], mine = 0u;
+        for (uint k = 0u; k < 4u; ++k) {
+            words[k] = m.bits[4u * lane + k];
+            mine += popcount(words[k]);
+        }
+        uint at = 1u + simd_prefix_exclusive_sum(mine), routed = simd_sum(mine);
+        for (uint k = 0u; k < 4u; ++k) {
+            for (uint v = words[k]; v != 0u; v &= v - 1u) list[at++] = ushort((4u * lane + k) * 32u + ctz(v));
+        }
+        if (lane == 0u) list[0] = 0;
+        for (uint c = n_c + lane; c < tail_end; c += 32u) list[1u + routed + c - n_c] = ushort(c);
+        if (lane == 0u) *m.count = 1u + routed + (tail_end - n_c);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return *m.count;
+}

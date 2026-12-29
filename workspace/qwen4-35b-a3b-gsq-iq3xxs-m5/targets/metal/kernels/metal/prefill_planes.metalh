@@ -1,0 +1,23 @@
+// The prompt chunk's planes, on Metal: only those a kernel of prefill.metal or prefill_head.metal binds.
+#pragma once
+//! plane rows: 4 bytes
+// The chunk's token embedding rows (BF16, 4,096 bytes a row), named by `pf_tok_ids` and gathered by `pf_tok_copy`.
+//! plane ptok_idx: 8192 * 4 bytes
+//! plane ptok_rows: 8192 * 4096 bytes unfilled
+//! plane pres: 64 * 4 * 8192 * 32 * 2 bytes unfilled
+//! plane pirms: 8192 * 4 * 4 bytes
+//! plane plo: 4 * 4 * 8192 * 272 * 4 bytes unfilled
+//! plane psq: 4 * 8192 * 4 * 4 bytes
+//! plane lq: 8224 * 256 * 2 bytes unfilled
+//! plane pgain: 8192 * 4 * 4 bytes
+//! plane pmix: 8224 * 2048 * 2 bytes unfilled
+//! plane xq: 8224 * 4096 * 2 bytes unfilled
+//! plane px8: 8192 * 4096 bytes unfilled
+//! plane pxd: 8192 * 16 * 4 bytes
+//! plane pxs: 8192 * 128 * 2 bytes
+//! plane y: 768 * 8192 * 16 * 2 bytes unfilled
+//! plane pba: 8192 * 64 * 4 bytes unfilled
+//! plane prt: 8192 * 272 * 4 bytes unfilled
+//! plane sq: 8224 * 512 * 2 bytes unfilled
+//! plane prope: 8195 * 64 * 4 bytes
+//! plane pdc: 8192 * 2048 * 4 bytes unfilled

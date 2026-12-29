@@ -1,0 +1,50 @@
+[package]
+id          = "96098809-9e7c-49d5-8d7f-cb5e9fa01906"
+name        = "qwen4-35b-a3b-gsq-iq3xxs-cuda"
+description = "Qwen4 35B A3B GSQ-RCO IQ3_XXS with the DFlash2 drafter and the vision tower; CUDA target, with the n-gram table in host memory."
+
+[authorship]
+license = "LicenseRef-MITNC-1.1"
+
+# The base checkpoint: Qwen4 35B A3B in GSQ-RCO IQ3_XXS (ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF).
+# Shard 1 is the model. Shard 2 is the Q8_0 n-gram table.
+[model]
+name    = "qwen4-35b-a3b-gsq-iq3xxs-cuda"
+arch    = "qwen4exp"
+display = "qwen4-35b-a3b-gsq-iq3xxs-cuda"
+rope    = "partial"
+quant   = "gsq"
+source  = "../../.models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"
+chat    = "qwen3_coder"
+
+# The drafter: DFlash2 (RadixArk/Qwen4-35B-A3B-Dflash2), its 36 projections quantized to int4 with GPTQ.
+[[model.component]]
+name = "dflash2"
+source = "checkpoints/Qwen4-35B-A3B-DFlash2-BF16-gptq-w4a16.gguf"
+architecture = "dflash"
+sha256 = "9b910baad215e2f74f1d23586e2034169a76d62acfab3804d570db450fd423e9"
+
+# The image tower: Qwen's vision encoder in BF16.
+[[model.component]]
+name = "mmproj"
+source = "../../.models/Qwen4-35B-A3B-mmproj/mmproj-BF16.gguf"
+architecture = "clip"
+sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+
+[serving]
+# One prompt row for each 32 x 32 pixels of an image.
+image = { placeholder = "<|image_pad|>", token_pixels = 32, row_bytes = 4096 }
+reasoning_efforts = ["xhigh", "high", "low"]
+# The checkpoint's template. With tools, the effort line comes after the system text.
+chat_template_file = "serving/chat-template.jinja"
+# Pi's opening prompt. Its state is captured at build time, so a Pi conversation starts from it.
+baked_prompt = "serving/pi-prompt.json"
+
+[[target]]
+backend = "cuda"
+ptx = 80
+# A turn continues from the end of the last prompt and prefills only what is new.
+continues = true
+reprefill_decoded = true
+# The last eight prompt rows stay out of the recurrent state, because the next turn can render them differently.
+prompt_tail = 8

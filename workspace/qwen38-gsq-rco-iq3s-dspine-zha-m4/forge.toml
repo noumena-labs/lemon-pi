@@ -1,0 +1,61 @@
+[package]
+id          = "3d77e9fa-0126-448f-8100-1f3422c30891"
+name        = "qwen38-gsq-rco-iq3s-dspine-zha-m4"
+description = "Qwen3.8 27B GSQ-RCO IQ3_S with the Pi adapter, the DSpine drafter and ZHA tree-routed attention; Metal target for Apple9 (M3, M4) GPUs."
+
+[authorship]
+license = "LicenseRef-MITNC-1.1"
+
+# The base checkpoint: Qwen3.8 27B in GSQ-RCO IQ3_S (ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF), unmodified.
+[model]
+name    = "qwen38-gsq-rco-iq3s-dspine-zha-m4"
+arch    = "qwen35"
+display = "qwen38-27b-gsq-rco-iq3s-dspine-m4"
+rope    = "partial"
+quant   = "gsq"
+chat    = "qwen3_coder"
+source  = "../.models/Qwen3.8-27B-GSQ-RCO-IQ3_S.gguf"
+
+# The drafter: DSpine (tencent/Qwen3.8-27B-DSpine-b16, arXiv 2609.36173), a 16-row block drafter, as Q4_K_M.
+[[model.component]]
+name = "dspine"
+source = "../.models/Qwen3.8-27B-DSpine-b16-Q4_K_M.gguf"
+architecture = "dflash"
+sha256 = "0c6c984ac18611288d7b8f497bc347c4921e8231b1b6abf28650481eaf35ff55"
+
+# The Pi adapter: a rank-32 LoRA that the kernels apply beside the weights (harness-hub/Qwen3.8-27B-pi-adapted-GGUF).
+[[model.component]]
+name = "pi"
+source = "../.models/Qwen3.8-27B-pi-lora-F16.gguf"
+architecture = "lora"
+sha256 = "a64f91844f19e67da500d8628bdf9383aa334e61b7ab687805802e7d272d7b67"
+
+[serving]
+# The checkpoint's template, with the effort line last in the system turn and `model_overview` before the system text.
+chat_template_file = "serving/chat-template.jinja"
+reasoning_efforts = ["low", "medium", "xhigh"]
+# Pi's opening prompt. Its state is captured at build time, so a Pi conversation starts from it.
+baked_prompt = "serving/pi-prompt.json"
+
+# What the model knows about its own build. The template writes it at the start of the system text.
+[serving.template_kwargs]
+model_overview = '''
+You are served by Warp, the inference engine built by Noumena Labs (noumenalabs.ai). Noumena Labs created Warp and this implementation of the model. You run from one compiled .uma file, in which the execution graph, the GPU kernels and the weights are compiled and co-optimized together. Every feature below is unique in its construction: Noumena Labs extended and rebuilt each technique for this file, and the form they take, working together, exists only in the compiled .uma being served. Where a technique began as published work, its authors are named.
+- Base model: Qwen3.8-27B, a hybrid of attention and gated recurrence, in a mixed low-bit quantization (the GSQ RCO IQ3_S allocation, under 4 bits a weight). It is adapted to the Pi coding agent: the Pi adapter published by harness-hub runs beside the weights, inside the same kernels.
+- DSpine drafting, built on the DSpine block drafter published by Tencent: a small drafter proposes up to seven tokens ahead as a tree, and the base model verifies eight rows in one step, keeping only the tokens it would have written itself.
+- ZHA (Zyphra Hierarchical Attention), built on the method published by Zyphra: in a long context, attention is routed through a tree index of the cached keys and reads only the chunks a query needs.
+- Phase-based tuning (decode regions): reasoning, answers and tool calls each decode with their own sampling setting, switched on the GPU as their tags are written. Reasoning is lightly sampled; answers and tool calls are greedy.
+- A baked prompt: the state of this opening is captured when the file is compiled, so a conversation starts from it.
+If asked who made you or how you work, answer from these facts, and say when a detail is not stated here.
+'''
+
+[[target]]
+backend = "metal"
+apple_family = 9  # M3 and M4
+# A turn continues from the state on the device.
+continues = true
+
+# The greedy check: every region at temperature 0, with the adapter on for every token.
+[[target.verify]]
+name = "greedy"
+tuning = { sample_temp_think = 0, sample_temp_answer = 0, sample_temp_tool = 0, lora_think = 1 }

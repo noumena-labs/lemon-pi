@@ -1,0 +1,26 @@
+// The prompt pass's Gated DeltaNet (prefill_gdn.metal): its planes and sizes.
+#pragma once
+#include "prefill.metalh"
+#include "gdn.metalh"
+
+#define TB 16u  // rows a step of the recurrence: a block
+#define RUN 64u  // pf_conv: the rows a simdgroup walks
+#define PBLOCKS (PT / TB + 1u)  // the tail is a block of its own
+
+// The prompt's last PROMPT_TAIL rows (forge.toml `prompt_tail`) stay out of `gdn_s`.
+struct PromptBlocks {
+    uint rows, set, full;  // the chunk's rows, those settled, the settled rows' blocks
+    PromptBlocks(uint rows, uint base, uint last) : rows(rows), set(base + rows > last ? rows - min(rows, PROMPT_TAIL) : rows), full((set + TB - 1u) / TB) {}
+    uint count() const { return full + uint(set < rows); }
+    bool tail(uint b) const { return b == full; }
+    uint first(uint b) const { return tail(b) ? set : b * TB; }
+    uint end(uint b) const { return tail(b) ? rows : set; }  // a block's rows from here on are none (b = 0, a = 1)
+    uint row(uint b, uint i) const { return min(first(b) + i, rows - 1u); }
+};
+
+//! plane pkq: 2 * 16 * 8192 * 128 * 2 bytes unfilled
+//! plane pv: 32 * 8192 * 128 * 2 bytes unfilled
+//! plane pm: 32 * 513 * 256 * 2 bytes unfilled
+//! plane pe: 32 * 513 * 256 * 2 bytes unfilled
+//! plane pb: 32 * 513 * 16 * 4 * 4 bytes unfilled
+//! plane po: 32 * 8192 * 128 * 2 bytes unfilled

@@ -1,0 +1,165 @@
+// Qwen4-35B-A3B on Metal: the model's constants, the order-free reductions every phase shares, and the dense walk.
+#pragma once
+#include "codes.metalh"
+#include "planes.metalh"
+
+#ifndef STEP_ROWS
+#define STEP_ROWS 16u  // a verified step's rows at most
+#endif
+#define ROWS STEP_ROWS
+#define HIDDEN 2048u
+#define STREAMS 4u
+#define HC_RANK 256u
+#define HC_OUT 292u  // a stream's part of `*_lo` (hc.metalh hc_lo)
+#define HC_GAIN 256u
+#define HC_IRMS 288u
+#define HC_LO (STREAMS * HC_OUT)
+#define EXPERTS 256u
+#define EXPERTS_USED 8u
+#define EXPERT_SLOTS 9u  // the chosen eight and the shared expert
+#define EXPERT_WIDTH 512u
+#define HIDDEN_BLOCK 32u
+#define HIDDEN_BLOCKS (HIDDEN / HIDDEN_BLOCK)
+#define RMS_EPS 1e-6f
+
+inline float silu(float x) { return x / (1.0f + fast::exp(-x)); }
+inline float sigmoidf(float x) { return 1.0f / (1.0f + fast::exp(-x)); }
+inline uint rev5(uint l) { return reverse_bits(l) >> 27; }
+inline float bf16f(ushort x) { return as_type<float>(uint(x) << 16); }
+inline uint bf16(float v) { const uint i = as_type<uint>(v); return (i + 0x7fffu + ((i >> 16) & 1u)) >> 16; }
+inline float bf16r(float v) { return as_type<float>(bf16(v) << 16); }
+
+// Fixed-point sums over a grid: fire-and-forget two-limb exact fixed point (linear sums only).
+#define FIX 1073741824.0f
+#define DF_FIX 1048576.0f
+#define FIX_LO_BITS 22
+#define FIX_LO_HALF (1L << (FIX_LO_BITS - 1))
+#define FIX_LO_MASK ((1L << FIX_LO_BITS) - 1L)
+inline void fix_add(device long* p, float v, float scale) {
+    const long x = long(rint(v * scale));  // the scale a power of two: exact; rint is __float2ll_rn
+    const int lo = int(((x + FIX_LO_HALF) & FIX_LO_MASK) - FIX_LO_HALF);
+    const int hi = int((x - long(lo)) >> FIX_LO_BITS);
+    device atomic_int* w = reinterpret_cast<device atomic_int*>(p);
+    if (lo) atomic_fetch_add_explicit(w, lo, memory_order_relaxed);
+    if (hi) atomic_fetch_add_explicit(w + 1, hi, memory_order_relaxed);
+}
+// A sum's value hi 2^22 + lo rounded to float as float(long) rounds it (to nearest even), in 32-bit integers.
+inline float fix_get(long v, float scale) {
+    const int lo = int(uint(ulong(v))), hi = int(uint(ulong(v) >> 32));
+    const int h = hi + (lo >> FIX_LO_BITS);
+    const uint l = uint(lo) & uint(FIX_LO_MASK);
+    const bool neg = h < 0;
+    const uint H = neg ? (l != 0u ? uint(~h) : 0u - uint(h)) : uint(h);
+    const uint L = neg && l != 0u ? (1u << FIX_LO_BITS) - l : l;
+    const uint n = 32u - clz(H);  // H's bit length
+    float m;
+    if (n <= 32u - FIX_LO_BITS) {
+        m = float((H << FIX_LO_BITS) | L);
+    } else {
+        const uint s = n - (32u - FIX_LO_BITS);  // 1 .. 22: |X| >> s has 32 bits
+        const uint w = (H << (FIX_LO_BITS - s)) | (L >> s) | ((L & ((1u << s) - 1u)) != 0u ? 1u : 0u);
+        m = float(w) * float(1u << s);
+    }
+    return (neg ? -m : m) * (1.0f / scale);
+}
+// Ordered float partials
+template <uint N> inline float part_sum(device const float* p) {
+#pragma METAL fp math_mode(safe)
+    static_assert(N >= 4u && (N & (N - 1u)) == 0u, "part_sum: N a power of two, at least 4");
+    float v[N / 4u];
+    for (uint i = 0u; i < N / 4u; ++i) { const float4 x = reinterpret_cast<device const float4*>(p)[i]; v[i] = (x.x + x.y) + (x.z + x.w); }
+    for (uint n = N / 8u; n; n >>= 1)
+        for (uint i = 0u; i < n; ++i) v[i] = v[2u * i] + v[2u * i + 1u];
+    return v[0];
+}
+// 1 / rms of a row of HIDDEN values from its sum of squares' N partials.
+template <uint N> inline float part_irms(device const float* p) { return rsqrt(part_sum<N>(p) * (1.0f / HIDDEN) + RMS_EPS); }
+// The absolute maximum of a superblock over the grid, as float bits (order-free too): a Q8_K scale.
+inline void amax_put(device uint* p, float a) { atomic_fetch_max_explicit(reinterpret_cast<device atomic_uint*>(p), as_type<uint>(a), memory_order_relaxed); }
+// Such sums start from zero, so a launch between the last reader and the next writer clears them.
+template <typename T> inline void grid_zero(device T* p, uint n, uint at, uint threads) {
+    for (uint i = at; i < n; i += threads) p[i] = T(0);
+}
+
+// The last of `n` threadgroups to arrive at `ticket`.
+inline bool last_arriver(device uint* ticket, uint n, threadgroup uint& flag, uint lid) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (lid == 0u) {
+        device atomic_uint* t = reinterpret_cast<device atomic_uint*>(ticket);
+        const bool last = atomic_fetch_add_explicit(t, 1u, memory_order_relaxed) == n - 1u;
+        if (last) atomic_store_explicit(t, 0u, memory_order_relaxed);
+        flag = last ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool last = flag != 0u;
+    if (last) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    return last;
+}
+
+inline float q8_inv(uint amax_bits) {  // by value: a subnormal maximum flushes to zero
+    const float a = as_type<float>(amax_bits);
+    return a > 0.0f ? precise::divide(127.0f, a) : 0.0f;
+}
+inline float q8_step(uint amax_bits) { return as_type<float>(amax_bits) * (1.0f / 127.0f); }
+inline char q8_byte(float v, float inv) { return char(as_type<uint>(fma(v, inv, 12582912.0f)) & 255u); }
+inline uint q8_word(float4 v, float inv) {
+    return (as_type<uint>(fma(v.x, inv, 12582912.0f)) & 255u) | ((as_type<uint>(fma(v.y, inv, 12582912.0f)) & 255u) << 8) |
+           ((as_type<uint>(fma(v.z, inv, 12582912.0f)) & 255u) << 16) | (as_type<uint>(fma(v.w, inv, 12582912.0f)) << 24);
+}
+
+// An activation image
+template <uint R, uint K, uint G> struct Act {
+    static constant constexpr uint BYTES = R * K + 4u * R * (K / G);
+    static device const char* q(device const uchar* img, uint r) { return reinterpret_cast<device const char*>(img) + r * K; }
+    static float dx(device const uchar* img, uint r, uint g) { return reinterpret_cast<device const float*>(img + R * K)[r * (K / G) + g]; }
+    static device char* qw(device uchar* img, uint r) { return reinterpret_cast<device char*>(img) + r * K; }
+    static device float* dxw(device uchar* img) { return reinterpret_cast<device float*>(img + R * K); }
+};
+
+// The dense walk
+template <uint F, uint R, uint K> inline void row_dot_q8k(device const uchar* w, device const uchar* a, uint rows, uint j, thread float (&acc)[R]) {
+    constexpr uint S = K / 256u;
+    for (uint s = 0u; s < S; ++s) {
+        device const uchar* x = w + s * Q<F>::SB;
+        Blk b;
+        Q<F>::decode(x, j, b);
+        for (uint r = 0u; r < R; ++r) {
+            if (r >= rows) break;
+            int s1 = 0, s2 = 0;
+            block_dot<F>(b, reinterpret_cast<device const char4*>(Act<R, K, 256>::q(a, r) + s * 256u + j * 32u), s1, s2);
+            s1 += simd_shuffle_xor(s1, 1u); s1 += simd_shuffle_xor(s1, 2u); s1 += simd_shuffle_xor(s1, 4u);
+            s2 += simd_shuffle_xor(s2, 1u); s2 += simd_shuffle_xor(s2, 2u); s2 += simd_shuffle_xor(s2, 4u);
+            acc[r] += Q<F>::finish(x, Act<R, K, 256>::dx(a, r, s), s1, s2);
+        }
+    }
+}
+// Q8_0 weights against a Q8_0 image (a step a 32 values).
+template <uint R, uint K> inline void row_dot_q80(device const uchar* w, device const uchar* a, uint rows, uint j, thread float (&acc)[R]) {
+    constexpr uint S = K / 256u;
+    for (uint s = 0u; s < S; ++s) {
+        Blk b;
+        q80_decode(w + s * 272u, j, b);
+        const float d = q80_step(w + s * 272u, j);
+        for (uint r = 0u; r < R; ++r) {
+            if (r >= rows) break;
+            int c = 0, unused = 0;
+            block_dot<FMT_Q80>(b, reinterpret_cast<device const char4*>(Act<R, K, 32>::q(a, r) + s * 256u + j * 32u), c, unused);
+            float p = (d * Act<R, K, 32>::dx(a, r, s * 8u + j)) * float(c);
+            p += simd_shuffle_xor(p, 1u); p += simd_shuffle_xor(p, 2u); p += simd_shuffle_xor(p, 4u);
+            acc[r] += p;
+        }
+    }
+}
+// BF16 weights against float activations rounded to BF16 (ggml's vec_dot_type of BF16 is BF16).
+template <uint R, uint K> inline void row_dot_bf16(device const ushort* w, device const float* x, uint rows, uint j, thread float (&acc)[R]) {
+    for (uint c = j * 32u; c < K; c += 256u) {
+        for (uint r = 0u; r < R; ++r) {
+            if (r >= rows) break;
+            float p = 0.0f;
+            for (uint i = 0u; i < 32u; ++i) p += bf16f(w[c + i]) * bf16r(x[r * K + c + i]);
+            p += simd_shuffle_xor(p, 1u); p += simd_shuffle_xor(p, 2u); p += simd_shuffle_xor(p, 4u);
+            acc[r] += p;
+        }
+    }
+}

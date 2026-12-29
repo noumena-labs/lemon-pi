@@ -1,0 +1,21 @@
+// The partial rotary embedding of the attention layers.
+#pragma once
+#include <metal_stdlib>
+using namespace metal;
+
+constant ulong ROPE_TURN[32] = {
+    0x28be60db9391054aul, 0x189f0a3c85e17ff7ul, 0x0ee0e780ee2a8099ul, 0x08fdb50634ad64e9ul,
+    0x056ee9ce86c0d77bul, 0x0348861db6ff0ba2ul, 0x01fbecf10dbdd0deul, 0x0132f00521ab21dbul,
+    0x00b97b348cbc83bdul, 0x007015edf6892b10ul, 0x0043bba356e4aa55ul, 0x0028ee47da8a4b27ul,
+    0x0018bbfcb87996fdul, 0x000ef265a1ea1cbful, 0x00090847242ea910ul, 0x0005754d1a81587ful,
+    0x00034c6251ecf9e5ul, 0x0001fe421c14f77cul, 0x00013458e2f59024ul, 0x0000ba55468e04e5ul,
+    0x00007099b56a9540ul, 0x0000440b458d556aul, 0x0000291e672b1bc5ul, 0x000018d9113ceeedul,
+    0x00000f03f853d5b6ul, 0x00000912e5afbd9cul, 0x0000057bb7e91a43ul, 0x00000350430ff7cbul,
+    0x000002009a05335dul, 0x00000135c3690ec6ul, 0x000000bb3058f1f0ul, 0x000000711e17cd67ul};
+
+// Cos and sin of position `at` at frequency i.
+inline void rope_cs(uint at, uint i, thread float& c, thread float& s) {
+    const long turn = as_type<long>(ulong(at) * ROPE_TURN[i]);  // the angle's fraction of a turn, 2^-64 a unit, wrapped
+    const float a = float(turn) * (6.283185307179586f / 18446744073709551616.0f);
+    s = precise::sincos(a, c);
+}

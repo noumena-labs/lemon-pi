@@ -1,0 +1,65 @@
+// Sampled token selection: a perturbed argmax keyed by position.
+
+constant float SAMPLE_U_SCALE = 1.1920928955078125e-7f;
+constant float SAMPLE_E_FLOOR = 5.9604644775390625e-8f;
+
+// Decode regions: each tagged region of the output selects under its own temperature.
+constant uint SAMPLE_THINK_OPEN = 248068u;
+constant uint SAMPLE_THINK_CLOSE = 248069u;  // </think>
+constant uint SAMPLE_TOOL_OPEN = 248058u;  // <tool_call>
+constant uint SAMPLE_TOOL_CLOSE = 248059u;  // </tool_call>
+constant uint SAMPLE_REGION_ANSWER = 0u;  // the default: outside any tag (`sample_temp_answer`)
+constant uint SAMPLE_REGION_THINK = 1u;  // <think> .. </think> (`sample_temp_think`)
+constant uint SAMPLE_REGION_TOOL = 2u;  // <tool_call> .. </tool_call> (`sample_temp_tool`)
+// `sample_region[0]` is the region of the next token.
+
+// The region after a token.
+inline uint sample_region_after(uint region, uint token) {
+    if (token == SAMPLE_THINK_OPEN) return SAMPLE_REGION_THINK;
+    if (token == SAMPLE_TOOL_OPEN) return SAMPLE_REGION_TOOL;
+    if ((token == SAMPLE_THINK_CLOSE && region == SAMPLE_REGION_THINK) ||
+        (token == SAMPLE_TOOL_CLOSE && region == SAMPLE_REGION_TOOL)) return SAMPLE_REGION_ANSWER;
+    return region;
+}
+
+// The region a tag of the prompt leaves the next token in, whatever came before it: a close tag returns to the answer.
+constant uint SAMPLE_REGION_NONE = 3u;
+inline uint sample_tag_region(uint token) {
+    if (token == SAMPLE_THINK_OPEN) return SAMPLE_REGION_THINK;
+    if (token == SAMPLE_TOOL_OPEN) return SAMPLE_REGION_TOOL;
+    if (token == SAMPLE_THINK_CLOSE || token == SAMPLE_TOOL_CLOSE) return SAMPLE_REGION_ANSWER;
+    return SAMPLE_REGION_NONE;
+}
+
+// A region's value of three tunings, one a region.
+inline uint sample_region_value(uint region, uint think, uint answer, uint tool) {
+    return region == SAMPLE_REGION_THINK ? think : region == SAMPLE_REGION_TOOL ? tool : answer;
+}
+
+inline uint sample_mix(uint x) {
+    x ^= x >> 16u; x *= 0x7feb352du;
+    x ^= x >> 15u; x *= 0x846ca68bu;
+    x ^= x >> 16u;
+    return x;
+}
+
+// The key of all_ids index p, once a row: every id's noise at p is one mix from it.
+inline uint sample_key(uint seed_lo, uint seed_hi, uint p) {
+    return sample_mix(sample_mix(sample_mix(p ^ 0x5bd1e995u) ^ seed_lo) ^ seed_hi);
+}
+
+// `cap` is the tail cut (sample_cap_of).
+inline float sample_gumbel(uint key, uint id, float cap) {
+    uint h = sample_mix(key ^ (id * 0x9e3779b1u));
+    float u = (float(h >> 9u) + 0.5f) * SAMPLE_U_SCALE;
+    return min(-log(max(-log(u), SAMPLE_E_FLOOR)), cap);
+}
+
+// The temperature a per-mille scalar carries (0: greedy).
+inline float sample_temperature(uint per_mille) { return float(per_mille) * 0.001f; }
+// A region's temperature from the three per-mille tunables.
+inline float sample_region_temp(uint region, uint think, uint answer, uint tool) {
+    return sample_temperature(region == SAMPLE_REGION_THINK ? think : region == SAMPLE_REGION_TOOL ? tool : answer);
+}
+// The noise cap a per-mille scalar carries.
+inline float sample_cap_of(uint per_mille) { return per_mille == 0u ? 1.0e30f : float(per_mille) * 0.001f; }

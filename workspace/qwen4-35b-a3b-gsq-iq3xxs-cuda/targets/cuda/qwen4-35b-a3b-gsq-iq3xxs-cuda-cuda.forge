@@ -1,0 +1,518 @@
+package qwen4_35b_a3b_gsq_iq3xxs_cuda_cuda
+authorship {
+  license = "LicenseRef-MITNC-1.1"
+}
+use std.ai.llm@1
+use std.ai.hybrid_experts@1
+use std.ai.dflash@1
+use std.ai.vision@1
+use model qwen4_35b_a3b_gsq_iq3xxs_cuda_cuda_checkpoint as model
+use kernels qwen4_35b_a3b_gsq_iq3xxs_cuda_cuda as kernels
+
+tuning {
+  // The most rows a verified step runs: the committed token and seven drafts, DFlash2's block.
+  step_rows = 8 in [8, 8]
+  // Positions the host reserves at a time: whole steps.
+  window = 16 in [8, 96]
+}
+
+params {
+  max_seq = capacity
+}
+
+// What a turn leaves for the next one, eight rows before its prompt's end.
+state {
+  seq_tok = position_major
+  kv_k = position_major
+  kv_v = position_major
+  kv_d = position_major
+  idx_pool = position_major
+  gdn_s = sequence
+  gdn_conv = sequence
+  idx_raw = sequence
+  ple_hist = sequence
+  df_k = sequence
+  df_v = sequence
+}
+
+// A verified step.
+const one = [1, 1, 1]
+const pf_plan_ctas = [33, 1, 1]
+const hidden_blocks = [64, 1, 1]  // a CTA a 32 values of the hidden width
+const embed_ctas = [64 + tuning.step_rows, 1, 1]
+const units = [82, 1, 1]
+const gdn_in_ctas = [77, 1, 1]
+const gdn_tap_ctas = [82, 1, 1]
+const df_qkv_ctas = [24, 1, 1]
+const df_select_ctas = [7, 1, 1]  // a CTA a mask row (DF_ROWS - 1)
+const heads = [32, 1, 1]
+const gdn_parts = [64, 1, 1]  // gdn_step: two CTAs a value head (GDN_SPLIT)
+const qsa_in_ctas = [74, 1, 1]
+const step_ctas = [tuning.step_rows, 1, 1]
+const value_ctas = [32 * tuning.step_rows, 1, 1]
+const ple_in_ctas = [80, 1, 1]
+const ple_copy_ctas = [17, 1, 1]  // 8 rows x 16 table rows of 34 words, a word a thread
+
+// A chunk of the prompt: n rows, in tiles of 128, 64, 32, 16, 8 or 4 of them.
+const n = request.tokens
+const tiles = ceil(request.tokens / 128)
+const blocks = ceil(request.tokens / 4) + 1  // a chunk that starts inside a block of 4 touches one more
+const row_ctas = [n, 1, 1]
+const pf_embed_ctas = [n + 3, 1, 1]
+const pf_ple_copy_ctas = [2 * n, 1, 1]  // n x 16 table rows, 8 a CTA
+const pf_down_ctas = [17 * tiles, 1, 1]
+const pf_lo_ctas = [ceil(request.tokens / 8), 1, 1]
+const pf_res_ctas = [max(64, 2 * ceil(request.tokens / 32)), 1, 1]  // a short chunk's residual in more parts (RPARTS, prefill.cuh)
+const pf_scan_ctas = [64, 1, 1]
+const pf_up_ctas = [128 * tiles, 1, 1]
+const pf_mix_gdn_ctas = [2 * n + 4 * ceil(request.tokens / 32), 1, 1]
+const pf_mix_attn_ctas = [2 * n + 40 * ceil(request.tokens / 32) + 1, 1, 1]
+const pf_mix_ffn_ctas = [2 * n + 17 * ceil(request.tokens / 64), 1, 1]
+const pf_qkv_gate_ctas = [192 * tiles, 1, 1]
+const pf_attn_qkv_ctas = [128 * tiles, 1, 1]
+const pf_attn_kv_ctas = [16 * tiles, 1, 1]
+const pf_out_ctas = [32 * tiles, 1, 1]
+const pf_shexp_ctas = [16 * tiles, 1, 1]
+const pf_conv_ctas = [8 * ceil(request.tokens / 64), 1, 1]
+const pf_tri_ctas = [8 * ceil(request.tokens / 16) + 8, 1, 1]  // and the tail's own block
+const pf_gated_ctas = [2 * n + 88, 1, 1]
+const pf_kv_ctas = [ceil((22 * n + 3 * blocks + 11) / 4), 1, 1]
+const pf_tail_ctas = [65, 1, 1]
+const pf_score_ctas = [256, 1, 1]  // the scores are held for 2048 rows
+const pf_select_ctas = [min(2048, n), 1, 1]
+const pf_score_1_ctas = [min(256, 8 * (max(2049, n) - 2048)), 1, 1]
+const pf_select_1_ctas = [min(2048, max(2049, n) - 2048), 1, 1]
+const pf_attn_ctas = [2 * ceil(request.tokens / 8), 1, 1]
+const pf_gu_ctas = [2 * (256 + floor(request.tokens / 4)), 1, 1]
+const pf_mid_ctas = [ceil(18 * n / 8), 1, 1]
+const pf_expert_down_ctas = [2 * (256 + floor(request.tokens / 4)), 1, 1]
+const pf_ple_ctas = [160 * tiles, 1, 1]
+const pf_ple_gate_ctas = [n + 9, 1, 1]
+const pf_df_kv_ctas = [4 * ceil(request.tokens / 8), 1, 1]
+
+// The image tower (vision.cu, the `mmproj` component).
+const v_patches = floor(request.image_height / 16) * floor(request.image_width / 16)
+const v_tiles = ceil(v_patches / 128)
+const v_pixel_ctas = [48 * v_tiles, 1, 1]
+const v_load_ctas = [512, 1, 1]
+const v_load_patch_ctas = [3461, 1, 1]
+const v_row_ctas = [ceil(v_patches / 8), 1, 1]
+const v_patch_ctas = [9 * v_tiles, 1, 1]
+const v_qkv_ctas = [27 * v_tiles, 1, 1]
+const v_attn_ctas = [16 * v_tiles, 1, 1]
+const v_up_ctas = [34 * v_tiles, 1, 1]
+const v_merge_up_ctas = [36 * ceil(v_patches / 512), 1, 1]
+const v_merge_down_ctas = [16 * ceil(v_patches / 512), 1, 1]
+
+graph prefill.chunk(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  dispatch<pf_embed_ctas> kernels.prefill.pf_embed(prompt, session)
+  // The n-gram memory's rows, named now and copied beside layer 0.
+  dispatch<row_ctas> kernels.prefill_ple.pf_ple_ids(session)
+  dispatch<pf_ple_copy_ctas> kernels.prefill_ple.pf_ple_copy(session)
+  dispatch<pf_res_ctas> kernels.prefill.pf_first_down(session)
+  dispatch<pf_lo_ctas> kernels.prefill.pf_lo(session)
+  let last = fold layer in model.layers carry value = session.residual {
+    match layer.kind {
+      gated_deltanet => {
+        dispatch<pf_up_ctas> kernels.prefill.pf_up_attn(session, layer)
+        dispatch<pf_mix_gdn_ctas> kernels.prefill.pf_mix_gdn(session, layer)
+        match layer.attn_qkv_gate.layout {
+          q4k => {
+            dispatch<pf_qkv_gate_ctas> kernels.prefill.pf_attn_qkv_gate_q4k(session, layer)
+          }
+          q5k => {
+            dispatch<pf_qkv_gate_ctas> kernels.prefill.pf_attn_qkv_gate_q5k(session, layer)
+          }
+          iq4xs => {
+            dispatch<pf_qkv_gate_ctas> kernels.prefill.pf_attn_qkv_gate_iq4xs(session, layer)
+          }
+        }
+        match layer.df_fc.present {
+          true => {
+            dispatch<pf_out_ctas> kernels.prefill_dflash.pf_df_fc(session, layer)
+          }
+          else => {}
+        }
+        dispatch<pf_conv_ctas> kernels.prefill_gdn.pf_conv(session, layer)
+        dispatch<pf_tri_ctas> kernels.prefill_gdn.pf_tri(session, layer)
+        dispatch<pf_scan_ctas> kernels.prefill_gdn.pf_scan(session, layer)
+        dispatch<pf_gated_ctas> kernels.prefill_gdn.pf_gated(session, layer)
+        match layer.ssm_out.layout {
+          q4k => {
+            dispatch<pf_out_ctas> kernels.prefill.pf_ssm_out_q4k(session, layer)
+          }
+          q5k => {
+            dispatch<pf_out_ctas> kernels.prefill.pf_ssm_out_q5k(session, layer)
+          }
+          q6k => {
+            dispatch<pf_out_ctas> kernels.prefill.pf_ssm_out_q6k(session, layer)
+          }
+          iq4xs => {
+            dispatch<pf_out_ctas> kernels.prefill.pf_ssm_out_iq4xs(session, layer)
+          }
+        }
+        dispatch<pf_res_ctas> kernels.prefill.pf_res(session, layer)
+      }
+      attention => {
+        dispatch<pf_up_ctas> kernels.prefill.pf_up_attn(session, layer)
+        dispatch<pf_mix_attn_ctas> kernels.prefill_qsa.pf_mix_attn(session, layer)
+        match layer.attn_qkv.layout {
+          q4k => {
+            dispatch<pf_attn_qkv_ctas> kernels.prefill.pf_attn_qkv_q4k(session, layer)
+          }
+          q5k => {
+            dispatch<pf_attn_qkv_ctas> kernels.prefill.pf_attn_qkv_q5k(session, layer)
+          }
+          iq4xs => {
+            dispatch<pf_attn_qkv_ctas> kernels.prefill.pf_attn_qkv_iq4xs(session, layer)
+          }
+        }
+        dispatch<pf_attn_kv_ctas> kernels.prefill.pf_attn_kv(session, layer)
+        dispatch<pf_kv_ctas> kernels.prefill_qsa.pf_qkv(session, layer)
+        // The last layer, its caches written: the prompt's last row alone goes on.
+        match layer.hc_next_down.layout {
+          bf16 => {
+            dispatch<pf_tail_ctas> kernels.prefill_qsa.pf_tail(session)
+          }
+          else => {}
+        }
+        dispatch<pf_score_ctas> kernels.prefill_qsa.pf_qsa_score(session, layer)
+        dispatch<pf_select_ctas> kernels.prefill_qsa.pf_qsa_select(session)
+        dispatch<pf_score_1_ctas> kernels.prefill_qsa.pf_qsa_score_1(session, layer)
+        dispatch<pf_select_1_ctas> kernels.prefill_qsa.pf_qsa_select_1(session)
+        dispatch<pf_attn_ctas> kernels.prefill_qsa.pf_attn(session, layer)
+        match layer.attn_output.layout {
+          q4k => {
+            dispatch<pf_out_ctas> kernels.prefill.pf_attn_output_q4k(session, layer)
+          }
+          q5k => {
+            dispatch<pf_out_ctas> kernels.prefill.pf_attn_output_q5k(session, layer)
+          }
+          q6k => {
+            dispatch<pf_out_ctas> kernels.prefill.pf_attn_output_q6k(session, layer)
+          }
+        }
+        dispatch<pf_res_ctas> kernels.prefill.pf_res(session, layer)
+      }
+    }
+    dispatch<pf_lo_ctas> kernels.prefill.pf_lo(session)
+    dispatch<pf_up_ctas> kernels.prefill.pf_up_ffn(session, layer)
+    dispatch<pf_mix_ffn_ctas> kernels.prefill.pf_mix_ffn(session, layer)
+    dispatch<pf_lo_ctas> kernels.prefill_moe.pf_route(session)
+    dispatch<pf_plan_ctas> kernels.prefill_moe.pf_plan(session)
+    // The shared expert's launches run beside the routed ones (`overlaps`, prefill.cu).
+    dispatch<pf_shexp_ctas> kernels.prefill.pf_gu_shexp(session, layer)
+    match layer.ffn_gu_exps.layout {
+      iq1m => {
+        dispatch<pf_gu_ctas> kernels.prefill_moe.pf_expert_gu_iq1m(session, layer)
+      }
+      iq2xxs => {
+        dispatch<pf_gu_ctas> kernels.prefill_moe.pf_expert_gu_iq2xxs(session, layer)
+      }
+      iq2xs => {
+        dispatch<pf_gu_ctas> kernels.prefill_moe.pf_expert_gu_iq2xs(session, layer)
+      }
+      iq2s => {
+        dispatch<pf_gu_ctas> kernels.prefill_moe.pf_expert_gu_iq2s(session, layer)
+      }
+      iq3xxs => {
+        dispatch<pf_gu_ctas> kernels.prefill_moe.pf_expert_gu_iq3xxs(session, layer)
+      }
+      iq3s => {
+        dispatch<pf_gu_ctas> kernels.prefill_moe.pf_expert_gu_iq3s(session, layer)
+      }
+    }
+    dispatch<pf_mid_ctas> kernels.prefill_moe.pf_mid(session)
+    dispatch<pf_out_ctas> kernels.prefill.pf_down_shexp(session, layer)
+    match layer.ffn_down_exps.layout {
+      iq2xxs => {
+        dispatch<pf_expert_down_ctas> kernels.prefill_moe.pf_expert_down_iq2xxs(session, layer)
+      }
+      iq2xs => {
+        dispatch<pf_expert_down_ctas> kernels.prefill_moe.pf_expert_down_iq2xs(session, layer)
+      }
+      iq2s => {
+        dispatch<pf_expert_down_ctas> kernels.prefill_moe.pf_expert_down_iq2s(session, layer)
+      }
+      iq3xxs => {
+        dispatch<pf_expert_down_ctas> kernels.prefill_moe.pf_expert_down_iq3xxs(session, layer)
+      }
+      iq3s => {
+        dispatch<pf_expert_down_ctas> kernels.prefill_moe.pf_expert_down_iq3s(session, layer)
+      }
+    }
+    // The output's mixer (BF16 `down`, after the last layer) is pf_last's, for the last row alone.
+    match layer.hc_next_down.layout {
+      q80 => {
+        dispatch<pf_res_ctas> kernels.prefill_moe.pf_res_ffn(session, layer)
+      }
+      bf16 => {
+        dispatch<pf_res_ctas> kernels.prefill_moe.pf_res_ffn_last(session, layer)
+      }
+    }
+    dispatch<pf_lo_ctas> kernels.prefill.pf_lo(session)
+    match layer.ple_kv.present {
+      true => {
+        dispatch<row_ctas> kernels.prefill_ple.pf_ple_fetch(session)
+        dispatch<pf_ple_ctas> kernels.prefill_ple.pf_ple_dense(session, layer)
+        dispatch<pf_ple_gate_ctas> kernels.prefill_ple.pf_ple_gate(session, layer)
+        dispatch<row_ctas> kernels.prefill_ple.pf_ple_out(session, layer)
+        dispatch<pf_res_ctas> kernels.prefill.pf_next_down(session, layer)
+        dispatch<pf_lo_ctas> kernels.prefill.pf_lo(session)
+      }
+      else => {}
+    }
+    yield value
+  }
+  // The drafter reads the prompt too: each of its layers' keys and values of the last 2,048 rows.
+  for layer in model.draft_layers {
+    dispatch<pf_df_kv_ctas> kernels.prefill_dflash.pf_df_kv(session, layer)
+  }
+  // The prompt's last row, its first token and that token's drafts.
+  final {
+    dispatch<hidden_blocks> kernels.prefill_head.pf_last(session)
+    dispatch<hidden_blocks> kernels.mixer.hc_up_head(session)
+    dispatch<units> kernels.head.vocab(session)
+    dispatch<one> kernels.prefill_head.pf_commit(session, generated)
+    // Seven drafts of the next tokens: the block diffusion drafter over eight rows and the keys and values of its context.
+    dispatch<hidden_blocks> kernels.dflash.df_embed(session)
+    for layer in model.draft_layers {
+      dispatch<df_qkv_ctas> kernels.dflash.df_qkv(session, layer)
+      dispatch<heads> kernels.dflash.df_attn(session, layer)
+      dispatch<hidden_blocks> kernels.dflash.df_out(session, layer)
+      dispatch<hidden_blocks> kernels.dflash.df_gate_up(session, layer)
+      match layer.df_next_kernel.present {
+        true => {
+          dispatch<hidden_blocks> kernels.dflash.df_down(session, layer)
+        }
+        else => {
+          dispatch<hidden_blocks> kernels.dflash.df_down_last(session, layer)
+        }
+      }
+    }
+    dispatch<units> kernels.dflash.df_vocab(session)
+    dispatch<df_select_ctas> kernels.dflash.df_select(session)
+  }
+}
+
+graph decode.rows(inout session: SessionState, inout generated: GeneratedIds, read budget: DecodeBudget) {
+  for window in budget.chunks(tuning.window) {
+    if generated.stopped { break }
+    for _ in window {
+      dispatch<embed_ctas> kernels.mixer.embed(session) coverage positions(tuning.step_rows)
+      dispatch<ple_copy_ctas> kernels.mixer.ple_copy(session) coverage positions(tuning.step_rows)
+      let last = fold layer in model.layers carry value = session.residual {
+        match layer.kind {
+          gated_deltanet => {
+            match layer.attn_qkv_gate.layout {
+              q4k => {
+                dispatch<hidden_blocks> kernels.mixer.hc_up_gdn_q4k(session, layer) coverage positions(tuning.step_rows)
+              }
+              q5k => {
+                dispatch<hidden_blocks> kernels.mixer.hc_up_gdn_q5k(session, layer) coverage positions(tuning.step_rows)
+              }
+              iq4xs => {
+                dispatch<hidden_blocks> kernels.mixer.hc_up_gdn_iq4xs(session, layer) coverage positions(tuning.step_rows)
+              }
+            }
+            match layer.df_fc.present {
+              true => {
+                match layer.attn_qkv_gate.layout {
+                  q5k => {
+                    dispatch<gdn_tap_ctas> kernels.gdn.gdn_in_tap_q5k(session, layer) coverage positions(tuning.step_rows)
+                  }
+                  iq4xs => {
+                    dispatch<gdn_tap_ctas> kernels.gdn.gdn_in_tap_iq4xs(session, layer) coverage positions(tuning.step_rows)
+                  }
+                }
+              }
+              else => {
+                match layer.attn_qkv_gate.layout {
+                  q4k => {
+                    dispatch<gdn_in_ctas> kernels.gdn.gdn_in_q4k(session, layer) coverage positions(tuning.step_rows)
+                  }
+                  q5k => {
+                    dispatch<gdn_in_ctas> kernels.gdn.gdn_in_q5k(session, layer) coverage positions(tuning.step_rows)
+                  }
+                  iq4xs => {
+                    dispatch<gdn_in_ctas> kernels.gdn.gdn_in_iq4xs(session, layer) coverage positions(tuning.step_rows)
+                  }
+                }
+              }
+            }
+            match layer.ssm_out.layout {
+              q4k => {
+                dispatch<gdn_parts> kernels.gdn.gdn_step_q4k(session, layer) coverage positions(tuning.step_rows)
+              }
+              q5k => {
+                dispatch<gdn_parts> kernels.gdn.gdn_step_q5k(session, layer) coverage positions(tuning.step_rows)
+              }
+              q6k => {
+                dispatch<gdn_parts> kernels.gdn.gdn_step_q6k(session, layer) coverage positions(tuning.step_rows)
+              }
+              iq4xs => {
+                dispatch<gdn_parts> kernels.gdn.gdn_step_iq4xs(session, layer) coverage positions(tuning.step_rows)
+              }
+            }
+            match layer.ssm_out.layout {
+              q4k => {
+                dispatch<hidden_blocks> kernels.gdn.gdn_out_q4k(session, layer) coverage positions(tuning.step_rows)
+              }
+              q5k => {
+                dispatch<hidden_blocks> kernels.gdn.gdn_out_q5k(session, layer) coverage positions(tuning.step_rows)
+              }
+              q6k => {
+                dispatch<hidden_blocks> kernels.gdn.gdn_out_q6k(session, layer) coverage positions(tuning.step_rows)
+              }
+              iq4xs => {
+                dispatch<hidden_blocks> kernels.gdn.gdn_out_iq4xs(session, layer) coverage positions(tuning.step_rows)
+              }
+            }
+          }
+          attention => {
+            dispatch<hidden_blocks> kernels.mixer.hc_up_attn(session, layer) coverage positions(tuning.step_rows)
+            match layer.attn_qkv.layout {
+              q4k => {
+                dispatch<qsa_in_ctas> kernels.qsa.qsa_in_q4k(session, layer) coverage positions(tuning.step_rows)
+              }
+              q5k => {
+                dispatch<qsa_in_ctas> kernels.qsa.qsa_in_q5k(session, layer) coverage positions(tuning.step_rows)
+              }
+              iq4xs => {
+                dispatch<qsa_in_ctas> kernels.qsa.qsa_in_iq4xs(session, layer) coverage positions(tuning.step_rows)
+              }
+            }
+            dispatch<units> kernels.qsa.idx_score(session, layer) coverage positions(tuning.step_rows)
+            dispatch<step_ctas> kernels.qsa.idx_select(session) coverage positions(tuning.step_rows)
+            dispatch<units> kernels.qsa.qsa_score(session, layer) coverage positions(tuning.step_rows)
+            dispatch<value_ctas> kernels.qsa.qsa_value(session, layer) coverage positions(tuning.step_rows)
+            match layer.attn_output.layout {
+              q4k => {
+                dispatch<hidden_blocks> kernels.qsa.qsa_out_q4k(session, layer) coverage positions(tuning.step_rows)
+              }
+              q5k => {
+                dispatch<hidden_blocks> kernels.qsa.qsa_out_q5k(session, layer) coverage positions(tuning.step_rows)
+              }
+              q6k => {
+                dispatch<hidden_blocks> kernels.qsa.qsa_out_q6k(session, layer) coverage positions(tuning.step_rows)
+              }
+            }
+          }
+        }
+        match layer.ffn_gu_exps.layout {
+          iq1m => {
+            dispatch<units> kernels.moe.moe_gate_up_iq1m(session, layer) coverage positions(tuning.step_rows)
+          }
+          iq2xxs => {
+            dispatch<units> kernels.moe.moe_gate_up_iq2xxs(session, layer) coverage positions(tuning.step_rows)
+          }
+          iq2xs => {
+            dispatch<units> kernels.moe.moe_gate_up_iq2xs(session, layer) coverage positions(tuning.step_rows)
+          }
+          iq2s => {
+            dispatch<units> kernels.moe.moe_gate_up_iq2s(session, layer) coverage positions(tuning.step_rows)
+          }
+          iq3xxs => {
+            dispatch<units> kernels.moe.moe_gate_up_iq3xxs(session, layer) coverage positions(tuning.step_rows)
+          }
+          iq3s => {
+            dispatch<units> kernels.moe.moe_gate_up_iq3s(session, layer) coverage positions(tuning.step_rows)
+          }
+        }
+        // The n-gram memory is read between layer 0 and the next layer's mixer, so layer 0 leaves that mixer to it.
+        match layer.ple_kv.present {
+          true => {
+            dispatch<hidden_blocks> kernels.moe.moe_down_first(session, layer) coverage positions(tuning.step_rows)
+            dispatch<ple_in_ctas> kernels.mixer.ple_in(session, layer) coverage positions(tuning.step_rows)
+            dispatch<hidden_blocks> kernels.mixer.ple_out(session, layer) coverage positions(tuning.step_rows)
+          }
+          else => {
+            // The last layer's next mixer is the output's, whose `down` is BF16; layer 39's experts are IQ3_S.
+            match layer.hc_next_down.layout {
+              bf16 => {
+                dispatch<hidden_blocks> kernels.moe.moe_down_iq3s_last(session, layer) coverage positions(tuning.step_rows)
+              }
+              q80 => {
+                match layer.ffn_down_exps.layout {
+                  iq2xxs => {
+                    dispatch<hidden_blocks> kernels.moe.moe_down_iq2xxs(session, layer) coverage positions(tuning.step_rows)
+                  }
+                  iq2xs => {
+                    dispatch<hidden_blocks> kernels.moe.moe_down_iq2xs(session, layer) coverage positions(tuning.step_rows)
+                  }
+                  iq2s => {
+                    dispatch<hidden_blocks> kernels.moe.moe_down_iq2s(session, layer) coverage positions(tuning.step_rows)
+                  }
+                  iq3xxs => {
+                    dispatch<hidden_blocks> kernels.moe.moe_down_iq3xxs(session, layer) coverage positions(tuning.step_rows)
+                  }
+                  iq3s => {
+                    dispatch<hidden_blocks> kernels.moe.moe_down_iq3s(session, layer) coverage positions(tuning.step_rows)
+                  }
+                }
+              }
+            }
+          }
+        }
+        yield value
+      }
+      dispatch<hidden_blocks> kernels.mixer.hc_up_head(session) coverage positions(tuning.step_rows)
+      dispatch<units> kernels.head.vocab(session) coverage positions(tuning.step_rows)
+      dispatch<one> kernels.head.commit(session, generated) coverage positions(tuning.step_rows)
+      // Seven drafts of the next tokens: the block diffusion drafter over eight rows and the keys and values of its context.
+      dispatch<hidden_blocks> kernels.dflash.df_embed(session) coverage positions(tuning.step_rows)
+      for layer in model.draft_layers {
+        dispatch<df_qkv_ctas> kernels.dflash.df_qkv(session, layer) coverage positions(tuning.step_rows)
+        dispatch<heads> kernels.dflash.df_attn(session, layer) coverage positions(tuning.step_rows)
+        dispatch<hidden_blocks> kernels.dflash.df_out(session, layer) coverage positions(tuning.step_rows)
+        dispatch<hidden_blocks> kernels.dflash.df_gate_up(session, layer) coverage positions(tuning.step_rows)
+        match layer.df_next_kernel.present {
+          true => {
+            dispatch<hidden_blocks> kernels.dflash.df_down(session, layer) coverage positions(tuning.step_rows)
+          }
+          else => {
+            dispatch<hidden_blocks> kernels.dflash.df_down_last(session, layer) coverage positions(tuning.step_rows)
+          }
+        }
+      }
+      dispatch<units> kernels.dflash.df_vocab(session) coverage positions(tuning.step_rows)
+      dispatch<df_select_ctas> kernels.dflash.df_select(session) coverage positions(tuning.step_rows)
+    }
+  }
+}
+
+graph vision.encode(inout session: SessionState) {
+  dispatch<v_pixel_ctas> kernels.vision.v_pixels(session)
+  dispatch<v_load_patch_ctas> kernels.vision.v_load_patch(session)
+  dispatch<v_patch_ctas> kernels.vision.v_patch(session)
+  dispatch<v_row_ctas> kernels.vision.v_first(session)
+  for layer in model.vision_layers {
+    dispatch<v_load_ctas> kernels.vision.v_load_layer(session, layer)
+    dispatch<v_row_ctas> kernels.vision.v_norm1(session)
+    dispatch<v_qkv_ctas> kernels.vision.v_qkv(session)
+    dispatch<v_attn_ctas> kernels.vision.v_attn(session)
+    dispatch<v_patch_ctas> kernels.vision.v_out(session)
+    dispatch<v_row_ctas> kernels.vision.v_norm2(session)
+    dispatch<v_up_ctas> kernels.vision.v_up(session)
+    dispatch<v_patch_ctas> kernels.vision.v_down(session)
+  }
+  dispatch<v_row_ctas> kernels.vision.v_norm_last(session)
+  dispatch<v_load_ctas> kernels.vision.v_load_merge_up(session)
+  dispatch<v_merge_up_ctas> kernels.vision.v_merge_up(session)
+  dispatch<v_load_ctas> kernels.vision.v_load_merge_down(session)
+  dispatch<v_merge_down_ctas> kernels.vision.v_merge_down(session)
+}
+
+resources serving { state session: SessionState output generated: GeneratedIds }
+selection prefill using serving { default [prefill.chunk(session=serving.session, prompt=_, generated=serving.generated)] }
+selection encode using serving { default [vision.encode(session=serving.session)] }
+selection decode for cuda using serving { default [decode.rows(session=serving.session, generated=serving.generated, budget=_)] }
+program generate(prompt: PromptIds) using serving -> GeneratedIds {
+  prefill(session=serving.session, prompt=prompt, generated=serving.generated)
+  decode(budget=request.decode_budget)
+  return serving.generated
+}
+// A picture's rows, run by the engine once a picture before the turn whose prompt holds it.
+program encode using serving at image {
+  encode()
+}

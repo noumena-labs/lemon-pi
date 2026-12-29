@@ -1,0 +1,108 @@
+#pragma once
+// Where the sequence stands.
+//! plane row_tok: 16 * 4 bytes
+//! plane seq_tok: 4 bytes per 1 positions after 32
+//! plane cursor: 4 * 4 bytes
+//! plane gdn_prev: 4 * 4 bytes
+//! plane rope_shift: 4 bytes
+//! plane draft_pos: 4 * 4 bytes
+//! plane verify_rows: 4 bytes
+// The larger of the step's rows and its pending rows.
+//! plane step_span: 4 bytes
+// The step's draft tree (tree.metalh).
+//! plane tree: 16 * 4 bytes
+//! plane tree_path: 16 * 4 bytes
+// `df_wide`: steps left in which the drafter's head reads the whole vocabulary.
+//! plane df_wide: 4 bytes
+// A gated-delta-net layer
+//! plane gdn_conv: 32 * 8192 * 4 bytes per layer
+//! plane gdn_s: 32 * 128 * 128 * 4 bytes per layer
+//! plane gdn_k: 32 * 2048 * 4 bytes per layer
+//! plane gdn_d: 32 * 4096 * 4 bytes per layer
+//! plane gdn_l: 32 * 32 * 4 bytes per layer
+// An attention layer
+//! plane kv_k: 32768 bytes per 64 positions after 16 per layer
+//! plane kv_v: 32768 bytes per 64 positions after 16 per layer
+//! plane kv_d: 1024 bytes per 64 positions after 16 per layer
+//! plane idx_raw: 32 * 128 * 4 bytes per layer
+//! plane idx_pool: 4096 bytes per 64 positions after 16 per layer
+// A draft layer: keys and values of the last 2,048 positions, [key head][position % 2048][128] in halves.
+//! plane df_k: 2 * 2048 * 128 * 2 bytes per layer
+//! plane df_v: 2 * 2048 * 128 * 2 bytes per layer
+// The n-gram memory's convolution inputs, a ring of 32 positions.
+//! plane ple_hist: 32 * 8192 * 4 bytes
+// A verified step, [rows][...].
+//! plane res: 16 * 8192 * 4 bytes
+//! plane hc_gains: 16 * 4 * 4 bytes
+//! plane mix_h: 16 * 2048 * 2 bytes
+//! plane mix_bf: 16 * 2048 * 2 bytes
+// The routed half-tile experts' image of the mix in X order.
+//! plane mix_hx: 16 * 2048 * 2 bytes
+//! plane mix_xsum: 64 * 16 * 4 bytes
+//! plane attn_lo: 16 * 4 * 292 * 4 bytes
+//! plane attn_ss: 16 * 4 * 64 * 4 bytes
+//! plane ffn_lo: 16 * 4 * 292 * 4 bytes
+//! plane hc_y: 16 * 8192 * 2 bytes
+//! plane ffn_ss: 16 * 4 * 64 * 4 bytes
+// ffn_up_route's grid ticket: its last arriver routes the step past 8 rows, and returns it to zero.
+//! plane route_ticket: 4 bytes
+//! plane ba_sum: 16 * 64 * 8 bytes
+//! plane router_sum: 16 * 257 * 8 bytes
+//! plane moe_ids: 128 * 3 * 4 bytes
+//! plane moe_p: 16 * 9 * 4 bytes
+//! plane mid: 129 * 16 * 512 * 2 bytes
+//! plane gated: 16 * 4096 * 4 bytes
+// gdn_out and qsa_out input as half[16][4096] + 32-value block sums [128][16] (written by gdn_step and qsa_merge).
+//! plane gated_h: 16 * 4096 * 2 bytes
+//! plane gated_xsum: 128 * 16 * 4 bytes
+//! plane co: 16 * 8192 * 4 bytes
+//! plane gz: 16 * 4096 * 4 bytes
+//! plane aq: 16 * 4096 bytes
+//! plane aq_d: 16 * 16 * 4 bytes
+//! plane agz: 16 * 4096 * 4 bytes
+//! plane idx_q: 16 * 4 * 128 * 2 bytes
+// A row's pooled indexer key for the block it completes past the step's root (qsa.metalh).
+//! plane idx_vpool: 16 * 128 * 2 bytes
+//! plane block_score: 1024 bytes per 128 positions
+//! plane qsa_list: 16 * 513 * 4 bytes
+//! plane qsa_count: 16 * 4 bytes
+// A row group's union of kept blocks before the step's root.
+//! plane qsa_umask: 8 bytes per 16 positions
+//! plane qsa_upres: 8 bytes per 128 positions
+//! plane qsa_uticket: 2 * 4 bytes
+//! plane qsa_union: 2 * 8 * 513 * 4 bytes
+//! plane qsa_ucount: 2 * 4 bytes
+//! plane qsa_po: 2 * 2 * 16 * 64 * 256 * 4 bytes
+//! plane qsa_pm: 2 * 2 * 16 * 64 * 2 * 4 bytes
+//! plane tok_rows: 16 * 4096 bytes
+//! plane df_tok: 2 * 4 bytes
+//! plane df_tok_rows: 2 * 4096 bytes
+//! plane ple_idx: 16 * 16 * 4 bytes
+//! plane ple_rows: 16 * 16 * 136 bytes
+//! plane ple_value: 16 * 2048 * 4 bytes
+// The n-gram memory's sums (mixer.metal ple_in), float partials [row][9][128].
+//! plane ple_sums: 16 * 9 * 128 * 4 bytes
+//! plane ple_ss: 16 * 4 * 64 * 4 bytes
+//! plane best: 16 * 8 bytes
+// The drafter's pass over its block of 8 rows (dflash.metalh), and the features of the rows the step verified.
+//! plane df_h: 8 * 2048 * 4 bytes
+//! plane df_dyn: 8 * 512 * 8 bytes
+//! plane df_ss: 8 * 64 * 4 bytes
+//! plane df_fdyn: 8 * 512 * 8 bytes
+//! plane df_fss: 8 * 64 * 4 bytes
+//! plane df_q: 16 * 8 * 128 * 2 bytes
+//! plane df_bk: 2 * 2048 * 2 bytes
+//! plane df_bv: 2 * 2048 * 2 bytes
+//! plane df_ao: 8 * 2048 * 2 bytes
+//! plane df_mid: 8 * 6144 * 2 bytes
+//! plane df_mid_d: 192 * 8 * 4 bytes
+//! plane df_amax: 8 * 8 * 4 bytes
+//! plane df_best: 8 * 820 * 8 bytes
+//! plane df_part: 8 * 272 * 4 bytes
+//! plane df_ticket: 4 bytes
+//! plane df_x: 8 * 2048 * 2 bytes
+//! plane lk_key: 8 bytes
+//! plane lk_occ: 65 * 4 bytes
+//! plane df_p: 16 * 4 bytes
+//! plane df_cal: 2 * 4 bytes
+//! plane df_c: 16 * 2048 * 4 bytes

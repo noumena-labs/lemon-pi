@@ -1,0 +1,229 @@
+// The checkpoint's weight formats, read in the GGUF's own blocks, against int8 activations.
+#pragma once
+#include <metal_stdlib>
+#include "iq_tables.metalh"
+using namespace metal;
+
+#define FMT_Q4K 0u
+#define FMT_Q5K 1u
+#define FMT_Q6K 2u
+#define FMT_IQ4XS 3u
+#define FMT_IQ3XXS 4u
+#define FMT_IQ3S 5u
+#define FMT_IQ2XXS 6u
+#define FMT_IQ2XS 7u
+#define FMT_IQ2S 8u
+#define FMT_IQ1M 9u
+#define FMT_Q80 10u  // eight Q8_0 blocks of 32 as one 256-value unit, 272 bytes
+
+// One decoded 32-value block.
+struct Blk {
+    char4 w[8];  // values 4 i .. 4 i + 3 in w[i]
+    int ls0, ls1;  // the scale of values 0..15 and 16..31
+    int mn;  // Q4_K / Q5_K: the block's minimum (6-bit)
+    int4 dl;  // IQ1_M: the delta's sign of each group of 8 values
+};
+
+inline float f16_at(device const uchar* p) { return float(as_type<half>(ushort(p[0] | (ushort(p[1]) << 8)))); }
+inline uint u16_at(device const uchar* p) { return uint(p[0]) | (uint(p[1]) << 8); }
+inline uint u32_at(device const uchar* p) { return uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16) | (uint(p[3]) << 24); }
+inline char4 grid4(uint g) { return as_type<char4>(g); }
+inline char4 signed4(char4 v, uint signs, uint first) {
+    // Value k of the four gets the sign bit first + k of `signs`.
+    return char4(((signs >> first) & 1u) ? -v.x : v.x, ((signs >> (first + 1u)) & 1u) ? -v.y : v.y,
+                 ((signs >> (first + 2u)) & 1u) ? -v.z : v.z, ((signs >> (first + 3u)) & 1u) ? -v.w : v.w);
+}
+inline uint ksigns(uint i7) { return uint(ksigns_iq2xs[i7 & 127u]); }
+
+// Q4_K / Q5_K's twelve bytes of scales and mins: block j's 6-bit scale and minimum (ggml's `get_scale_min_k4`).
+inline int2 k4_scale_min(device const uchar* q, uint j) {
+    if (j < 4u) return int2(q[j] & 63u, q[j + 4u] & 63u);
+    return int2((q[j + 4u] & 15u) | ((q[j - 4u] >> 6) << 4), (q[j + 4u] >> 4) | ((q[j] >> 6) << 4));
+}
+
+template <uint F> struct Q;
+
+template <> struct Q<FMT_Q4K> {  // d, dmin, scales[12], qs[128]
+    static constant constexpr uint SB = 144u;
+    static void decode(device const uchar* x, uint j, thread Blk& b) {
+        device const uchar* q = x + 16u + 32u * (j >> 1);
+        const uint sh = 4u * (j & 1u);
+        for (uint i = 0; i < 8u; ++i) {
+            const uint v = u32_at(q + 4u * i);
+            b.w[i] = as_type<char4>((v >> sh) & 0x0f0f0f0fu);
+        }
+        const int2 sm = k4_scale_min(x + 4u, j);
+        b.ls0 = b.ls1 = sm.x;
+        b.mn = sm.y;
+    }
+    static float finish(device const uchar* x, float dy, int s1, int s2) { return (f16_at(x) * dy) * float(s1) - (f16_at(x + 2u) * dy) * float(s2); }
+};
+template <> struct Q<FMT_Q5K> {  // d, dmin, scales[12], qh[32], qs[128]
+    static constant constexpr uint SB = 176u;
+    static void decode(device const uchar* x, uint j, thread Blk& b) {
+        device const uchar* q = x + 48u + 32u * (j >> 1);
+        device const uchar* h = x + 16u;
+        const uint sh = 4u * (j & 1u);
+        for (uint i = 0; i < 8u; ++i) {
+            const uint v = (u32_at(q + 4u * i) >> sh) & 0x0f0f0f0fu;
+            const uint hb = (u32_at(h + 4u * i) >> j) & 0x01010101u;
+            b.w[i] = as_type<char4>(v | (hb << 4));
+        }
+        const int2 sm = k4_scale_min(x + 4u, j);
+        b.ls0 = b.ls1 = sm.x;
+        b.mn = sm.y;
+    }
+    static float finish(device const uchar* x, float dy, int s1, int s2) { return (f16_at(x) * dy) * float(s1) - (f16_at(x + 2u) * dy) * float(s2); }
+};
+template <> struct Q<FMT_Q6K> {  // ql[128], qh[64], scales[16] int8, d
+    static constant constexpr uint SB = 210u;
+    static void decode(device const uchar* x, uint j, thread Blk& b) {
+        // Block j: half h = j / 4, quarter c = j % 4 (values 32 c of the half): ql at 64 h + 32 (c & 1), nibble c >> 1.
+        const uint h = j >> 2, c = j & 3u;
+        device const uchar* ql = x + 64u * h + 32u * (c & 1u);
+        device const uchar* qh = x + 128u + 32u * h;
+        const uint nsh = 4u * (c >> 1), hsh = 2u * c;
+        for (uint i = 0; i < 8u; ++i) {
+            const uint lo = (u32_at(ql + 4u * i) >> nsh) & 0x0f0f0f0fu;
+            const uint hi = (u32_at(qh + 4u * i) >> hsh) & 0x03030303u;
+            b.w[i] = as_type<char4>(lo | (hi << 4)) - char4(32);
+        }
+        b.ls0 = int(as_type<char>(x[192u + 2u * j]));
+        b.ls1 = int(as_type<char>(x[193u + 2u * j]));
+    }
+    static float finish(device const uchar* x, float dy, int s1, int) { return (f16_at(x + 208u) * dy) * float(s1); }
+};
+template <> struct Q<FMT_IQ4XS> {  // d, scales_h, scales_l[4], qs[128]
+    static constant constexpr uint SB = 136u;
+    static void decode(device const uchar* x, uint j, thread Blk& b) {
+        device const uchar* q = x + 8u + 16u * j;
+        for (uint i = 0; i < 4u; ++i) {
+            const uint v = u32_at(q + 4u * i);
+            b.w[i] = char4(kvalues_iq4nl[v & 15u], kvalues_iq4nl[(v >> 8) & 15u], kvalues_iq4nl[(v >> 16) & 15u], kvalues_iq4nl[(v >> 24) & 15u]);
+            b.w[i + 4u] = char4(kvalues_iq4nl[(v >> 4) & 15u], kvalues_iq4nl[(v >> 12) & 15u], kvalues_iq4nl[(v >> 20) & 15u], kvalues_iq4nl[v >> 28]);
+        }
+        const uint ls = ((x[4u + j / 2u] >> (4u * (j & 1u))) & 15u) | (((u16_at(x + 2u) >> (2u * j)) & 3u) << 4);
+        b.ls0 = b.ls1 = int(ls) - 32;
+    }
+    static float finish(device const uchar* x, float dy, int s1, int) { return (f16_at(x) * dy) * float(s1); }
+};
+template <> struct Q<FMT_IQ3XXS> {  // d, qs[64] grid bytes, then 8 u32 of signs and scale
+    static constant constexpr uint SB = 98u;
+    static void decode(device const uchar* x, uint j, thread Blk& b) {
+        device const uchar* q = x + 2u + 8u * j;
+        const uint aux = u32_at(x + 66u + 4u * j);
+        for (uint l = 0; l < 4u; ++l) {
+            const uint s = ksigns(aux >> (7u * l));
+            b.w[2u * l] = signed4(grid4(iq3xxs_grid[q[2u * l]]), s, 0u);
+            b.w[2u * l + 1u] = signed4(grid4(iq3xxs_grid[q[2u * l + 1u]]), s, 4u);
+        }
+        b.ls0 = b.ls1 = int(2u * (aux >> 28) + 1u);
+    }
+    static float finish(device const uchar* x, float dy, int s1, int) { return 0.25f * ((f16_at(x) * dy) * float(s1)); }
+};
+template <> struct Q<FMT_IQ3S> {  // d, qs[64], qh[8], signs[32], scales[4]
+    static constant constexpr uint SB = 110u;
+    static void decode(device const uchar* x, uint j, thread Blk& b) {
+        device const uchar* q = x + 2u + 8u * j;
+        const uint qh = x[66u + j];
+        device const uchar* sg = x + 74u + 4u * j;
+        for (uint l = 0; l < 4u; ++l) {
+            const uint i1 = q[2u * l] | ((qh << (8u - 2u * l)) & 256u), i2 = q[2u * l + 1u] | ((qh << (7u - 2u * l)) & 256u);
+            b.w[2u * l] = signed4(grid4(iq3s_grid[i1]), sg[l], 0u);
+            b.w[2u * l + 1u] = signed4(grid4(iq3s_grid[i2]), sg[l], 4u);
+        }
+        b.ls0 = b.ls1 = int(2u * ((x[106u + j / 2u] >> (4u * (j & 1u))) & 15u) + 1u);
+    }
+    static float finish(device const uchar* x, float dy, int s1, int) { return (f16_at(x) * dy) * float(s1); }
+};
+inline void grid8(thread Blk& b, uint l, ulong g, uint signs) {
+    b.w[2u * l] = signed4(as_type<char4>(uint(g)), signs, 0u);
+    b.w[2u * l + 1u] = signed4(as_type<char4>(uint(g >> 32)), signs, 4u);
+}
+template <> struct Q<FMT_IQ2XXS> {  // d, 32 u16: a block's 4 grid bytes, then its signs and scale
+    static constant constexpr uint SB = 66u;
+    static void decode(device const uchar* x, uint j, thread Blk& b) {
+        device const uchar* q = x + 2u + 8u * j;
+        const uint aux = u32_at(q + 4u);
+        for (uint l = 0; l < 4u; ++l) grid8(b, l, iq2xxs_grid[q[l]], ksigns(aux >> (7u * l)));
+        b.ls0 = b.ls1 = int(2u * (aux >> 28) + 1u);
+    }
+    static float finish(device const uchar* x, float dy, int s1, int) { return 0.125f * ((f16_at(x) * dy) * float(s1)); }
+};
+template <> struct Q<FMT_IQ2XS> {  // d, 32 u16 (9-bit index | 7-bit sign index), scales[8]
+    static constant constexpr uint SB = 74u;
+    static void decode(device const uchar* x, uint j, thread Blk& b) {
+        for (uint l = 0; l < 4u; ++l) {
+            const uint v = u16_at(x + 2u + 8u * j + 2u * l);
+            grid8(b, l, iq2xs_grid[v & 511u], ksigns(v >> 9));
+        }
+        const uint sc = x[66u + j];
+        b.ls0 = int(2u * (sc & 15u) + 1u);
+        b.ls1 = int(2u * (sc >> 4) + 1u);
+    }
+    static float finish(device const uchar* x, float dy, int s1, int) { return 0.125f * ((f16_at(x) * dy) * float(s1)); }
+};
+template <> struct Q<FMT_IQ2S> {  // d, qs[32] grid low bytes, signs[32], qh[8], scales[8]
+    static constant constexpr uint SB = 82u;
+    static void decode(device const uchar* x, uint j, thread Blk& b) {
+        const uint qh = x[66u + j];
+        for (uint l = 0; l < 4u; ++l) grid8(b, l, iq2s_grid[x[2u + 4u * j + l] | ((qh << (8u - 2u * l)) & 0x300u)], x[34u + 4u * j + l]);
+        const uint sc = x[74u + j];
+        b.ls0 = int(2u * (sc & 15u) + 1u);
+        b.ls1 = int(2u * (sc >> 4) + 1u);
+    }
+    static float finish(device const uchar* x, float dy, int s1, int) { return 0.125f * ((f16_at(x) * dy) * float(s1)); }
+};
+template <> struct Q<FMT_IQ1M> {  // qs[32], qh[16], scales[8] (d in the scales' top nibbles)
+    static constant constexpr uint SB = 56u;
+    static void decode(device const uchar* x, uint j, thread Blk& b) {
+        for (uint l = 0; l < 4u; ++l) {
+            const uint qh = x[32u + 2u * j + l / 2u];
+            const uint g = iq1s_grid_gpu[x[4u * j + l] | ((qh << (8u - 4u * (l & 1u))) & 0x700u)];
+            // iq1s_grid_gpu holds v + 1 a nibble: byte i's low nibble is value i, its high nibble value i + 4.
+            b.w[2u * l] = as_type<char4>(g & 0x0f0f0f0fu) - char4(1);
+            b.w[2u * l + 1u] = as_type<char4>((g >> 4) & 0x0f0f0f0fu) - char4(1);
+            b.dl[l] = (qh & ((l & 1u) ? 0x80u : 0x08u)) ? -1 : 1;
+        }
+        const uint sc = u16_at(x + 48u + 2u * (j / 2u)) >> (6u * (j & 1u));
+        b.ls0 = int(2u * (sc & 7u) + 1u);
+        b.ls1 = int(2u * ((sc >> 3) & 7u) + 1u);
+    }
+    static float scale_d(device const uchar* x) {
+        const uint s = (u16_at(x + 48u) >> 12) | ((u16_at(x + 50u) >> 8) & 0x00f0u) | ((u16_at(x + 52u) >> 4) & 0x0f00u) | (u16_at(x + 54u) & 0xf000u);
+        return float(as_type<half>(ushort(s)));
+    }
+    static float finish(device const uchar* x, float dy, int s1, int s2) { return (scale_d(x) * dy) * (float(s1) + 0.125f * float(s2)); }
+};
+
+inline int dot4(char4 a, char4 b) { return int(a.x) * int(b.x) + int(a.y) * int(b.y) + int(a.z) * int(b.z) + int(a.w) * int(b.w); }
+inline int sum4(char4 a) { return int(a.x) + int(a.y) + int(a.z) + int(a.w); }
+
+// A decoded block against one activation row's 32 values of that block (any address space).
+template <uint F, typename A> inline void block_dot(thread const Blk& b, A a, thread int& s1, thread int& s2) {
+    const int d0 = dot4(b.w[0], a[0]) + dot4(b.w[1], a[1]) + dot4(b.w[2], a[2]) + dot4(b.w[3], a[3]);
+    const int d1 = dot4(b.w[4], a[4]) + dot4(b.w[5], a[5]) + dot4(b.w[6], a[6]) + dot4(b.w[7], a[7]);
+    s1 += b.ls0 * d0 + b.ls1 * d1;
+    if (F == FMT_Q4K || F == FMT_Q5K) {
+        s2 += b.mn * (sum4(a[0]) + sum4(a[1]) + sum4(a[2]) + sum4(a[3]) + sum4(a[4]) + sum4(a[5]) + sum4(a[6]) + sum4(a[7]));
+    } else if (F == FMT_IQ1M) {
+        s2 += b.ls0 * (b.dl[0] * (sum4(a[0]) + sum4(a[1])) + b.dl[1] * (sum4(a[2]) + sum4(a[3])))
+            + b.ls1 * (b.dl[2] * (sum4(a[4]) + sum4(a[5])) + b.dl[3] * (sum4(a[6]) + sum4(a[7])));
+    }
+}
+
+// Q8_0 (the shared expert, the mixers' down): block j of a 256-value unit of eight 34-byte blocks.
+inline float q80_step(device const uchar* x, uint j) { return f16_at(x + 34u * j); }
+inline void q80_decode(device const uchar* x, uint j, thread Blk& b) {
+    device const uchar* q = x + 34u * j + 2u;
+    for (uint i = 0; i < 8u; ++i) b.w[i] = as_type<char4>(u32_at(q + 4u * i));
+    b.ls0 = b.ls1 = 1;
+}
+
+// Activations: ggml's `quantize_row_q8_K_ref` (a step a 256-value superblock) and `quantize_row_q8_0` (a step a 32).
+inline char q8k_value(float x, float iscale) { return char(min(127, int(rint(iscale * x)))); }
+inline float q8k_iscale(float max_signed) { return max_signed == 0.0f ? 0.0f : precise::divide(-127.0f, max_signed); }
+inline float q8k_step(float iscale) { return iscale == 0.0f ? 0.0f : precise::divide(1.0f, iscale); }
+inline float q80_act_d(float amax) { return precise::divide(amax, 127.0f); }
+inline float q80_act_id(float d) { return d != 0.0f ? precise::divide(1.0f, d) : 0.0f; }
+inline char q80_value(float x, float id) { return char(int(round(x * id))); }

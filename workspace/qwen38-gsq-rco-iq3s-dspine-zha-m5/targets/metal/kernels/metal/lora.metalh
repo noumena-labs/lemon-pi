@@ -1,0 +1,106 @@
+// The Pi adapter beside the weights.
+
+constant uint LORA_RANK = 32u;
+constant float LORA_SCALE = 2.0f;  // alpha / rank
+constant uint LORA_QKV_RANKS = 96u;  // q, then k, then v
+constant uint LORA_FFN_RANKS = 64u;  // gate, then up
+
+// One projection's B term: B's rows from the projection's first output, and its 32 ranks of each row's A x.
+struct LoraB {
+    device const half* b;  // [output][32]; null: the projection is not adapted
+    device const half* ax;  // the row's A x at this projection's first rank
+    uint stride;  // halves from one row's A x to the next's
+    bool on() const { return b != nullptr; }
+    // B (A x) of output n at row m, accumulated in fp32 over the ranks in order.
+    float at(uint m, uint n) const {
+        device const half4* w = reinterpret_cast<device const half4*>(b + ulong(n) * LORA_RANK);
+        device const half4* x = reinterpret_cast<device const half4*>(ax + ulong(m) * stride);
+        float s = 0.0f;
+        for (uint i = 0u; i < LORA_RANK / 4u; ++i) s += dot(float4(w[i]), float4(x[i]));
+        return s;
+    }
+    float4 at4(uint m, uint n) const {
+        device const half4* x = reinterpret_cast<device const half4*>(ax + ulong(m) * stride);
+        float4 s = 0.0f;
+        for (uint i = 0u; i < LORA_RANK / 4u; ++i) {
+            float4 v = float4(x[i]);
+            for (uint e = 0u; e < 4u; ++e)
+                s[e] += dot(float4(reinterpret_cast<device const half4*>(b + ulong(n + e) * LORA_RANK)[i]), v);
+        }
+        return s;
+    }
+};
+inline LoraB lora_none() { return LoraB{nullptr, nullptr, 0u}; }
+
+// Rows row0 .. row0 + RT.
+template <uint K, uint RT, uint RG = 8u>
+inline void lora_ax_sums(device const half* x, device const half* a, uint rank0, uint row0, uint k0, uint span, uint tid,
+                         threadgroup float* red) {
+    const uint sg = tid >> 5u;
+    simdgroup_float8x8 acc[RT / 8u][RG / 8u];
+    for (uint i = 0u; i < RT / 8u; ++i)
+        for (uint j = 0u; j < RG / 8u; ++j) acc[i][j] = simdgroup_float8x8(0.0f);
+    const uint k1 = k0 + sg * span;
+    device const half* at = a + ulong(rank0) * K;
+    for (uint k = k1; k < k1 + span; k += 8u) {
+        simdgroup_half8x8 w[RG / 8u];
+        for (uint j = 0u; j < RG / 8u; ++j) simdgroup_load(w[j], at + ulong(8u * j) * K + k, K, ulong2(0, 0), true);
+        for (uint i = 0u; i < RT / 8u; ++i) {
+            simdgroup_half8x8 v;
+            simdgroup_load(v, x + ulong(row0 + 8u * i) * K + k, K);
+            for (uint j = 0u; j < RG / 8u; ++j) simdgroup_multiply_accumulate(acc[i][j], v, w[j], acc[i][j]);
+        }
+    }
+    for (uint i = 0u; i < RT / 8u; ++i)
+        for (uint j = 0u; j < RG / 8u; ++j) simdgroup_store(acc[i][j], red + sg * RT * RG + 8u * i * RG + 8u * j, RG);
+}
+
+// (alpha / rank) A x of rows row0 .. row0 + RT.
+template <uint K, uint RT, uint RG = 8u>
+inline void lora_ax_tile(device const half* x, device const half* a, uint rank0, uint row0, uint rows,
+                         device half* out, uint ostride, device const float* on, uint tid,
+                         threadgroup float* red) {
+    lora_ax_sums<K, RT, RG>(x, a, rank0, row0, 0u, K / 8u, tid, red);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint o = tid; o < RT * RG; o += 256u) {
+        const uint r = o / RG, c = o % RG, row = row0 + r;
+        float s = red[o];
+        for (uint g = 1u; g < 8u; ++g) s += red[g * RT * RG + o];
+        if (row >= rows) continue;
+        out[ulong(row) * ostride + rank0 + c] = half(LORA_SCALE * on[row] * s);
+    }
+}
+
+// The verifier's A x, K split across threadgroups (decode).
+template <uint K, uint KS>
+inline bool lora_ax_part(device const half* x, device const half* a, uint rank0, uint j, coherent(device) device float* part,
+                         uint R, device atomic_uint* count, uint tid, threadgroup float* red, threadgroup uint* flag) {
+    constexpr uint RT = 16u;
+    lora_ax_sums<K, RT>(x, a, rank0, 0u, j * (K / KS), K / KS / 8u, tid, red);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < RT * 8u) {
+        float s = red[tid];
+        for (uint g = 1u; g < 8u; ++g) s += red[g * RT * 8u + tid];
+        part[(j * RT + (tid >> 3u)) * R + rank0 + (tid & 7u)] = s;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) flag[0] = atomic_fetch_add_explicit(count, 1u, memory_order_relaxed) == KS - 1u ? 1u : 0u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const bool last = flag[0] != 0u;
+    if (last) atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    return last;
+}
+// The last threadgroup's fold.
+template <uint KS>
+inline void lora_ax_fold(coherent(device) device const float* part, uint R, uint rank0, uint rows, device atomic_uint* count,
+                         device half* out, device const float* on, threadgroup const float* scale, uint tid) {
+    constexpr uint RT = 16u;
+    if (tid == 0u) atomic_store_explicit(count, 0u, memory_order_relaxed);
+    const uint r = tid >> 3u, c = tid & 7u;
+    if (tid >= RT * 8u || r >= rows) return;
+    float s = 0.0f;
+    for (uint j = 0u; j < KS; ++j) s += part[(j * RT + r) * R + rank0 + c];
+    if (scale) s *= scale[r];
+    out[r * R + rank0 + c] = half(LORA_SCALE * on[r] * s);
+}

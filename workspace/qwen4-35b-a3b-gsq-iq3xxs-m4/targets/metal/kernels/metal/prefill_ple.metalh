@@ -1,0 +1,40 @@
+// The n-gram memory's prompt pass: its planes and the helpers its launches share.
+#pragma once
+#include "prefill.metalh"
+#include "embed.metalh"
+
+//! plane pple_idx: 4096 * 16 * 4 bytes
+//! plane pple_rows: 4096 * 16 * 136 bytes unfilled
+//! plane pemb: 4128 * 1024 * 4 bytes unfilled
+//! plane pgate: 4096 * 8 * 4 bytes
+//! plane phist: 9 * 8192 * 4 bytes
+
+#define PLE_RING 32u
+#define PLE_WIDTH 10240u  // y's columns: 4 streams of keys and the values
+#define PLE_ROW_STRIDE (STREAMS * HIDDEN)
+
+// CUDA's bf4: four BF16 values from 8 bytes.
+inline float4 bf4_at(device const ushort* p) {
+    const uint2 v = *reinterpret_cast<device const uint2*>(p);
+    return float4(as_type<float>(v.x << 16), as_type<float>(v.x & 0xffff0000u), as_type<float>(v.y << 16), as_type<float>(v.y & 0xffff0000u));
+}
+
+inline uint ngram_pair(device const uchar* rows, uint k) {
+    device const uchar* row = rows + (k >> 7) * NGRAM_ROW;
+    return bf16(ngram_value(row, k & 127u)) | (bf16(ngram_value(row, (k & 127u) + 1u)) << 16);
+}
+
+// embed.cuh `ple_ids` for a row of the prompt (its ids are the sequence's): the id at `at` and the two before it.
+inline uint ple_row_number(device const uint* seq_tok, uint at, uint head) {
+    ulong ctx[3];
+    ctx[0] = seq_tok[at];
+    bool cut = false;
+    for (uint back = 1u; back < 3u; ++back) {
+        cut = cut || at < back;
+        const uint id = cut ? PLE_TOKEN_EOS : seq_tok[at - back];
+        cut = cut || id == PLE_TOKEN_EOS;
+        ctx[back] = id;
+    }
+    const ulong two = (ctx[0] * PLE_MULT[0]) ^ (ctx[1] * PLE_MULT[1]), three = two ^ (ctx[2] * PLE_MULT[2]);
+    return uint((head < 8u ? two : three) % PLE_SIZE[head]) + PLE_OFFSET[head];
+}

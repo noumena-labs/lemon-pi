@@ -1,0 +1,2237 @@
+package qwen38_gsq_rco_iq3s_dspine_zha_cuda_cuda
+authorship {
+  company = "Noumena Labs"
+  developers = ["Jeremy J. Hartmann"]
+  license = "LicenseRef-MITNC-1.1"
+  copyright = "2026 Noumena Labs"
+  url = "https://noumenalabs.ai"
+}
+use std.ai.llm@1
+use std.ai.hybrid_recurrence@1
+use std.ai.dflash@1
+use model qwen38_gsq_rco_iq3s_dspine_zha_cuda_cuda_checkpoint as model
+use kernels qwen38_gsq_rco_iq3s_dspine_zha_cuda_cuda as kernels
+
+tuning {
+  down_dispatch_cap = 160 in [41, 1312]
+    "Thread blocks the down-projection launches spread over."
+  vocab_dispatch_cap = 960 in [82, 960]
+    "Thread blocks the output-head (vocabulary) launches spread over. A value other than the default misses the baked prompt."
+  // Decode attention CTAs
+  attention_dispatch_cap = 328 in [24, 2624]
+    "Thread blocks the decode attention launches spread over."
+  window = 16 in [16, 64]
+    "Decode steps run on the device before the host reads the committed tokens back."
+  // Rows one verification step runs: the committed token and mtp_rows - 1 drafts.
+  mtp_rows = 16 in [16, 16]
+    "Rows one verification step runs: the committed token and fifteen drafts. Fixed at 16 by the kernels."
+  // The KV cache's format: 0 = f16, 1 = ggml q8_0, about half the bytes per position.
+  kv_format = 0 in [0, 1]
+    "KV cache format: 0 = f16, 1 = q8_0 (about half the bytes per position). A value other than the default misses the baked prompt."
+  gdn_scan = 1 in [0, 2]
+    "Prompt scan of the recurrent layers: 0 = token scan (exact across prompt cuts), 1 = f16 chunks, the fastest, 2 = f32 chunks. A value other than the default misses the baked prompt."
+  // The hierarchical attention indexer (qwen38_zha.cuh).
+  zha_p = 800 in [0, 1000]
+    "Attention mass a routed query keeps, per mille (1000: every chunk)."
+  zha_from = 8192 in [0, 262144]
+    "Context length, in positions, from which decode routes attention through the ZHA index. 0 routes every request."
+  zha_levels = 2 in [1, 2]
+    "Levels of the ZHA tree that are routed."
+  zha_refs = 16 in [1, 16]
+    "References a ZHA node scores a query with."
+  zha_rows = 8 in [1, 8]
+    "Verify rows whose queries choose the chunks; all sixteen rows attend their union."
+  // The DSpine draft tree (qwen38_ud.cu `mtp_d_tree`).
+  verify_rows = 16 in [2, 16]
+    "Verify rows the DSpine draft tree fills; the rest repeat the committed token."
+  dspine_tree_nodes = 1 in [0, 1]
+    "1 grows the draft as a best-first tree; 0 holds it to a single greedy chain."
+  dspine_temp = 1500 in [100, 8000]
+    "Temperature of the softmax that weighs a draft path, per mille (1500 = 1.5)."
+  // Sampled decode by decode region: a perturbed argmax inside the vocabulary kernels, every id competing, no readback.
+  sample_temp_think = 375 in [0, 4000]
+    "Sampling temperature inside <think>, per mille (375 = 0.375). 0 is greedy. A value other than the default misses the baked prompt."
+  sample_temp_answer = 0 in [0, 4000]
+    "Sampling temperature outside any tag, per mille. 0 is greedy. A value other than the default misses the baked prompt."
+  sample_temp_tool = 0 in [0, 4000]
+    "Sampling temperature inside <tool_call>, per mille. 0 is greedy. A value other than the default misses the baked prompt."
+  // The Pi adapter by the same regions: 1 applies it to a region's rows, 0 leaves them on the provider's weights.
+  lora_think = 0 in [0, 1]
+    "1 applies the Pi adapter inside <think>; 0 runs the reasoning on the base weights. A value other than the default misses the baked prompt."
+  lora_answer = 1 in [0, 1]
+    "1 applies the Pi adapter outside any tag, the prompt's text included. A value other than the default misses the baked prompt."
+  lora_tool = 1 in [0, 1]
+    "1 applies the Pi adapter inside <tool_call>. A value other than the default misses the baked prompt."
+  sample_seed = 0 in [0, 2147483647]
+    "Sampler seed: the same seed and prompt write the same text. A value other than the default misses the baked prompt."
+  sample_couple = 1 in [0, 1]
+    "1 has the draft tree draw with the verifier's noise; 0 drafts greedily."
+  sample_cap = 0 in [0, 16000]
+    "Cap on the sampling noise, per mille (cuts the tail; 0: none), shared by every region. A value other than the default misses the baked prompt."
+}
+
+params {
+  max_seq = capacity
+  layer_index = context.layer
+}
+
+// What a turn leaves for the next.
+state {
+  kv = [dim_major(4), position_major]
+  kvq8 = [dim_major(4), position_major, position_major, position_major]
+  gdn_state = sequence(2) settled(1)
+  conv_state = sequence(7) settled(1)
+  mtp_slot = sequence
+  dspine_ring = sequence
+  sample_region = sequence
+  history_ids = position_major
+}
+
+const eight_groups = [8, 1, 1]
+const gdn_heads = [48, 1, 1]
+// The recurrent rows' prep: a CTA a (row, key head) -- the rows' count, not a literal.
+const gdn_prep_ctas = [tuning.mtp_rows * model.gdn_key_heads, 1, 1]
+const gdn_slices = [192, 1, 1]
+// The prompt's delta-rule scan, chunked: a CTA a value head (`gdn_scan_prefill`).
+const gdn_scan_ctas = [48, 1, 1]
+const gdn_token_ctas = [48, 8, 1]
+const down_workgroups = [tuning.down_dispatch_cap, 1, 1]
+// The mid's quantizer: a warp a (row, 256-channel superblock), eight warps a CTA.
+const ffn_quant_ctas = [ceil(tuning.mtp_rows * model.intermediate / 2048) + 68, 1, 1]
+const qkv_heads = [model.q_heads + model.kv_heads, 1, 1]
+const vocab_workgroups = [tuning.vocab_dispatch_cap, 1, 1]
+
+const prefill_heads = [model.q_heads + model.kv_heads, request.tokens, 1]
+const prefill_vocab = [tuning.vocab_dispatch_cap, min(1, request.tokens), 1]
+const prefill_final = [min(1, request.tokens), 1, 1]
+const mma_tokens = [request.tokens, 1, 1]
+// The tensor-core prompt attention: one CTA per (key/value head, 16 tokens).
+const prefill_fa_tiles = [model.kv_heads * 3, ceil(request.tokens / 32), 1]  // qwen38_fa.cuh: FA_CTAS CTAs per (kv head, 32 rows)
+// Gated-delta-net beta/alpha: one CTA per (64-token tile, 256-dim slab) of the BF16 weights.
+const ba_slabs = [ceil(request.tokens / 64), ceil(model.hidden / 256), 1]
+// MMQ projections (qwen38_mmq.cuh): one CTA a (128- or 64-row x J-token) tile over the whole K.
+const mmq48_ffn_tiles = [ceil(model.intermediate / 64) * ceil(request.tokens / 48), 1, 1]
+const mmq48_gdn_tiles = [ceil((model.gdn_conv_dim + model.gdn_value_dim) / 64) * ceil(request.tokens / 48), 1, 1]
+const mmq48_qkv_tiles = [ceil((2 * model.q_width + 2 * model.kv_width) / 64) * ceil(request.tokens / 48), 1, 1]
+const mmq80_ffn_tiles = [ceil(model.intermediate / 64) * ceil(request.tokens / 80), 1, 1]
+const mmq80_gdn_tiles = [ceil((model.gdn_conv_dim + model.gdn_value_dim) / 64) * ceil(request.tokens / 80), 1, 1]
+const mmq80_qkv_tiles = [ceil((2 * model.q_width + 2 * model.kv_width) / 64) * ceil(request.tokens / 80), 1, 1]
+const mmq128_ffn_tiles = [ceil(model.intermediate / 64) * ceil(request.tokens / 128), 1, 1]
+const mmq128_gdn_tiles = [ceil((model.gdn_conv_dim + model.gdn_value_dim) / 64) * ceil(request.tokens / 128), 1, 1]
+const mmq128_qkv_tiles = [ceil((2 * model.q_width + 2 * model.kv_width) / 64) * ceil(request.tokens / 128), 1, 1]
+const mmq48_hidden64_tiles = [ceil(model.hidden / 64) * ceil(request.tokens / 48), 1, 1]
+const mmq80_hidden64_tiles = [ceil(model.hidden / 64) * ceil(request.tokens / 80), 1, 1]
+const mmq64_ffn_tiles = [ceil(model.intermediate / 64) * ceil(request.tokens / 64), 1, 1]
+const mmq64_gdn_tiles = [ceil((model.gdn_conv_dim + model.gdn_value_dim) / 64) * ceil(request.tokens / 64), 1, 1]
+const mmq64_qkv_tiles = [ceil((2 * model.q_width + 2 * model.kv_width) / 64) * ceil(request.tokens / 64), 1, 1]
+const mmq64_hidden64_tiles = [ceil(model.hidden / 64) * ceil(request.tokens / 64), 1, 1]
+const mmq96_ffn_tiles = [ceil(model.intermediate / 64) * ceil(request.tokens / 96), 1, 1]
+const mmq96_gdn_tiles = [ceil((model.gdn_conv_dim + model.gdn_value_dim) / 64) * ceil(request.tokens / 96), 1, 1]
+const mmq96_qkv_tiles = [ceil((2 * model.q_width + 2 * model.kv_width) / 64) * ceil(request.tokens / 96), 1, 1]
+const mmq96_hidden64_tiles = [ceil(model.hidden / 64) * ceil(request.tokens / 96), 1, 1]
+const mmq112_ffn_tiles = [ceil(model.intermediate / 64) * ceil(request.tokens / 112), 1, 1]
+const mmq112_gdn_tiles = [ceil((model.gdn_conv_dim + model.gdn_value_dim) / 64) * ceil(request.tokens / 112), 1, 1]
+const mmq112_qkv_tiles = [ceil((2 * model.q_width + 2 * model.kv_width) / 64) * ceil(request.tokens / 112), 1, 1]
+const mmq112_hidden64_tiles = [ceil(model.hidden / 64) * ceil(request.tokens / 112), 1, 1]
+const mmq128_hidden64_tiles = [ceil(model.hidden / 64) * ceil(request.tokens / 128), 1, 1]
+const mmq192_hidden64_tiles = [ceil(model.hidden / 64) * ceil(request.tokens / 192), 1, 1]
+// A 192-token tile of 128 rows holds a compute unit.
+const ffn192 = ceil(model.intermediate / 128) * ceil(request.tokens / 192)
+const ffn192_last = ffn192 - device.compute_units * floor(ffn192 / device.compute_units)
+const mmq192_ffn_tiles = [ffn192 + ffn192_last * min(1, floor(device.compute_units / max(1, 2 * ffn192_last))), 1, 1]
+const gdn192 = ceil((model.gdn_conv_dim + model.gdn_value_dim) / 128) * ceil(request.tokens / 192)
+const gdn192_last = gdn192 - device.compute_units * floor(gdn192 / device.compute_units)
+const mmq192_gdn_tiles = [gdn192 + gdn192_last * min(1, floor(device.compute_units / max(1, 2 * gdn192_last))), 1, 1]
+const hidden192 = ceil(model.hidden / 128) * ceil(request.tokens / 192)
+const hidden192_last = hidden192 - device.compute_units * floor(hidden192 / device.compute_units)
+const mmq192_hidden_tiles = [hidden192 + hidden192_last * min(1, floor(device.compute_units / max(1, 2 * hidden192_last))), 1, 1]
+const mmq192_qkv_tiles = [ceil((2 * model.q_width + 2 * model.kv_width) / 128) * ceil(request.tokens / 192), 1, 1]
+// The same tiles 224 tokens wide, for the lengths where they save a block (the prefill selection).
+const ffn224 = ceil(model.intermediate / 128) * ceil(request.tokens / 224)
+const ffn224_last = ffn224 - device.compute_units * floor(ffn224 / device.compute_units)
+const mmq224_ffn_tiles = [ffn224 + ffn224_last * min(1, floor(device.compute_units / max(1, 2 * ffn224_last))), 1, 1]
+const gdn224 = ceil((model.gdn_conv_dim + model.gdn_value_dim) / 128) * ceil(request.tokens / 224)
+const gdn224_last = gdn224 - device.compute_units * floor(gdn224 / device.compute_units)
+const mmq224_gdn_tiles = [gdn224 + gdn224_last * min(1, floor(device.compute_units / max(1, 2 * gdn224_last))), 1, 1]
+const hidden224 = ceil(model.hidden / 128) * ceil(request.tokens / 224)
+const hidden224_last = hidden224 - device.compute_units * floor(hidden224 / device.compute_units)
+const mmq224_hidden_tiles = [hidden224 + hidden224_last * min(1, floor(device.compute_units / max(1, 2 * hidden224_last))), 1, 1]
+const mmq224_qkv_tiles = [ceil((2 * model.q_width + 2 * model.kv_width) / 128) * ceil(request.tokens / 224), 1, 1]
+const ffn160 = ceil(model.intermediate / 128) * ceil(request.tokens / 160)
+const ffn160_last = ffn160 - device.compute_units * floor(ffn160 / device.compute_units)
+const mmq160_ffn_tiles = [ffn160 + ffn160_last * min(1, floor(device.compute_units / max(1, 2 * ffn160_last))), 1, 1]
+const gdn160 = ceil((model.gdn_conv_dim + model.gdn_value_dim) / 128) * ceil(request.tokens / 160)
+const gdn160_last = gdn160 - device.compute_units * floor(gdn160 / device.compute_units)
+const mmq160_gdn_tiles = [gdn160 + gdn160_last * min(1, floor(device.compute_units / max(1, 2 * gdn160_last))), 1, 1]
+const hidden160 = ceil(model.hidden / 128) * ceil(request.tokens / 160)
+const hidden160_last = hidden160 - device.compute_units * floor(hidden160 / device.compute_units)
+const mmq160_hidden_tiles = [hidden160 + hidden160_last * min(1, floor(device.compute_units / max(1, 2 * hidden160_last))), 1, 1]
+const mmq160_qkv_tiles = [ceil((2 * model.q_width + 2 * model.kv_width) / 128) * ceil(request.tokens / 160), 1, 1]
+// Gated-delta-net prologue: one column per key head (128-dim heads) plus two beta/alpha columns.
+const gdn_prologue = [request.tokens, floor((model.gdn_conv_dim - model.gdn_value_dim) / 512) + 2, 1]
+// Speculative decode (decode.rows)
+const attention_units = [tuning.attention_dispatch_cap, 1, 1]
+const tc_workgroups = [device.compute_units * 2, 1, 1]
+// One CTA a verification row: the head's output norm and the context feed's encoder norm.
+const verifier_rows = [tuning.mtp_rows, 1, 1]
+const mtp_qk_rows = [model.q_heads + model.kv_heads, tuning.mtp_rows, 1]
+// The DSpine block drafter (qwen38_ud.cu): one CTA a block row for its norms and residuals.
+const attn_norm_ctas = [tuning.mtp_rows + 60, 1, 1]
+const ffn_norm_ctas = [tuning.mtp_rows + 40, 1, 1]
+const lora_out = [2, 1, 6]
+const lora_qkv_prompt = [6, ceil(request.tokens / 64), 2]
+const lora_out_prompt = [2, ceil(request.tokens / 64), 2]
+const lora_ffn_prompt = [4, ceil(request.tokens / 64), 2]
+const lora_down_prompt = [2, ceil(request.tokens / 64), 8]
+const ds_rows = [16, 1, 1]
+const ds_qk = [40, 16, 1]
+const ds_attention = [8 * 33, 1, 1]
+const ds_attention_merge = [32, 1, 1]
+const ds_heads = [8, 16, 1]
+const ds_shards = [243, 16, 1]
+const ds_bridge_read = [128, 1, 1]
+const ds_bridge_gates = [64, 1, 1]
+const ds_bridge_write = [80, 1, 1]
+const ds_refine_cands = [16, 15, 1]
+const ds_refine_gates = [16, 15, 1]
+const ds_refine_write = [80, 1, 1]
+// The block's mid quantizer: a warp a (row, 256-channel superblock) of its sixteen rows, eight warps a CTA.
+const ds_ffn_quant_ctas = [ceil(16 * model.intermediate / 2048), 1, 1]
+const ds_prompt_heads = [8, request.tokens, 1]
+// The prompt's context projections.
+const ds_fc_tiles = [ceil(model.hidden / 64) * ceil(request.tokens / 192), 1, 1]
+const ds_kv_tiles = [16 * ceil(request.tokens / 192), 1, 1]
+graph prefill.mmq_48(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  let initial = dispatch<request.tokens, 1, 1> kernels.prefill_qwen38_gsq.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.prompt_regions(session)
+  let hidden = fold layer in model.layers carry value = initial {
+    dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_capture(session, layer)
+    let normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.attn_norm_quant_mma(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        dispatch<lora_qkv_prompt> kernels.prefill_qwen38_gsq.lora_qkv_prefill(normed, layer)
+        let normalized = match tuning.kv_format {
+          0 => {
+            let qkv = dispatch<mmq48_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j48(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill(qkv, session, layer)
+          }
+          else => {
+            let qkv = dispatch<mmq48_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j48_q8(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill_q8(qkv, session, layer)
+          }
+        }
+        let quantized = match tuning.kv_format {
+          0 => {
+            // The tree over this layer's keys: every chunk and level-2 node the rows have completed (qwen38_zha.cuh).
+            dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.qwen38_ud.zha_build_leaves(session, layer)
+            dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.qwen38_ud.zha_build_level(session, layer)
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq(normed, normalized, session, layer)
+          }
+          else => {
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq_q8(normed, normalized, session, layer)
+          }
+        }
+        dispatch<lora_out_prompt> kernels.prefill_qwen38_gsq.lora_out_prefill(quantized, layer)
+        yield dispatch<mmq48_hidden64_tiles> kernels.prefill_qwen38_gsq.attn_out_prefill_mmq64_j48(value, quantized, layer)
+      }
+      gated_deltanet => {
+        dispatch<gdn_heads> kernels.prefill_qwen38_gsq.mtp_p_gdn_replay(session, layer)
+        let projected = dispatch<mmq48_gdn_tiles> kernels.prefill_qwen38_gsq.gdn_proj_mmq64_j48(normed, session, layer)
+        let ba_parts = dispatch<ba_slabs> kernels.prefill_qwen38_gsq.gdn_ba_slab(normed, layer)
+        let ba = dispatch<gdn_prologue> kernels.prefill_qwen38_gsq.gdn_ba_prefill(ba_parts, session, layer)
+        let recurred = match tuning.gdn_scan {
+          < 1 => {
+            yield dispatch<gdn_token_ctas> kernels.prefill_qwen38_gsq.gdn_mix_prefill(projected, ba, session, layer)
+          }
+          < 2 => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_tc_prefill(projected, ba, session, layer)
+          }
+          else => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_prefill(projected, ba, session, layer)
+          }
+        }
+        let quantized = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.gdn_out_quant_mma(normed, recurred, layer)
+        yield dispatch<mmq48_hidden64_tiles> kernels.prefill_qwen38_gsq.proj_out_prefill_mmq64_j48(value, recurred, quantized, layer)
+      }
+    }
+    let ffn_normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.ffn_norm_quant_mma(normed, mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill_qwen38_gsq.lora_ffn_prefill(ffn_normed, layer)
+    let gate = dispatch<mmq48_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_gate_mmq64_j48(ffn_normed, layer)
+    let mid = dispatch<mmq48_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_up_mid_mmq64_j48(ffn_normed, gate, layer)
+    dispatch<lora_down_prompt> kernels.prefill_qwen38_gsq.lora_down_prefill(mid, layer)
+    yield dispatch<mmq48_hidden64_tiles> kernels.prefill_qwen38_gsq.ffn_down_prefill_mmq64_j48(mixed, mid, layer)
+  }
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.mtp_p_gdn_settle(session)
+  // The prompt's last row.
+  final {
+    let selected = dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.seed_last_row(hidden, session)
+    let quantized = dispatch<prefill_final> kernels.qwen38_ud.hidden_quant(selected)
+    let candidates = dispatch<prefill_vocab> kernels.qwen38_ud.vocab_project(quantized, session)
+    dispatch<prefill_final> kernels.qwen38_ud.vocab_select(selected, session, candidates, generated)
+  }
+  // DSpine's context: the prompt rows' taps through fc and each draft layer's K/V into dspine_ring.
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_features_quant(session)
+  dispatch<ds_fc_tiles> kernels.prefill_qwen38_gsq.mtp_p_fc_mmq64_j192(session)
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_context_norm(session)
+  for layer in model.draft_layers {
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_k_mmq64_j192(session, layer)
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_v_mmq64_j192(session, layer)
+    dispatch<ds_prompt_heads> kernels.prefill_qwen38_gsq.mtp_p_commit(session, layer)
+  }
+}
+
+graph prefill.mmq_80(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  let initial = dispatch<request.tokens, 1, 1> kernels.prefill_qwen38_gsq.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.prompt_regions(session)
+  let hidden = fold layer in model.layers carry value = initial {
+    dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_capture(session, layer)
+    let normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.attn_norm_quant_mma(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        dispatch<lora_qkv_prompt> kernels.prefill_qwen38_gsq.lora_qkv_prefill(normed, layer)
+        let normalized = match tuning.kv_format {
+          0 => {
+            let qkv = dispatch<mmq80_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j80(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill(qkv, session, layer)
+          }
+          else => {
+            let qkv = dispatch<mmq80_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j80_q8(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill_q8(qkv, session, layer)
+          }
+        }
+        let quantized = match tuning.kv_format {
+          0 => {
+            // The tree over this layer's keys: every chunk and level-2 node the rows have completed (qwen38_zha.cuh).
+            dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.qwen38_ud.zha_build_leaves(session, layer)
+            dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.qwen38_ud.zha_build_level(session, layer)
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq(normed, normalized, session, layer)
+          }
+          else => {
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq_q8(normed, normalized, session, layer)
+          }
+        }
+        dispatch<lora_out_prompt> kernels.prefill_qwen38_gsq.lora_out_prefill(quantized, layer)
+        yield dispatch<mmq80_hidden64_tiles> kernels.prefill_qwen38_gsq.attn_out_prefill_mmq64_j80(value, quantized, layer)
+      }
+      gated_deltanet => {
+        dispatch<gdn_heads> kernels.prefill_qwen38_gsq.mtp_p_gdn_replay(session, layer)
+        let projected = dispatch<mmq80_gdn_tiles> kernels.prefill_qwen38_gsq.gdn_proj_mmq64_j80(normed, session, layer)
+        let ba_parts = dispatch<ba_slabs> kernels.prefill_qwen38_gsq.gdn_ba_slab(normed, layer)
+        let ba = dispatch<gdn_prologue> kernels.prefill_qwen38_gsq.gdn_ba_prefill(ba_parts, session, layer)
+        let recurred = match tuning.gdn_scan {
+          < 1 => {
+            yield dispatch<gdn_token_ctas> kernels.prefill_qwen38_gsq.gdn_mix_prefill(projected, ba, session, layer)
+          }
+          < 2 => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_tc_prefill(projected, ba, session, layer)
+          }
+          else => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_prefill(projected, ba, session, layer)
+          }
+        }
+        let quantized = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.gdn_out_quant_mma(normed, recurred, layer)
+        yield dispatch<mmq80_hidden64_tiles> kernels.prefill_qwen38_gsq.proj_out_prefill_mmq64_j80(value, recurred, quantized, layer)
+      }
+    }
+    let ffn_normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.ffn_norm_quant_mma(normed, mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill_qwen38_gsq.lora_ffn_prefill(ffn_normed, layer)
+    let gate = dispatch<mmq80_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_gate_mmq64_j80(ffn_normed, layer)
+    let mid = dispatch<mmq80_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_up_mid_mmq64_j80(ffn_normed, gate, layer)
+    dispatch<lora_down_prompt> kernels.prefill_qwen38_gsq.lora_down_prefill(mid, layer)
+    yield dispatch<mmq80_hidden64_tiles> kernels.prefill_qwen38_gsq.ffn_down_prefill_mmq64_j80(mixed, mid, layer)
+  }
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.mtp_p_gdn_settle(session)
+  // The prompt's last row.
+  final {
+    let selected = dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.seed_last_row(hidden, session)
+    let quantized = dispatch<prefill_final> kernels.qwen38_ud.hidden_quant(selected)
+    let candidates = dispatch<prefill_vocab> kernels.qwen38_ud.vocab_project(quantized, session)
+    dispatch<prefill_final> kernels.qwen38_ud.vocab_select(selected, session, candidates, generated)
+  }
+  // DSpine's context: the prompt rows' taps through fc and each draft layer's K/V into dspine_ring.
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_features_quant(session)
+  dispatch<ds_fc_tiles> kernels.prefill_qwen38_gsq.mtp_p_fc_mmq64_j192(session)
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_context_norm(session)
+  for layer in model.draft_layers {
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_k_mmq64_j192(session, layer)
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_v_mmq64_j192(session, layer)
+    dispatch<ds_prompt_heads> kernels.prefill_qwen38_gsq.mtp_p_commit(session, layer)
+  }
+}
+
+graph prefill.mmq_128(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  let initial = dispatch<request.tokens, 1, 1> kernels.prefill_qwen38_gsq.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.prompt_regions(session)
+  let hidden = fold layer in model.layers carry value = initial {
+    dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_capture(session, layer)
+    let normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.attn_norm_quant_mma(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        dispatch<lora_qkv_prompt> kernels.prefill_qwen38_gsq.lora_qkv_prefill(normed, layer)
+        let normalized = match tuning.kv_format {
+          0 => {
+            let qkv = dispatch<mmq128_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j128(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill(qkv, session, layer)
+          }
+          else => {
+            let qkv = dispatch<mmq128_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j128_q8(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill_q8(qkv, session, layer)
+          }
+        }
+        let quantized = match tuning.kv_format {
+          0 => {
+            // The tree over this layer's keys: every chunk and level-2 node the rows have completed (qwen38_zha.cuh).
+            dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.qwen38_ud.zha_build_leaves(session, layer)
+            dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.qwen38_ud.zha_build_level(session, layer)
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq(normed, normalized, session, layer)
+          }
+          else => {
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq_q8(normed, normalized, session, layer)
+          }
+        }
+        dispatch<lora_out_prompt> kernels.prefill_qwen38_gsq.lora_out_prefill(quantized, layer)
+        yield dispatch<mmq128_hidden64_tiles> kernels.prefill_qwen38_gsq.attn_out_prefill_mmq64_j128(value, quantized, layer)
+      }
+      gated_deltanet => {
+        dispatch<gdn_heads> kernels.prefill_qwen38_gsq.mtp_p_gdn_replay(session, layer)
+        let projected = dispatch<mmq128_gdn_tiles> kernels.prefill_qwen38_gsq.gdn_proj_mmq64_j128(normed, session, layer)
+        let ba_parts = dispatch<ba_slabs> kernels.prefill_qwen38_gsq.gdn_ba_slab(normed, layer)
+        let ba = dispatch<gdn_prologue> kernels.prefill_qwen38_gsq.gdn_ba_prefill(ba_parts, session, layer)
+        let recurred = match tuning.gdn_scan {
+          < 1 => {
+            yield dispatch<gdn_token_ctas> kernels.prefill_qwen38_gsq.gdn_mix_prefill(projected, ba, session, layer)
+          }
+          < 2 => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_tc_prefill(projected, ba, session, layer)
+          }
+          else => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_prefill(projected, ba, session, layer)
+          }
+        }
+        let quantized = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.gdn_out_quant_mma(normed, recurred, layer)
+        yield dispatch<mmq128_hidden64_tiles> kernels.prefill_qwen38_gsq.proj_out_prefill_mmq64_j128(value, recurred, quantized, layer)
+      }
+    }
+    let ffn_normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.ffn_norm_quant_mma(normed, mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill_qwen38_gsq.lora_ffn_prefill(ffn_normed, layer)
+    let gate = dispatch<mmq128_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_gate_mmq64_j128(ffn_normed, layer)
+    let mid = dispatch<mmq128_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_up_mid_mmq64_j128(ffn_normed, gate, layer)
+    dispatch<lora_down_prompt> kernels.prefill_qwen38_gsq.lora_down_prefill(mid, layer)
+    yield dispatch<mmq128_hidden64_tiles> kernels.prefill_qwen38_gsq.ffn_down_prefill_mmq64_j128(mixed, mid, layer)
+  }
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.mtp_p_gdn_settle(session)
+  // The prompt's last row.
+  final {
+    let selected = dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.seed_last_row(hidden, session)
+    let quantized = dispatch<prefill_final> kernels.qwen38_ud.hidden_quant(selected)
+    let candidates = dispatch<prefill_vocab> kernels.qwen38_ud.vocab_project(quantized, session)
+    dispatch<prefill_final> kernels.qwen38_ud.vocab_select(selected, session, candidates, generated)
+  }
+  // DSpine's context: the prompt rows' taps through fc and each draft layer's K/V into dspine_ring.
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_features_quant(session)
+  dispatch<ds_fc_tiles> kernels.prefill_qwen38_gsq.mtp_p_fc_mmq64_j192(session)
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_context_norm(session)
+  for layer in model.draft_layers {
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_k_mmq64_j192(session, layer)
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_v_mmq64_j192(session, layer)
+    dispatch<ds_prompt_heads> kernels.prefill_qwen38_gsq.mtp_p_commit(session, layer)
+  }
+}
+
+graph prefill.mmq_192(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  let initial = dispatch<request.tokens, 1, 1> kernels.prefill_qwen38_gsq.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.prompt_regions(session)
+  let hidden = fold layer in model.layers carry value = initial {
+    dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_capture(session, layer)
+    let normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.attn_norm_quant_mma(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        dispatch<lora_qkv_prompt> kernels.prefill_qwen38_gsq.lora_qkv_prefill(normed, layer)
+        let normalized = match tuning.kv_format {
+          0 => {
+            let qkv = dispatch<mmq192_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq_j192(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill(qkv, session, layer)
+          }
+          else => {
+            let qkv = dispatch<mmq192_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq_j192_q8(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill_q8(qkv, session, layer)
+          }
+        }
+        let quantized = match tuning.kv_format {
+          0 => {
+            // The tree over this layer's keys: every chunk and level-2 node the rows have completed (qwen38_zha.cuh).
+            dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.qwen38_ud.zha_build_leaves(session, layer)
+            dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.qwen38_ud.zha_build_level(session, layer)
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq(normed, normalized, session, layer)
+          }
+          else => {
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq_q8(normed, normalized, session, layer)
+          }
+        }
+        dispatch<lora_out_prompt> kernels.prefill_qwen38_gsq.lora_out_prefill(quantized, layer)
+        yield dispatch<mmq192_hidden64_tiles> kernels.prefill_qwen38_gsq.attn_out_prefill_mmq64_j192(value, quantized, layer)
+      }
+      gated_deltanet => {
+        dispatch<gdn_heads> kernels.prefill_qwen38_gsq.mtp_p_gdn_replay(session, layer)
+        let projected = dispatch<mmq192_gdn_tiles> kernels.prefill_qwen38_gsq.gdn_proj_mmq_j192(normed, session, layer)
+        let ba_parts = dispatch<ba_slabs> kernels.prefill_qwen38_gsq.gdn_ba_slab(normed, layer)
+        let ba = dispatch<gdn_prologue> kernels.prefill_qwen38_gsq.gdn_ba_prefill(ba_parts, session, layer)
+        let recurred = match tuning.gdn_scan {
+          < 1 => {
+            yield dispatch<gdn_token_ctas> kernels.prefill_qwen38_gsq.gdn_mix_prefill(projected, ba, session, layer)
+          }
+          < 2 => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_tc_prefill(projected, ba, session, layer)
+          }
+          else => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_prefill(projected, ba, session, layer)
+          }
+        }
+        let quantized = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.gdn_out_quant_mma(normed, recurred, layer)
+        yield dispatch<mmq192_hidden64_tiles> kernels.prefill_qwen38_gsq.proj_out_prefill_mmq64_j192(value, recurred, quantized, layer)
+      }
+    }
+    let ffn_normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.ffn_norm_quant_mma(normed, mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill_qwen38_gsq.lora_ffn_prefill(ffn_normed, layer)
+    let gate = dispatch<mmq192_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_gate_mmq_j192(ffn_normed, layer)
+    let mid = dispatch<mmq192_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_up_mid_mmq_j192(ffn_normed, gate, layer)
+    dispatch<lora_down_prompt> kernels.prefill_qwen38_gsq.lora_down_prefill(mid, layer)
+    yield dispatch<mmq192_hidden64_tiles> kernels.prefill_qwen38_gsq.ffn_down_prefill_mmq64_j192(mixed, mid, layer)
+  }
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.mtp_p_gdn_settle(session)
+  // The prompt's last row.
+  final {
+    let selected = dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.seed_last_row(hidden, session)
+    let quantized = dispatch<prefill_final> kernels.qwen38_ud.hidden_quant(selected)
+    let candidates = dispatch<prefill_vocab> kernels.qwen38_ud.vocab_project(quantized, session)
+    dispatch<prefill_final> kernels.qwen38_ud.vocab_select(selected, session, candidates, generated)
+  }
+  // DSpine's context: the prompt rows' taps through fc and each draft layer's K/V into dspine_ring.
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_features_quant(session)
+  dispatch<ds_fc_tiles> kernels.prefill_qwen38_gsq.mtp_p_fc_mmq64_j192(session)
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_context_norm(session)
+  for layer in model.draft_layers {
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_k_mmq64_j192(session, layer)
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_v_mmq64_j192(session, layer)
+    dispatch<ds_prompt_heads> kernels.prefill_qwen38_gsq.mtp_p_commit(session, layer)
+  }
+}
+
+graph prefill.mmq_256(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  let initial = dispatch<request.tokens, 1, 1> kernels.prefill_qwen38_gsq.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.prompt_regions(session)
+  let hidden = fold layer in model.layers carry value = initial {
+    dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_capture(session, layer)
+    let normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.attn_norm_quant_mma(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        dispatch<lora_qkv_prompt> kernels.prefill_qwen38_gsq.lora_qkv_prefill(normed, layer)
+        let normalized = match tuning.kv_format {
+          0 => {
+            let qkv = dispatch<mmq128_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j128(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill(qkv, session, layer)
+          }
+          else => {
+            let qkv = dispatch<mmq128_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j128_q8(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill_q8(qkv, session, layer)
+          }
+        }
+        let quantized = match tuning.kv_format {
+          0 => {
+            // The tree over this layer's keys: every chunk and level-2 node the rows have completed (qwen38_zha.cuh).
+            dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.qwen38_ud.zha_build_leaves(session, layer)
+            dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.qwen38_ud.zha_build_level(session, layer)
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq(normed, normalized, session, layer)
+          }
+          else => {
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq_q8(normed, normalized, session, layer)
+          }
+        }
+        dispatch<lora_out_prompt> kernels.prefill_qwen38_gsq.lora_out_prefill(quantized, layer)
+        yield dispatch<mmq128_hidden64_tiles> kernels.prefill_qwen38_gsq.attn_out_prefill_mmq64_j128(value, quantized, layer)
+      }
+      gated_deltanet => {
+        dispatch<gdn_heads> kernels.prefill_qwen38_gsq.mtp_p_gdn_replay(session, layer)
+        let projected = dispatch<mmq128_gdn_tiles> kernels.prefill_qwen38_gsq.gdn_proj_mmq64_j128(normed, session, layer)
+        let ba_parts = dispatch<ba_slabs> kernels.prefill_qwen38_gsq.gdn_ba_slab(normed, layer)
+        let ba = dispatch<gdn_prologue> kernels.prefill_qwen38_gsq.gdn_ba_prefill(ba_parts, session, layer)
+        let recurred = match tuning.gdn_scan {
+          < 1 => {
+            yield dispatch<gdn_token_ctas> kernels.prefill_qwen38_gsq.gdn_mix_prefill(projected, ba, session, layer)
+          }
+          < 2 => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_tc_prefill(projected, ba, session, layer)
+          }
+          else => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_prefill(projected, ba, session, layer)
+          }
+        }
+        let quantized = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.gdn_out_quant_mma(normed, recurred, layer)
+        yield dispatch<mmq128_hidden64_tiles> kernels.prefill_qwen38_gsq.proj_out_prefill_mmq64_j128(value, recurred, quantized, layer)
+      }
+    }
+    let ffn_normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.ffn_norm_quant_mma(normed, mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill_qwen38_gsq.lora_ffn_prefill(ffn_normed, layer)
+    let gate = dispatch<mmq128_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_gate_mmq64_j128(ffn_normed, layer)
+    let mid = dispatch<mmq128_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_up_mid_mmq64_j128(ffn_normed, gate, layer)
+    dispatch<lora_down_prompt> kernels.prefill_qwen38_gsq.lora_down_prefill(mid, layer)
+    yield dispatch<mmq128_hidden64_tiles> kernels.prefill_qwen38_gsq.ffn_down_prefill_mmq64_j128(mixed, mid, layer)
+  }
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.mtp_p_gdn_settle(session)
+  // The prompt's last row.
+  final {
+    let selected = dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.seed_last_row(hidden, session)
+    let quantized = dispatch<prefill_final> kernels.qwen38_ud.hidden_quant(selected)
+    let candidates = dispatch<prefill_vocab> kernels.qwen38_ud.vocab_project(quantized, session)
+    dispatch<prefill_final> kernels.qwen38_ud.vocab_select(selected, session, candidates, generated)
+  }
+  // DSpine's context: the prompt rows' taps through fc and each draft layer's K/V into dspine_ring.
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_features_quant(session)
+  dispatch<ds_fc_tiles> kernels.prefill_qwen38_gsq.mtp_p_fc_mmq64_j192(session)
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_context_norm(session)
+  for layer in model.draft_layers {
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_k_mmq64_j192(session, layer)
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_v_mmq64_j192(session, layer)
+    dispatch<ds_prompt_heads> kernels.prefill_qwen38_gsq.mtp_p_commit(session, layer)
+  }
+}
+
+graph prefill.mmq_long(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  let initial = dispatch<request.tokens, 1, 1> kernels.prefill_qwen38_gsq.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.prompt_regions(session)
+  let hidden = fold layer in model.layers carry value = initial {
+    dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_capture(session, layer)
+    let normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.attn_norm_quant_mma(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        dispatch<lora_qkv_prompt> kernels.prefill_qwen38_gsq.lora_qkv_prefill(normed, layer)
+        let normalized = match tuning.kv_format {
+          0 => {
+            let qkv = dispatch<mmq192_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq_j192(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill(qkv, session, layer)
+          }
+          else => {
+            let qkv = dispatch<mmq192_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq_j192_q8(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill_q8(qkv, session, layer)
+          }
+        }
+        let quantized = match tuning.kv_format {
+          0 => {
+            // The tree over this layer's keys: every chunk and level-2 node the rows have completed (qwen38_zha.cuh).
+            dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.qwen38_ud.zha_build_leaves(session, layer)
+            dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.qwen38_ud.zha_build_level(session, layer)
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq(normed, normalized, session, layer)
+          }
+          else => {
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq_q8(normed, normalized, session, layer)
+          }
+        }
+        dispatch<lora_out_prompt> kernels.prefill_qwen38_gsq.lora_out_prefill(quantized, layer)
+        yield dispatch<mmq192_hidden_tiles> kernels.prefill_qwen38_gsq.attn_out_prefill_mmq_j192(value, quantized, layer)
+      }
+      gated_deltanet => {
+        dispatch<gdn_heads> kernels.prefill_qwen38_gsq.mtp_p_gdn_replay(session, layer)
+        let projected = dispatch<mmq192_gdn_tiles> kernels.prefill_qwen38_gsq.gdn_proj_mmq_j192(normed, session, layer)
+        let ba_parts = dispatch<ba_slabs> kernels.prefill_qwen38_gsq.gdn_ba_slab(normed, layer)
+        let ba = dispatch<gdn_prologue> kernels.prefill_qwen38_gsq.gdn_ba_prefill(ba_parts, session, layer)
+        let recurred = match tuning.gdn_scan {
+          < 1 => {
+            yield dispatch<gdn_token_ctas> kernels.prefill_qwen38_gsq.gdn_mix_prefill(projected, ba, session, layer)
+          }
+          < 2 => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_tc_prefill(projected, ba, session, layer)
+          }
+          else => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_prefill(projected, ba, session, layer)
+          }
+        }
+        let quantized = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.gdn_out_quant_mma(normed, recurred, layer)
+        yield dispatch<mmq192_hidden_tiles> kernels.prefill_qwen38_gsq.proj_out_prefill_mmq_j192(value, recurred, quantized, layer)
+      }
+    }
+    let ffn_normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.ffn_norm_quant_mma(normed, mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill_qwen38_gsq.lora_ffn_prefill(ffn_normed, layer)
+    let gate = dispatch<mmq192_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_gate_mmq_j192(ffn_normed, layer)
+    let mid = dispatch<mmq192_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_up_mid_mmq_j192(ffn_normed, gate, layer)
+    dispatch<lora_down_prompt> kernels.prefill_qwen38_gsq.lora_down_prefill(mid, layer)
+    yield dispatch<mmq192_hidden_tiles> kernels.prefill_qwen38_gsq.ffn_down_prefill_mmq_j192(mixed, mid, layer)
+  }
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.mtp_p_gdn_settle(session)
+  // The prompt's last row.
+  final {
+    let selected = dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.seed_last_row(hidden, session)
+    let quantized = dispatch<prefill_final> kernels.qwen38_ud.hidden_quant(selected)
+    let candidates = dispatch<prefill_vocab> kernels.qwen38_ud.vocab_project(quantized, session)
+    dispatch<prefill_final> kernels.qwen38_ud.vocab_select(selected, session, candidates, generated)
+  }
+  // DSpine's context: the prompt rows' taps through fc and each draft layer's K/V into dspine_ring.
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_features_quant(session)
+  dispatch<ds_fc_tiles> kernels.prefill_qwen38_gsq.mtp_p_fc_mmq64_j192(session)
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_context_norm(session)
+  for layer in model.draft_layers {
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_k_mmq64_j192(session, layer)
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_v_mmq64_j192(session, layer)
+    dispatch<ds_prompt_heads> kernels.prefill_qwen38_gsq.mtp_p_commit(session, layer)
+  }
+}
+
+graph prefill.mmq_wide(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  let initial = dispatch<request.tokens, 1, 1> kernels.prefill_qwen38_gsq.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.prompt_regions(session)
+  let hidden = fold layer in model.layers carry value = initial {
+    dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_capture(session, layer)
+    let normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.attn_norm_quant_mma(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        dispatch<lora_qkv_prompt> kernels.prefill_qwen38_gsq.lora_qkv_prefill(normed, layer)
+        let normalized = match tuning.kv_format {
+          0 => {
+            let qkv = dispatch<mmq224_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq_j224(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill(qkv, session, layer)
+          }
+          else => {
+            let qkv = dispatch<mmq224_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq_j224_q8(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill_q8(qkv, session, layer)
+          }
+        }
+        let quantized = match tuning.kv_format {
+          0 => {
+            // The tree over this layer's keys: every chunk and level-2 node the rows have completed (qwen38_zha.cuh).
+            dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.qwen38_ud.zha_build_leaves(session, layer)
+            dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.qwen38_ud.zha_build_level(session, layer)
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq(normed, normalized, session, layer)
+          }
+          else => {
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq_q8(normed, normalized, session, layer)
+          }
+        }
+        dispatch<lora_out_prompt> kernels.prefill_qwen38_gsq.lora_out_prefill(quantized, layer)
+        yield dispatch<mmq224_hidden_tiles> kernels.prefill_qwen38_gsq.attn_out_prefill_mmq_j224(value, quantized, layer)
+      }
+      gated_deltanet => {
+        dispatch<gdn_heads> kernels.prefill_qwen38_gsq.mtp_p_gdn_replay(session, layer)
+        let projected = dispatch<mmq224_gdn_tiles> kernels.prefill_qwen38_gsq.gdn_proj_mmq_j224(normed, session, layer)
+        let ba_parts = dispatch<ba_slabs> kernels.prefill_qwen38_gsq.gdn_ba_slab(normed, layer)
+        let ba = dispatch<gdn_prologue> kernels.prefill_qwen38_gsq.gdn_ba_prefill(ba_parts, session, layer)
+        let recurred = match tuning.gdn_scan {
+          < 1 => {
+            yield dispatch<gdn_token_ctas> kernels.prefill_qwen38_gsq.gdn_mix_prefill(projected, ba, session, layer)
+          }
+          < 2 => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_tc_prefill(projected, ba, session, layer)
+          }
+          else => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_prefill(projected, ba, session, layer)
+          }
+        }
+        let quantized = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.gdn_out_quant_mma(normed, recurred, layer)
+        yield dispatch<mmq224_hidden_tiles> kernels.prefill_qwen38_gsq.proj_out_prefill_mmq_j224(value, recurred, quantized, layer)
+      }
+    }
+    let ffn_normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.ffn_norm_quant_mma(normed, mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill_qwen38_gsq.lora_ffn_prefill(ffn_normed, layer)
+    let gate = dispatch<mmq224_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_gate_mmq_j224(ffn_normed, layer)
+    let mid = dispatch<mmq224_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_up_mid_mmq_j224(ffn_normed, gate, layer)
+    dispatch<lora_down_prompt> kernels.prefill_qwen38_gsq.lora_down_prefill(mid, layer)
+    yield dispatch<mmq224_hidden_tiles> kernels.prefill_qwen38_gsq.ffn_down_prefill_mmq_j224(mixed, mid, layer)
+  }
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.mtp_p_gdn_settle(session)
+  // The prompt's last row.
+  final {
+    let selected = dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.seed_last_row(hidden, session)
+    let quantized = dispatch<prefill_final> kernels.qwen38_ud.hidden_quant(selected)
+    let candidates = dispatch<prefill_vocab> kernels.qwen38_ud.vocab_project(quantized, session)
+    dispatch<prefill_final> kernels.qwen38_ud.vocab_select(selected, session, candidates, generated)
+  }
+  // DSpine's context: the prompt rows' taps through fc and each draft layer's K/V into dspine_ring.
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_features_quant(session)
+  dispatch<ds_fc_tiles> kernels.prefill_qwen38_gsq.mtp_p_fc_mmq64_j192(session)
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_context_norm(session)
+  for layer in model.draft_layers {
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_k_mmq64_j192(session, layer)
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_v_mmq64_j192(session, layer)
+    dispatch<ds_prompt_heads> kernels.prefill_qwen38_gsq.mtp_p_commit(session, layer)
+  }
+}
+
+graph prefill.mmq_64(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  let initial = dispatch<request.tokens, 1, 1> kernels.prefill_qwen38_gsq.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.prompt_regions(session)
+  let hidden = fold layer in model.layers carry value = initial {
+    dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_capture(session, layer)
+    let normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.attn_norm_quant_mma(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        dispatch<lora_qkv_prompt> kernels.prefill_qwen38_gsq.lora_qkv_prefill(normed, layer)
+        let normalized = match tuning.kv_format {
+          0 => {
+            let qkv = dispatch<mmq64_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j64(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill(qkv, session, layer)
+          }
+          else => {
+            let qkv = dispatch<mmq64_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j64_q8(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill_q8(qkv, session, layer)
+          }
+        }
+        let quantized = match tuning.kv_format {
+          0 => {
+            // The tree over this layer's keys: every chunk and level-2 node the rows have completed (qwen38_zha.cuh).
+            dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.qwen38_ud.zha_build_leaves(session, layer)
+            dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.qwen38_ud.zha_build_level(session, layer)
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq(normed, normalized, session, layer)
+          }
+          else => {
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq_q8(normed, normalized, session, layer)
+          }
+        }
+        dispatch<lora_out_prompt> kernels.prefill_qwen38_gsq.lora_out_prefill(quantized, layer)
+        yield dispatch<mmq64_hidden64_tiles> kernels.prefill_qwen38_gsq.attn_out_prefill_mmq64_j64(value, quantized, layer)
+      }
+      gated_deltanet => {
+        dispatch<gdn_heads> kernels.prefill_qwen38_gsq.mtp_p_gdn_replay(session, layer)
+        let projected = dispatch<mmq64_gdn_tiles> kernels.prefill_qwen38_gsq.gdn_proj_mmq64_j64(normed, session, layer)
+        let ba_parts = dispatch<ba_slabs> kernels.prefill_qwen38_gsq.gdn_ba_slab(normed, layer)
+        let ba = dispatch<gdn_prologue> kernels.prefill_qwen38_gsq.gdn_ba_prefill(ba_parts, session, layer)
+        let recurred = match tuning.gdn_scan {
+          < 1 => {
+            yield dispatch<gdn_token_ctas> kernels.prefill_qwen38_gsq.gdn_mix_prefill(projected, ba, session, layer)
+          }
+          < 2 => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_tc_prefill(projected, ba, session, layer)
+          }
+          else => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_prefill(projected, ba, session, layer)
+          }
+        }
+        let quantized = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.gdn_out_quant_mma(normed, recurred, layer)
+        yield dispatch<mmq64_hidden64_tiles> kernels.prefill_qwen38_gsq.proj_out_prefill_mmq64_j64(value, recurred, quantized, layer)
+      }
+    }
+    let ffn_normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.ffn_norm_quant_mma(normed, mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill_qwen38_gsq.lora_ffn_prefill(ffn_normed, layer)
+    let gate = dispatch<mmq64_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_gate_mmq64_j64(ffn_normed, layer)
+    let mid = dispatch<mmq64_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_up_mid_mmq64_j64(ffn_normed, gate, layer)
+    dispatch<lora_down_prompt> kernels.prefill_qwen38_gsq.lora_down_prefill(mid, layer)
+    yield dispatch<mmq64_hidden64_tiles> kernels.prefill_qwen38_gsq.ffn_down_prefill_mmq64_j64(mixed, mid, layer)
+  }
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.mtp_p_gdn_settle(session)
+  // The prompt's last row.
+  final {
+    let selected = dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.seed_last_row(hidden, session)
+    let quantized = dispatch<prefill_final> kernels.qwen38_ud.hidden_quant(selected)
+    let candidates = dispatch<prefill_vocab> kernels.qwen38_ud.vocab_project(quantized, session)
+    dispatch<prefill_final> kernels.qwen38_ud.vocab_select(selected, session, candidates, generated)
+  }
+  // DSpine's context: the prompt rows' taps through fc and each draft layer's K/V into dspine_ring.
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_features_quant(session)
+  dispatch<ds_fc_tiles> kernels.prefill_qwen38_gsq.mtp_p_fc_mmq64_j192(session)
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_context_norm(session)
+  for layer in model.draft_layers {
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_k_mmq64_j192(session, layer)
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_v_mmq64_j192(session, layer)
+    dispatch<ds_prompt_heads> kernels.prefill_qwen38_gsq.mtp_p_commit(session, layer)
+  }
+}
+
+graph prefill.mmq_96(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  let initial = dispatch<request.tokens, 1, 1> kernels.prefill_qwen38_gsq.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.prompt_regions(session)
+  let hidden = fold layer in model.layers carry value = initial {
+    dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_capture(session, layer)
+    let normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.attn_norm_quant_mma(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        dispatch<lora_qkv_prompt> kernels.prefill_qwen38_gsq.lora_qkv_prefill(normed, layer)
+        let normalized = match tuning.kv_format {
+          0 => {
+            let qkv = dispatch<mmq96_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j96(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill(qkv, session, layer)
+          }
+          else => {
+            let qkv = dispatch<mmq96_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j96_q8(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill_q8(qkv, session, layer)
+          }
+        }
+        let quantized = match tuning.kv_format {
+          0 => {
+            // The tree over this layer's keys: every chunk and level-2 node the rows have completed (qwen38_zha.cuh).
+            dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.qwen38_ud.zha_build_leaves(session, layer)
+            dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.qwen38_ud.zha_build_level(session, layer)
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq(normed, normalized, session, layer)
+          }
+          else => {
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq_q8(normed, normalized, session, layer)
+          }
+        }
+        dispatch<lora_out_prompt> kernels.prefill_qwen38_gsq.lora_out_prefill(quantized, layer)
+        yield dispatch<mmq96_hidden64_tiles> kernels.prefill_qwen38_gsq.attn_out_prefill_mmq64_j96(value, quantized, layer)
+      }
+      gated_deltanet => {
+        dispatch<gdn_heads> kernels.prefill_qwen38_gsq.mtp_p_gdn_replay(session, layer)
+        let projected = dispatch<mmq96_gdn_tiles> kernels.prefill_qwen38_gsq.gdn_proj_mmq64_j96(normed, session, layer)
+        let ba_parts = dispatch<ba_slabs> kernels.prefill_qwen38_gsq.gdn_ba_slab(normed, layer)
+        let ba = dispatch<gdn_prologue> kernels.prefill_qwen38_gsq.gdn_ba_prefill(ba_parts, session, layer)
+        let recurred = match tuning.gdn_scan {
+          < 1 => {
+            yield dispatch<gdn_token_ctas> kernels.prefill_qwen38_gsq.gdn_mix_prefill(projected, ba, session, layer)
+          }
+          < 2 => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_tc_prefill(projected, ba, session, layer)
+          }
+          else => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_prefill(projected, ba, session, layer)
+          }
+        }
+        let quantized = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.gdn_out_quant_mma(normed, recurred, layer)
+        yield dispatch<mmq96_hidden64_tiles> kernels.prefill_qwen38_gsq.proj_out_prefill_mmq64_j96(value, recurred, quantized, layer)
+      }
+    }
+    let ffn_normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.ffn_norm_quant_mma(normed, mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill_qwen38_gsq.lora_ffn_prefill(ffn_normed, layer)
+    let gate = dispatch<mmq96_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_gate_mmq64_j96(ffn_normed, layer)
+    let mid = dispatch<mmq96_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_up_mid_mmq64_j96(ffn_normed, gate, layer)
+    dispatch<lora_down_prompt> kernels.prefill_qwen38_gsq.lora_down_prefill(mid, layer)
+    yield dispatch<mmq96_hidden64_tiles> kernels.prefill_qwen38_gsq.ffn_down_prefill_mmq64_j96(mixed, mid, layer)
+  }
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.mtp_p_gdn_settle(session)
+  // The prompt's last row.
+  final {
+    let selected = dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.seed_last_row(hidden, session)
+    let quantized = dispatch<prefill_final> kernels.qwen38_ud.hidden_quant(selected)
+    let candidates = dispatch<prefill_vocab> kernels.qwen38_ud.vocab_project(quantized, session)
+    dispatch<prefill_final> kernels.qwen38_ud.vocab_select(selected, session, candidates, generated)
+  }
+  // DSpine's context: the prompt rows' taps through fc and each draft layer's K/V into dspine_ring.
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_features_quant(session)
+  dispatch<ds_fc_tiles> kernels.prefill_qwen38_gsq.mtp_p_fc_mmq64_j192(session)
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_context_norm(session)
+  for layer in model.draft_layers {
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_k_mmq64_j192(session, layer)
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_v_mmq64_j192(session, layer)
+    dispatch<ds_prompt_heads> kernels.prefill_qwen38_gsq.mtp_p_commit(session, layer)
+  }
+}
+
+graph prefill.mmq_112(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  let initial = dispatch<request.tokens, 1, 1> kernels.prefill_qwen38_gsq.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.prompt_regions(session)
+  let hidden = fold layer in model.layers carry value = initial {
+    dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_capture(session, layer)
+    let normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.attn_norm_quant_mma(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        dispatch<lora_qkv_prompt> kernels.prefill_qwen38_gsq.lora_qkv_prefill(normed, layer)
+        let normalized = match tuning.kv_format {
+          0 => {
+            let qkv = dispatch<mmq112_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j112(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill(qkv, session, layer)
+          }
+          else => {
+            let qkv = dispatch<mmq112_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq64_j112_q8(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill_q8(qkv, session, layer)
+          }
+        }
+        let quantized = match tuning.kv_format {
+          0 => {
+            // The tree over this layer's keys: every chunk and level-2 node the rows have completed (qwen38_zha.cuh).
+            dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.qwen38_ud.zha_build_leaves(session, layer)
+            dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.qwen38_ud.zha_build_level(session, layer)
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq(normed, normalized, session, layer)
+          }
+          else => {
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq_q8(normed, normalized, session, layer)
+          }
+        }
+        dispatch<lora_out_prompt> kernels.prefill_qwen38_gsq.lora_out_prefill(quantized, layer)
+        yield dispatch<mmq112_hidden64_tiles> kernels.prefill_qwen38_gsq.attn_out_prefill_mmq64_j112(value, quantized, layer)
+      }
+      gated_deltanet => {
+        dispatch<gdn_heads> kernels.prefill_qwen38_gsq.mtp_p_gdn_replay(session, layer)
+        let projected = dispatch<mmq112_gdn_tiles> kernels.prefill_qwen38_gsq.gdn_proj_mmq64_j112(normed, session, layer)
+        let ba_parts = dispatch<ba_slabs> kernels.prefill_qwen38_gsq.gdn_ba_slab(normed, layer)
+        let ba = dispatch<gdn_prologue> kernels.prefill_qwen38_gsq.gdn_ba_prefill(ba_parts, session, layer)
+        let recurred = match tuning.gdn_scan {
+          < 1 => {
+            yield dispatch<gdn_token_ctas> kernels.prefill_qwen38_gsq.gdn_mix_prefill(projected, ba, session, layer)
+          }
+          < 2 => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_tc_prefill(projected, ba, session, layer)
+          }
+          else => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_prefill(projected, ba, session, layer)
+          }
+        }
+        let quantized = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.gdn_out_quant_mma(normed, recurred, layer)
+        yield dispatch<mmq112_hidden64_tiles> kernels.prefill_qwen38_gsq.proj_out_prefill_mmq64_j112(value, recurred, quantized, layer)
+      }
+    }
+    let ffn_normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.ffn_norm_quant_mma(normed, mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill_qwen38_gsq.lora_ffn_prefill(ffn_normed, layer)
+    let gate = dispatch<mmq112_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_gate_mmq64_j112(ffn_normed, layer)
+    let mid = dispatch<mmq112_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_up_mid_mmq64_j112(ffn_normed, gate, layer)
+    dispatch<lora_down_prompt> kernels.prefill_qwen38_gsq.lora_down_prefill(mid, layer)
+    yield dispatch<mmq112_hidden64_tiles> kernels.prefill_qwen38_gsq.ffn_down_prefill_mmq64_j112(mixed, mid, layer)
+  }
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.mtp_p_gdn_settle(session)
+  // The prompt's last row.
+  final {
+    let selected = dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.seed_last_row(hidden, session)
+    let quantized = dispatch<prefill_final> kernels.qwen38_ud.hidden_quant(selected)
+    let candidates = dispatch<prefill_vocab> kernels.qwen38_ud.vocab_project(quantized, session)
+    dispatch<prefill_final> kernels.qwen38_ud.vocab_select(selected, session, candidates, generated)
+  }
+  // DSpine's context: the prompt rows' taps through fc and each draft layer's K/V into dspine_ring.
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_features_quant(session)
+  dispatch<ds_fc_tiles> kernels.prefill_qwen38_gsq.mtp_p_fc_mmq64_j192(session)
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_context_norm(session)
+  for layer in model.draft_layers {
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_k_mmq64_j192(session, layer)
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_v_mmq64_j192(session, layer)
+    dispatch<ds_prompt_heads> kernels.prefill_qwen38_gsq.mtp_p_commit(session, layer)
+  }
+}
+
+graph prefill.mmq_160(inout session: SessionState, read prompt: PromptIds, inout generated: GeneratedIds) {
+  let initial = dispatch<request.tokens, 1, 1> kernels.prefill_qwen38_gsq.embedding_prefill(prompt, session)
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.prompt_regions(session)
+  let hidden = fold layer in model.layers carry value = initial {
+    dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_capture(session, layer)
+    let normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.attn_norm_quant_mma(value, layer)
+    let mixed = match layer.kind {
+      attention => {
+        dispatch<lora_qkv_prompt> kernels.prefill_qwen38_gsq.lora_qkv_prefill(normed, layer)
+        let normalized = match tuning.kv_format {
+          0 => {
+            let qkv = dispatch<mmq160_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq_j160(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill(qkv, session, layer)
+          }
+          else => {
+            let qkv = dispatch<mmq160_qkv_tiles> kernels.prefill_qwen38_gsq.qkv_prefill_mmq_j160_q8(normed, session, layer)
+            yield dispatch<prefill_heads> kernels.prefill_qwen38_gsq.qk_norm_rope_prefill_q8(qkv, session, layer)
+          }
+        }
+        let quantized = match tuning.kv_format {
+          0 => {
+            // The tree over this layer's keys: every chunk and level-2 node the rows have completed (qwen38_zha.cuh).
+            dispatch<ceil(capacity / 64), model.kv_heads, 1> kernels.qwen38_ud.zha_build_leaves(session, layer)
+            dispatch<ceil(capacity / 4096), model.kv_heads, 1> kernels.qwen38_ud.zha_build_level(session, layer)
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq(normed, normalized, session, layer)
+          }
+          else => {
+            yield dispatch<prefill_fa_tiles> kernels.prefill_qwen38_gsq.attention_prefill_mmq_q8(normed, normalized, session, layer)
+          }
+        }
+        dispatch<lora_out_prompt> kernels.prefill_qwen38_gsq.lora_out_prefill(quantized, layer)
+        yield dispatch<mmq160_hidden_tiles> kernels.prefill_qwen38_gsq.attn_out_prefill_mmq_j160(value, quantized, layer)
+      }
+      gated_deltanet => {
+        dispatch<gdn_heads> kernels.prefill_qwen38_gsq.mtp_p_gdn_replay(session, layer)
+        let projected = dispatch<mmq160_gdn_tiles> kernels.prefill_qwen38_gsq.gdn_proj_mmq_j160(normed, session, layer)
+        let ba_parts = dispatch<ba_slabs> kernels.prefill_qwen38_gsq.gdn_ba_slab(normed, layer)
+        let ba = dispatch<gdn_prologue> kernels.prefill_qwen38_gsq.gdn_ba_prefill(ba_parts, session, layer)
+        let recurred = match tuning.gdn_scan {
+          < 1 => {
+            yield dispatch<gdn_token_ctas> kernels.prefill_qwen38_gsq.gdn_mix_prefill(projected, ba, session, layer)
+          }
+          < 2 => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_tc_prefill(projected, ba, session, layer)
+          }
+          else => {
+            yield dispatch<gdn_scan_ctas> kernels.prefill_qwen38_gsq.gdn_scan_prefill(projected, ba, session, layer)
+          }
+        }
+        let quantized = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.gdn_out_quant_mma(normed, recurred, layer)
+        yield dispatch<mmq160_hidden_tiles> kernels.prefill_qwen38_gsq.proj_out_prefill_mmq_j160(value, recurred, quantized, layer)
+      }
+    }
+    let ffn_normed = dispatch<mma_tokens> kernels.prefill_qwen38_gsq.ffn_norm_quant_mma(normed, mixed, layer)
+    dispatch<lora_ffn_prompt> kernels.prefill_qwen38_gsq.lora_ffn_prefill(ffn_normed, layer)
+    let gate = dispatch<mmq160_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_gate_mmq_j160(ffn_normed, layer)
+    let mid = dispatch<mmq160_ffn_tiles> kernels.prefill_qwen38_gsq.ffn_gateup_up_mid_mmq_j160(ffn_normed, gate, layer)
+    dispatch<lora_down_prompt> kernels.prefill_qwen38_gsq.lora_down_prefill(mid, layer)
+    yield dispatch<mmq160_hidden_tiles> kernels.prefill_qwen38_gsq.ffn_down_prefill_mmq_j160(mixed, mid, layer)
+  }
+  dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.mtp_p_gdn_settle(session)
+  // The prompt's last row.
+  final {
+    let selected = dispatch<1, 1, 1> kernels.prefill_qwen38_gsq.seed_last_row(hidden, session)
+    let quantized = dispatch<prefill_final> kernels.qwen38_ud.hidden_quant(selected)
+    let candidates = dispatch<prefill_vocab> kernels.qwen38_ud.vocab_project(quantized, session)
+    dispatch<prefill_final> kernels.qwen38_ud.vocab_select(selected, session, candidates, generated)
+  }
+  // DSpine's context: the prompt rows' taps through fc and each draft layer's K/V into dspine_ring.
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_features_quant(session)
+  dispatch<ds_fc_tiles> kernels.prefill_qwen38_gsq.mtp_p_fc_mmq64_j192(session)
+  dispatch<mma_tokens> kernels.prefill_qwen38_gsq.mtp_p_context_norm(session)
+  for layer in model.draft_layers {
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_k_mmq64_j192(session, layer)
+    dispatch<ds_kv_tiles> kernels.prefill_qwen38_gsq.mtp_p_v_mmq64_j192(session, layer)
+    dispatch<ds_prompt_heads> kernels.prefill_qwen38_gsq.mtp_p_commit(session, layer)
+  }
+}
+
+// Speculative decode.
+
+graph decode.rows(inout session: SessionState, inout generated: GeneratedIds, read budget: DecodeBudget) {
+  for window in budget.chunks(tuning.window) {
+    if generated.stopped { break }
+    for _ in window {
+      // DSpine drafts a sixteen-row causal block: five layers, each followed by its code bridge.
+      dispatch<ds_rows> kernels.qwen38_ud.mtp_d_embed(session, generated) coverage positions(tuning.mtp_rows)
+      for layer in model.draft_layers {
+        dispatch<ds_rows> kernels.qwen38_ud.mtp_d_attn_norm(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<tc_workgroups> kernels.qwen38_ud.mtp_d_qkv(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_qk> kernels.qwen38_ud.mtp_d_qk_norm_rope(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_attention> kernels.qwen38_ud.mtp_d_attention(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_attention_merge> kernels.qwen38_ud.mtp_d_attention_merge(session) coverage positions(tuning.mtp_rows)
+        dispatch<tc_workgroups> kernels.qwen38_ud.mtp_d_attn_out(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_rows> kernels.qwen38_ud.mtp_d_attn_finish(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<tc_workgroups> kernels.qwen38_ud.mtp_d_ffn(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_ffn_quant_ctas> kernels.qwen38_ud.mtp_d_ffn_quant(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<tc_workgroups> kernels.qwen38_ud.mtp_d_ffn_down(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_rows> kernels.qwen38_ud.mtp_d_ffn_finish(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_bridge_read> kernels.qwen38_ud.mtp_d_bridge_read(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_bridge_gates> kernels.qwen38_ud.mtp_d_bridge_gates(session) coverage positions(tuning.mtp_rows)
+        dispatch<ds_bridge_write> kernels.qwen38_ud.mtp_d_bridge_write(session, layer) coverage positions(tuning.mtp_rows)
+      }
+      // The head's top-16 a proposal row, then the refinement.
+      dispatch<ds_rows> kernels.qwen38_ud.mtp_d_output_norm(session) coverage positions(tuning.mtp_rows)
+      dispatch<tc_workgroups> kernels.qwen38_ud.mtp_d_vocab(session) coverage positions(tuning.mtp_rows)
+      dispatch<ds_shards> kernels.qwen38_ud.mtp_d_top16_shard(session) coverage positions(tuning.mtp_rows)
+      dispatch<ds_rows> kernels.qwen38_ud.mtp_d_top16_merge(session) coverage positions(tuning.mtp_rows)
+      dispatch<ds_refine_cands> kernels.qwen38_ud.mtp_d_vocab_rows(session) coverage positions(tuning.mtp_rows)
+      dispatch<ds_refine_gates> kernels.qwen38_ud.mtp_d_refine_gates(session) coverage positions(tuning.mtp_rows)
+      for layer in model.draft_layers {
+        dispatch<ds_refine_write> kernels.qwen38_ud.mtp_d_refine_write(session, layer) coverage positions(tuning.mtp_rows)
+      }
+      dispatch<ds_refine_cands> kernels.qwen38_ud.mtp_d_refine_table(session) coverage positions(tuning.mtp_rows)
+      dispatch<1, 1, 1> kernels.qwen38_ud.mtp_d_tree(session) coverage positions(tuning.mtp_rows)
+      dispatch<ds_rows> kernels.qwen38_ud.mtp_v_embed(session, generated) coverage positions(tuning.mtp_rows)
+      // A projection's entry is chosen by the layer's recorded weight layouts.
+      let final = fold layer in model.layers carry value = session.residual {
+        let mixed = match layer.kind {
+          attention => {
+            dispatch<attn_norm_ctas> kernels.qwen38_ud.mtp_v_attn_norm(session, layer) coverage positions(tuning.mtp_rows)
+            match tuning.kv_format {
+              0 => {
+                match layer.q.layout {
+                  iq2xxs.lanes.tiles => {
+                    match layer.k.layout {
+                      iq3s.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq2xxs_iq3s_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  q2k.planes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q2k_iq4xs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q2k_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      iq2s.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3xxs.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q2k_iq2s_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q2k_q4k_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      iq3xxs.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q2k_iq3xxs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  iq3s.lanes.tiles => {
+                    match layer.k.layout {
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq3s_q4k_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq3s_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                          iq4xs.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq3s_iq4xs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  iq4xs.lanes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq4xs_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq4xs_q4k_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  iq3xxs.lanes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq3xxs_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq3xxs_q4k_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  q4k.lanes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q4k_iq4xs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                dispatch<mtp_qk_rows> kernels.qwen38_ud.mtp_v_qk_norm_rope(session, layer) coverage positions(tuning.mtp_rows)
+                dispatch<attention_units> kernels.qwen38_ud.mtp_v_attention(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              else => {
+                match layer.q.layout {
+                  iq2xxs.lanes.tiles => {
+                    match layer.k.layout {
+                      iq3s.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq2xxs_iq3s_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  q2k.planes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_q2k_iq4xs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_q2k_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      iq2s.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3xxs.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_q2k_iq2s_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_q2k_q4k_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      iq3xxs.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_q2k_iq3xxs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  iq3s.lanes.tiles => {
+                    match layer.k.layout {
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq3s_q4k_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq3s_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                          iq4xs.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq3s_iq4xs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  iq4xs.lanes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq4xs_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq4xs_q4k_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  iq3xxs.lanes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq3xxs_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq3xxs_q4k_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  q4k.lanes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_q4k_iq4xs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                dispatch<mtp_qk_rows> kernels.qwen38_ud.mtp_v_qk_norm_rope_q8(session, layer) coverage positions(tuning.mtp_rows)
+                dispatch<attention_units> kernels.qwen38_ud.mtp_v_attention_q8(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+            dispatch<lora_out> kernels.qwen38_ud.mtp_v_lora_out(session, layer) coverage positions(tuning.mtp_rows)
+            match layer.attn_out.layout {
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_attn_out_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_attn_out_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq4xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_attn_out_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              q4k.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_attn_out_q4k(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+            yield value
+          }
+          gated_deltanet => {
+            dispatch<verifier_rows> kernels.qwen38_ud.mtp_v_gdn_norm(session, layer) coverage positions(tuning.mtp_rows)
+            match layer.wqkv.layout {
+              iq4xs.lanes.tiles => {
+                match layer.z_gate.layout {
+                  iq4xs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq4xs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq3s.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq4xs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq3xxs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq4xs_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+              iq3s.lanes.tiles => {
+                match layer.z_gate.layout {
+                  iq3xxs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3s_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq3s.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3s_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  q2k.planes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3s_q2k(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq2s.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3s_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq4xs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3s_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  q4k.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3s_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+              iq3xxs.lanes.tiles => {
+                match layer.z_gate.layout {
+                  iq3s.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3xxs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  q2k.planes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3xxs_q2k(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq4xs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3xxs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  q4k.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3xxs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq3xxs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3xxs_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq2s.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3xxs_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+              iq2xs.lanes.tiles => {
+                match layer.z_gate.layout {
+                  iq3xxs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq2xs_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+              q2k.planes.tiles => {
+                match layer.z_gate.layout {
+                  iq3xxs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_q2k_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+              q4k.lanes.tiles => {
+                match layer.z_gate.layout {
+                  iq3s.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_q4k_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+              iq2xxs.lanes.tiles => {
+                match layer.z_gate.layout {
+                  iq4xs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq2xxs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+            }
+            dispatch<gdn_prep_ctas> kernels.qwen38_ud.mtp_v_gdn_prep(session, layer) coverage positions(tuning.mtp_rows)
+            dispatch<gdn_slices> kernels.qwen38_ud.mtp_v_gdn_mix(session, layer) coverage positions(tuning.mtp_rows)
+            match layer.ssm_out.layout {
+              iq4xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_out_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              q4k.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_out_q4k(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_out_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_out_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+            yield value
+          }
+        }
+        dispatch<ffn_norm_ctas> kernels.qwen38_ud.mtp_v_ffn_norm(session, layer) coverage positions(tuning.mtp_rows)
+        match layer.ffn_gate.layout {
+          iq2xs.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq2xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq2xs_iq2xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq2xs_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          iq3xxs.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3xxs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3xxs_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq2s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3xxs_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq4xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3xxs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          iq3s.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq2s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3s_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3s_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              q4k.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3s_q4k(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3s_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq4xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3s_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          iq2s.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq3xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq2s_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq2s_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq2xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq2s_iq2xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          iq1m.tiles => {
+            match layer.ffn_up.layout {
+              iq2s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq1m_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          iq2xxs.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq2s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq2xxs_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          q2k.planes.tiles => {
+            match layer.ffn_up.layout {
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_q2k_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          q4k.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq4xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_q4k_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_q4k_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          iq4xs.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq4xs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq4xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq4xs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              q4k.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+        }
+        dispatch<ffn_quant_ctas> kernels.qwen38_ud.mtp_v_ffn_quant(session, layer) coverage positions(tuning.mtp_rows)
+        match layer.ffn_down.layout {
+          iq2s.lanes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          iq3s.lanes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          iq3xxs.lanes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          iq4xs.lanes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          iq2xs.lanes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_iq2xs(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          q2k.planes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_q2k(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          q4k.lanes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_q4k(session, layer) coverage positions(tuning.mtp_rows)
+          }
+        }
+        yield mixed
+      }
+      dispatch<verifier_rows> kernels.qwen38_ud.mtp_v_hidden_quant(session) coverage positions(tuning.mtp_rows)
+      dispatch<vocab_workgroups> kernels.qwen38_ud.mtp_v_vocab(session) coverage positions(tuning.mtp_rows)
+      dispatch<1, 1, 1> kernels.qwen38_ud.mtp_v_select(session) coverage positions(tuning.mtp_rows)
+      // The accepted path of the draft tree into consecutive cache slots, before the next step writes its rows.
+      for layer in model.layers where layer.kind == attention {
+        match tuning.kv_format {
+          0 => {
+            dispatch<1, 1, 1> kernels.qwen38_ud.mtp_v_kv_path(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          else => {
+            dispatch<1, 1, 1> kernels.qwen38_ud.mtp_v_kv_path_q8(session, layer) coverage positions(tuning.mtp_rows)
+          }
+        }
+      }
+      // The verified rows' taps into DSpine's context: fc, the encoder norm, each draft layer's K/V.
+      dispatch<tc_workgroups> kernels.qwen38_ud.mtp_f_fc(session) coverage positions(tuning.mtp_rows)
+      dispatch<verifier_rows> kernels.qwen38_ud.mtp_f_norm(session) coverage positions(tuning.mtp_rows)
+      for layer in model.draft_layers {
+        dispatch<tc_workgroups> kernels.qwen38_ud.mtp_f_kv(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_heads> kernels.qwen38_ud.mtp_f_commit(session, layer) coverage positions(tuning.mtp_rows)
+      }
+      dispatch<1, 1, 1> kernels.qwen38_ud.mtp_commit(session, generated) coverage positions(tuning.mtp_rows)
+    }
+  }
+}
+
+// The routed decode
+graph decode.rows_zha(inout session: SessionState, inout generated: GeneratedIds, read budget: DecodeBudget) {
+  for window in budget.chunks(tuning.window) {
+    if generated.stopped { break }
+    for _ in window {
+      // DSpine drafts a sixteen-row causal block: five layers, each followed by its code bridge.
+      dispatch<ds_rows> kernels.qwen38_ud.mtp_d_embed(session, generated) coverage positions(tuning.mtp_rows)
+      for layer in model.draft_layers {
+        dispatch<ds_rows> kernels.qwen38_ud.mtp_d_attn_norm(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<tc_workgroups> kernels.qwen38_ud.mtp_d_qkv(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_qk> kernels.qwen38_ud.mtp_d_qk_norm_rope(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_attention> kernels.qwen38_ud.mtp_d_attention(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_attention_merge> kernels.qwen38_ud.mtp_d_attention_merge(session) coverage positions(tuning.mtp_rows)
+        dispatch<tc_workgroups> kernels.qwen38_ud.mtp_d_attn_out(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_rows> kernels.qwen38_ud.mtp_d_attn_finish(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<tc_workgroups> kernels.qwen38_ud.mtp_d_ffn(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_ffn_quant_ctas> kernels.qwen38_ud.mtp_d_ffn_quant(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<tc_workgroups> kernels.qwen38_ud.mtp_d_ffn_down(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_rows> kernels.qwen38_ud.mtp_d_ffn_finish(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_bridge_read> kernels.qwen38_ud.mtp_d_bridge_read(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_bridge_gates> kernels.qwen38_ud.mtp_d_bridge_gates(session) coverage positions(tuning.mtp_rows)
+        dispatch<ds_bridge_write> kernels.qwen38_ud.mtp_d_bridge_write(session, layer) coverage positions(tuning.mtp_rows)
+      }
+      // The head's top-16 a proposal row, then the refinement.
+      dispatch<ds_rows> kernels.qwen38_ud.mtp_d_output_norm(session) coverage positions(tuning.mtp_rows)
+      dispatch<tc_workgroups> kernels.qwen38_ud.mtp_d_vocab(session) coverage positions(tuning.mtp_rows)
+      dispatch<ds_shards> kernels.qwen38_ud.mtp_d_top16_shard(session) coverage positions(tuning.mtp_rows)
+      dispatch<ds_rows> kernels.qwen38_ud.mtp_d_top16_merge(session) coverage positions(tuning.mtp_rows)
+      dispatch<ds_refine_cands> kernels.qwen38_ud.mtp_d_vocab_rows(session) coverage positions(tuning.mtp_rows)
+      dispatch<ds_refine_gates> kernels.qwen38_ud.mtp_d_refine_gates(session) coverage positions(tuning.mtp_rows)
+      for layer in model.draft_layers {
+        dispatch<ds_refine_write> kernels.qwen38_ud.mtp_d_refine_write(session, layer) coverage positions(tuning.mtp_rows)
+      }
+      dispatch<ds_refine_cands> kernels.qwen38_ud.mtp_d_refine_table(session) coverage positions(tuning.mtp_rows)
+      dispatch<1, 1, 1> kernels.qwen38_ud.mtp_d_tree(session) coverage positions(tuning.mtp_rows)
+      dispatch<ds_rows> kernels.qwen38_ud.mtp_v_embed(session, generated) coverage positions(tuning.mtp_rows)
+      // A projection's entry is chosen by the layer's recorded weight layouts.
+      let final = fold layer in model.layers carry value = session.residual {
+        let mixed = match layer.kind {
+          attention => {
+            dispatch<attn_norm_ctas> kernels.qwen38_ud.mtp_v_attn_norm(session, layer) coverage positions(tuning.mtp_rows)
+            match tuning.kv_format {
+              0 => {
+                match layer.q.layout {
+                  iq2xxs.lanes.tiles => {
+                    match layer.k.layout {
+                      iq3s.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq2xxs_iq3s_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  q2k.planes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q2k_iq4xs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q2k_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      iq2s.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3xxs.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q2k_iq2s_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q2k_q4k_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      iq3xxs.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q2k_iq3xxs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  iq3s.lanes.tiles => {
+                    match layer.k.layout {
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq3s_q4k_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq3s_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                          iq4xs.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq3s_iq4xs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  iq4xs.lanes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq4xs_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq4xs_q4k_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  iq3xxs.lanes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq3xxs_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_iq3xxs_q4k_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  q4k.lanes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q4k_iq4xs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                dispatch<mtp_qk_rows> kernels.qwen38_ud.mtp_v_qk_norm_rope(session, layer) coverage positions(tuning.mtp_rows)
+                // The indexer's router
+                dispatch<model.kv_heads, 1, 1> kernels.qwen38_ud.zha_route_top(session, layer) coverage positions(tuning.mtp_rows)
+                dispatch<model.kv_heads, ceil(capacity / 512), 1> kernels.qwen38_ud.zha_score(session, layer) coverage positions(tuning.mtp_rows)
+                dispatch<model.kv_heads, ceil(model.q_heads * tuning.mtp_rows / model.kv_heads), 1> kernels.qwen38_ud.zha_select(session, layer) coverage positions(tuning.mtp_rows)
+                dispatch<attention_units> kernels.qwen38_ud.mtp_v_attention_zha(session, layer) coverage positions(tuning.mtp_rows)
+                dispatch<ceil(model.q_heads / 2), tuning.mtp_rows, 1> kernels.qwen38_ud.mtp_v_attention_zha_merge(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              else => {
+                match layer.q.layout {
+                  iq2xxs.lanes.tiles => {
+                    match layer.k.layout {
+                      iq3s.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq2xxs_iq3s_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  q2k.planes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_q2k_iq4xs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_q2k_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      iq2s.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3xxs.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_q2k_iq2s_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_q2k_q4k_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      iq3xxs.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_q2k_iq3xxs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  iq3s.lanes.tiles => {
+                    match layer.k.layout {
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq3s_q4k_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq3s_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                          iq4xs.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq3s_iq4xs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  iq4xs.lanes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq4xs_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq4xs_q4k_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  iq3xxs.lanes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq3xxs_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                      q4k.lanes.tiles => {
+                        match layer.v.layout {
+                          q4k.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_iq3xxs_q4k_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                  q4k.lanes.tiles => {
+                    match layer.k.layout {
+                      iq4xs.lanes.tiles => {
+                        match layer.v.layout {
+                          iq3s.lanes.tiles => {
+                            dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_qkv_q8_q4k_iq4xs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+                dispatch<mtp_qk_rows> kernels.qwen38_ud.mtp_v_qk_norm_rope_q8(session, layer) coverage positions(tuning.mtp_rows)
+                dispatch<attention_units> kernels.qwen38_ud.mtp_v_attention_q8(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+            dispatch<lora_out> kernels.qwen38_ud.mtp_v_lora_out(session, layer) coverage positions(tuning.mtp_rows)
+            match layer.attn_out.layout {
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_attn_out_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_attn_out_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq4xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_attn_out_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              q4k.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_attn_out_q4k(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+            yield value
+          }
+          gated_deltanet => {
+            dispatch<verifier_rows> kernels.qwen38_ud.mtp_v_gdn_norm(session, layer) coverage positions(tuning.mtp_rows)
+            match layer.wqkv.layout {
+              iq4xs.lanes.tiles => {
+                match layer.z_gate.layout {
+                  iq4xs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq4xs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq3s.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq4xs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq3xxs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq4xs_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+              iq3s.lanes.tiles => {
+                match layer.z_gate.layout {
+                  iq3xxs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3s_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq3s.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3s_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  q2k.planes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3s_q2k(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq2s.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3s_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq4xs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3s_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  q4k.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3s_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+              iq3xxs.lanes.tiles => {
+                match layer.z_gate.layout {
+                  iq3s.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3xxs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  q2k.planes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3xxs_q2k(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq4xs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3xxs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  q4k.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3xxs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq3xxs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3xxs_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                  iq2s.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq3xxs_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+              iq2xs.lanes.tiles => {
+                match layer.z_gate.layout {
+                  iq3xxs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq2xs_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+              q2k.planes.tiles => {
+                match layer.z_gate.layout {
+                  iq3xxs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_q2k_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+              q4k.lanes.tiles => {
+                match layer.z_gate.layout {
+                  iq3s.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_q4k_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+              iq2xxs.lanes.tiles => {
+                match layer.z_gate.layout {
+                  iq4xs.lanes.tiles => {
+                    dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_proj_iq2xxs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+                  }
+                }
+              }
+            }
+            dispatch<gdn_prep_ctas> kernels.qwen38_ud.mtp_v_gdn_prep(session, layer) coverage positions(tuning.mtp_rows)
+            dispatch<gdn_slices> kernels.qwen38_ud.mtp_v_gdn_mix(session, layer) coverage positions(tuning.mtp_rows)
+            match layer.ssm_out.layout {
+              iq4xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_out_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              q4k.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_out_q4k(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_out_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_gdn_out_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+            yield value
+          }
+        }
+        dispatch<ffn_norm_ctas> kernels.qwen38_ud.mtp_v_ffn_norm(session, layer) coverage positions(tuning.mtp_rows)
+        match layer.ffn_gate.layout {
+          iq2xs.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq2xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq2xs_iq2xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq2xs_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          iq3xxs.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3xxs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3xxs_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq2s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3xxs_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq4xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3xxs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          iq3s.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq2s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3s_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3s_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              q4k.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3s_q4k(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3s_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq4xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq3s_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          iq2s.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq3xxs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq2s_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq2s_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq2xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq2s_iq2xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          iq1m.tiles => {
+            match layer.ffn_up.layout {
+              iq2s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq1m_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          iq2xxs.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq2s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq2xxs_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          q2k.planes.tiles => {
+            match layer.ffn_up.layout {
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_q2k_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          q4k.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq4xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_q4k_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_q4k_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+          iq4xs.lanes.tiles => {
+            match layer.ffn_up.layout {
+              iq3s.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq4xs_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              iq4xs.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq4xs_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+              }
+              q4k.lanes.tiles => {
+                dispatch<tc_workgroups> kernels.qwen38_ud.mtp_v_ffn_iq4xs_q4k(session, layer) coverage positions(tuning.mtp_rows)
+              }
+            }
+          }
+        }
+        dispatch<ffn_quant_ctas> kernels.qwen38_ud.mtp_v_ffn_quant(session, layer) coverage positions(tuning.mtp_rows)
+        match layer.ffn_down.layout {
+          iq2s.lanes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_iq2s(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          iq3s.lanes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_iq3s(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          iq3xxs.lanes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_iq3xxs(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          iq4xs.lanes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_iq4xs(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          iq2xs.lanes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_iq2xs(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          q2k.planes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_q2k(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          q4k.lanes.tiles => {
+            dispatch<down_workgroups> kernels.qwen38_ud.mtp_v_ffn_down_q4k(session, layer) coverage positions(tuning.mtp_rows)
+          }
+        }
+        yield mixed
+      }
+      dispatch<verifier_rows> kernels.qwen38_ud.mtp_v_hidden_quant(session) coverage positions(tuning.mtp_rows)
+      dispatch<vocab_workgroups> kernels.qwen38_ud.mtp_v_vocab(session) coverage positions(tuning.mtp_rows)
+      dispatch<1, 1, 1> kernels.qwen38_ud.mtp_v_select(session) coverage positions(tuning.mtp_rows)
+      // The accepted path of the draft tree into consecutive cache slots, before the next step writes its rows.
+      for layer in model.layers where layer.kind == attention {
+        match tuning.kv_format {
+          0 => {
+            dispatch<1, 1, 1> kernels.qwen38_ud.mtp_v_kv_path(session, layer) coverage positions(tuning.mtp_rows)
+          }
+          else => {
+            dispatch<1, 1, 1> kernels.qwen38_ud.mtp_v_kv_path_q8(session, layer) coverage positions(tuning.mtp_rows)
+          }
+        }
+      }
+      // The verified rows' taps into DSpine's context: fc, the encoder norm, each draft layer's K/V.
+      dispatch<tc_workgroups> kernels.qwen38_ud.mtp_f_fc(session) coverage positions(tuning.mtp_rows)
+      dispatch<verifier_rows> kernels.qwen38_ud.mtp_f_norm(session) coverage positions(tuning.mtp_rows)
+      for layer in model.draft_layers {
+        dispatch<tc_workgroups> kernels.qwen38_ud.mtp_f_kv(session, layer) coverage positions(tuning.mtp_rows)
+        dispatch<ds_heads> kernels.qwen38_ud.mtp_f_commit(session, layer) coverage positions(tuning.mtp_rows)
+      }
+      dispatch<1, 1, 1> kernels.qwen38_ud.mtp_commit(session, generated) coverage positions(tuning.mtp_rows)
+    }
+  }
+}
+
+resources serving { state session: SessionState output generated: GeneratedIds }
+selection prefill using serving {
+  when request.tokens >= 673 [prefill.mmq_long(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 641 && request.tokens < 673 [prefill.mmq_wide(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 577 && request.tokens < 641 [prefill.mmq_160(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 481 && request.tokens < 577 [prefill.mmq_long(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 449 && request.tokens < 481 [prefill.mmq_160(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 385 && request.tokens < 449 [prefill.mmq_wide(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 321 && request.tokens < 385 [prefill.mmq_long(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 257 && request.tokens < 321 [prefill.mmq_160(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 225 && request.tokens < 257 [prefill.mmq_256(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 193 && request.tokens < 225 [prefill.mmq_112(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 161 && request.tokens < 193 [prefill.mmq_192(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 129 && request.tokens < 161 [prefill.mmq_160(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 113 && request.tokens < 129 [prefill.mmq_128(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 97 && request.tokens < 113 [prefill.mmq_112(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 81 && request.tokens < 97 [prefill.mmq_96(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 65 && request.tokens < 81 [prefill.mmq_80(session=serving.session, prompt=_, generated=serving.generated)]
+  when request.tokens >= 49 && request.tokens < 65 [prefill.mmq_64(session=serving.session, prompt=_, generated=serving.generated)]
+  default [prefill.mmq_48(session=serving.session, prompt=_, generated=serving.generated)] }
+// The length gate
+selection decode for cuda using serving {
+  when request.run_last_prompt_position >= tuning.zha_from [decode.rows_zha(session=serving.session, generated=serving.generated, budget=_)]
+  default [decode.rows(session=serving.session, generated=serving.generated, budget=_)] }
+program generate(prompt: PromptIds) using serving -> GeneratedIds {
+  prefill(session=serving.session, prompt=prompt, generated=serving.generated)
+  decode(budget=request.decode_budget)
+  return serving.generated
+}
