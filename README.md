@@ -6,6 +6,8 @@ Run local `.uma` models in [Pi](https://github.com/earendil-works/pi) on your ow
 - **One command:** `/warp` finds models on Hugging Face, downloads them and runs them.
 - **Fitted to your GPU:** the first load picks the largest context window that your GPU holds.
 
+The models are built with [Forge](https://www.sipp.sh/forge), our model compiler.
+
 ## Requirements
 
 | Platform | GPU |
