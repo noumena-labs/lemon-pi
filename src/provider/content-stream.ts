@@ -33,6 +33,12 @@ export class ContentStream {
       this.stream.push({ type: event.type === 'text' ? 'text_delta' : 'thinking_delta', contentIndex: this.active, delta: event.delta, partial: this.output });
       return;
     }
+    if (event.type === 'thinking-cut') {
+      // Pi keeps the block as it stands when it ends, so the repeat is neither stored nor sent back to the model.
+      const block = this.active === undefined ? undefined : this.output.content[this.active];
+      if (block?.type === 'thinking') block.thinking = block.thinking.slice(0, block.thinking.length - event.chars);
+      return;
+    }
     if (!this.capabilities.tools) throw new Error('Runtime emitted unsupported tool calls');
     this.closeText();
     if (event.type === 'tool-call') {
