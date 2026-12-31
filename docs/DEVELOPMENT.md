@@ -196,5 +196,4 @@ npm run release:smoke                    # install them like Pi does, and check 
 3. Run it with `dry_run` off. It publishes the platform packages, then lemon-pi, tags
    `lemon-pi-v<version>` and creates a GitHub release.
 
-The workflow needs an `NPM_TOKEN` secret that can publish to `@sipphq`, and Git LFS enabled for the
-repository.
+The workflow needs Git LFS enabled for the repository.
