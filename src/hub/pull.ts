@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { UmaMetadata } from '../runtime/uma.js';
 import { memoryBreakdown, memoryFixes } from '../runtime/sipp.js';
 import { gib } from '../runtime/bytes.js';
-import { listUmaFiles, parseRepoSpec, resolveRevision, resolveUrl, searchModels, defaultOrg, type UmaFile } from './hf-api.js';
+import { hfEndpoint, listUmaFiles, parseRepoSpec, resolveRevision, resolveUrl, searchModels, defaultOrg, type UmaFile } from './hf-api.js';
 import type { HostGpu } from './gpu.js';
 import { readRemoteUmaMetadata } from './remote-uma.js';
 import { downloadFile, type DownloadProgress } from './download.js';
@@ -81,6 +81,8 @@ export async function pullCandidate(candidate: PullCandidate, options: { signal?
   if (existing?.size === candidate.file.size && source?.sha256 && (!candidate.file.sha256 || source.sha256 === candidate.file.sha256)) return { path: candidate.target, reused: true };
   const path = await downloadFile({ url: candidate.url, target: candidate.target, size: candidate.file.size, ...(candidate.file.sha256 ? { sha256: candidate.file.sha256 } : {}),
     source: { repo: candidate.repo, revision: candidate.revision, file: candidate.file.path }, ...options });
+  // Hugging Face counts requests for config.json as downloads. A failed request must not fail the finished download.
+  await fetch(`${hfEndpoint()}/${candidate.repo}/resolve/${candidate.revision}/config.json`, { method: 'HEAD', signal: AbortSignal.timeout(5_000) }).catch(() => {});
   return { path, reused: false };
 }
 
